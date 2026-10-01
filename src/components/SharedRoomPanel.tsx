@@ -1,11 +1,7 @@
 import QRCode from 'qrcode';
 import { useEffect, useState } from 'react';
+import { createRoomJoinUrl, type SharedRoomClient, type SharedRoomConnectionStatus } from '../sharedRoomClient';
 import type { RoomRoundStatus, RoomSnapshot } from '../sharedRoomProtocol';
-import {
-  createRoomJoinUrl,
-  type SharedRoomClient,
-  type SharedRoomConnectionStatus,
-} from '../sharedRoomClient';
 
 export type SharedRoomPanelProps = {
   client: SharedRoomClient | null;
@@ -19,7 +15,7 @@ export type SharedRoomPanelProps = {
   onLeave: () => void;
 };
 
-export type SharedRoomGuestSessionState = 'restoring' | 'joined' | 'error';
+export type SharedRoomGuestSessionState = 'restoring' | 'joined' | 'catching-up' | 'error';
 
 function ConnectionLabel({ status }: { status: SharedRoomConnectionStatus }) {
   switch (status) {
@@ -38,9 +34,7 @@ function ConnectionLabel({ status }: { status: SharedRoomConnectionStatus }) {
   }
 }
 
-function HostRoom({
-  client,
-}: Pick<SharedRoomPanelProps, 'client'>) {
+function HostRoom({ client }: Pick<SharedRoomPanelProps, 'client'>) {
   const [qrUrl, setQrUrl] = useState<string | null>(null);
   const joinUrl = client ? createRoomJoinUrl(client.roomCode) : '';
 
@@ -56,18 +50,20 @@ function HostRoom({
       margin: 3,
       width: 220,
       color: { dark: '#111111', light: '#ffffff' },
-    }).then((dataUrl) => {
-      if (!cancelled) setQrUrl(dataUrl);
-    }).catch(() => {
-      if (!cancelled) setQrUrl(null);
-    });
+    })
+      .then((dataUrl) => {
+        if (!cancelled) setQrUrl(dataUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setQrUrl(null);
+      });
     return () => {
       cancelled = true;
     };
   }, [joinUrl]);
 
   return (
-    <div className="shared-room-host" aria-label="Shared room join code">
+    <section className="shared-room-host" aria-label="Shared room join code">
       <div className="shared-room-qr-wrap">
         {qrUrl ? (
           <img src={qrUrl} width="220" height="220" alt="Shared room join QR code" />
@@ -76,7 +72,7 @@ function HostRoom({
         )}
       </div>
       <code className="shared-room-code">{client?.roomCode}</code>
-    </div>
+    </section>
   );
 }
 
@@ -93,7 +89,7 @@ export function SharedRoomPanel({
 }: SharedRoomPanelProps) {
   const guestRoomCode = roomCode ?? client?.roomCode ?? null;
   const isGuest = client?.role === 'guest' || guestRoomCode !== null;
-  const joined = guestSessionState === 'joined';
+  const joined = guestSessionState === 'joined' || guestSessionState === 'catching-up';
   const currentRoundStatus = roundStatus ?? snapshot?.scheduledRound?.status ?? null;
 
   if (client?.role === 'host') {
@@ -109,7 +105,9 @@ export function SharedRoomPanel({
             {client ? <ConnectionLabel status={connectionStatus} /> : null}
           </div>
           <p data-trans>
-            {guestSessionState === 'restoring' ? 'Restoring participant session…' : 'Participant session is not active.'}
+            {guestSessionState === 'restoring'
+              ? 'Restoring participant session…'
+              : 'Participant session is not active.'}
           </p>
           {error ? <p className="shared-room-error">{error}</p> : null}
           {guestRoomCode ? (
@@ -133,11 +131,13 @@ export function SharedRoomPanel({
           <span data-trans>Joined as</span> {client?.currentDisplayName}
         </p>
         <p data-trans>
-          {currentRoundStatus === 'scheduled'
-            ? 'Starting…'
-            : currentRoundStatus === 'running'
-              ? "Round in progress — you'll join the next round."
-              : 'Waiting for the host to start the next round.'}
+          {guestSessionState === 'catching-up'
+            ? 'Catching up…'
+            : currentRoundStatus === 'scheduled'
+              ? 'Starting…'
+              : currentRoundStatus === 'running'
+                ? "Round in progress — you'll join the next round."
+                : 'Waiting for the host to start the next round.'}
         </p>
         <p>
           <span data-trans>Participants</span>: {snapshot?.participants.length ?? 0}

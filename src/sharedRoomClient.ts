@@ -1,14 +1,14 @@
 import {
-  SHARED_ROOM_PROTOCOL_VERSION,
-  type SharedPlaybackPatch,
-  type SharedPlaybackState,
+  normalizeRoomDisplayName,
+  parseRoomServerMessage,
   type ReplayDescriptor,
   type RoomParticipant,
   type RoomSnapshot,
-  type RoomServerMessage,
   type ScheduledRound,
-  parseRoomServerMessage,
-  normalizeRoomDisplayName,
+  SHARED_ROOM_PROTOCOL_VERSION,
+  type SharedPlaybackPatch,
+  type SharedPlaybackState,
+  type SharedRoomSyncFailureReason,
 } from './sharedRoomProtocol';
 
 export type SharedRoomRole = 'host' | 'guest';
@@ -26,6 +26,17 @@ export type SharedRoomClientEvent =
       effectiveAt: number;
       playback: SharedPlaybackState;
     }>
+  | Readonly<{ type: 'sync-request'; requestId: string; roundId: string; participantId: string }>
+  | Readonly<{
+      type: 'catchup';
+      requestId: string;
+      round: ScheduledRound;
+      physicsTick: number;
+      sampledAt: number;
+      playback: SharedPlaybackState;
+      playbackSequence: number;
+    }>
+  | Readonly<{ type: 'catchup-failed'; requestId: string; roundId: string; reason: SharedRoomSyncFailureReason }>
   | Readonly<{ type: 'result'; result: RoomSnapshot['lastResult']; snapshot: RoomSnapshot }>
   | Readonly<{ type: 'cancelled'; roundId: string; reason: string; snapshot: RoomSnapshot }>
   | Readonly<{ type: 'closed'; reason: string; snapshot: RoomSnapshot }>
@@ -100,7 +111,9 @@ export function createRoomPlaybackUrl(roomCode: string): string {
   return url.toString();
 }
 
-export function getStoredGuestSession(roomCode: string): Readonly<{ participantId: string; resumeToken: string }> | null {
+export function getStoredGuestSession(
+  roomCode: string
+): Readonly<{ participantId: string; resumeToken: string }> | null {
   const raw = readSession(roomStorageKey(roomCode));
   if (!raw) return null;
   try {
@@ -125,7 +138,6 @@ export class SharedRoomClient extends EventTarget {
   private reconnectTimer: number | null = null;
   private disposed = false;
   private suppressReconnect = false;
-  private helloSent = false;
   private sawSnapshot = false;
   private snapshot: RoomSnapshot | null = null;
   private readonly pendingSchedules = new Map<string, PendingSchedule>();
@@ -210,9 +222,10 @@ export class SharedRoomClient extends EventTarget {
     this.setStatus(this.socket ? 'reconnecting' : 'connecting');
     this.connectPromise = new Promise<void>((resolve, reject) => {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${protocol}//${window.location.host}/api/rooms/${encodeURIComponent(this.roomCode)}/ws`);
+      const socket = new WebSocket(
+        `${protocol}//${window.location.host}/api/rooms/${encodeURIComponent(this.roomCode)}/ws`
+      );
       this.socket = socket;
-      this.helloSent = false;
       this.sawSnapshot = false;
 
       socket.addEventListener('open', () => {
@@ -354,6 +367,46 @@ export class SharedRoomClient extends EventTarget {
     return startAt - this.serverClockOffsetMs;
   }
 
+  public getEstimatedServerTime(): number {
+    return Date.now() + this.serverClockOffsetMs;
+  }
+
+  public requestPhysicsTickSync(roundId: string): string | null {
+    if (this.role !== 'guest') return null;
+    const requestId = randomId('sync');
+    try {
+      this.send({ type: 'guest.sync-request', requestId, roundId });
+      return requestId;
+    } catch {
+      return null;
+    }
+  }
+
+  public respondToPhysicsTickSync(
+    requestId: string,
+    roundId: string,
+    physicsTick: number,
+    sampledAt: number,
+    playback: SharedPlaybackState,
+    playbackSequence: number
+  ): boolean {
+    if (this.role !== 'host') return false;
+    try {
+      this.send({
+        type: 'host.sync-response',
+        requestId,
+        roundId,
+        physicsTick,
+        sampledAt,
+        playback,
+        playbackSequence,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Schedule against a performance.now deadline derived from the room clock. */
   public scheduleAt(startAt: number, callback: () => void): () => void {
     const target = performance.now() + (startAt - (Date.now() + this.serverClockOffsetMs));
@@ -385,19 +438,26 @@ export class SharedRoomClient extends EventTarget {
 
   private sendHello(): void {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
-    const message = this.role === 'host'
-      ? { type: 'hello' as const, protocolVersion: SHARED_ROOM_PROTOCOL_VERSION, role: 'host' as const, hostToken: this.hostToken ?? '' }
-      : {
-          type: 'hello' as const,
-          protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
-          role: 'guest' as const,
-          ...(this.participantId && this.resumeToken
-            ? { participantId: this.participantId, resumeToken: this.resumeToken }
-            : this.displayName
-              ? { displayName: this.displayName }
-              : {}),
-        };
-    this.helloSent = true;
+    const message =
+      this.role === 'host'
+        ? {
+            type: 'hello' as const,
+            protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
+            role: 'host' as const,
+            hostToken: this.hostToken ?? '',
+            supportsPhysicsTickCatchUp: true as const,
+          }
+        : {
+            type: 'hello' as const,
+            protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
+            role: 'guest' as const,
+            supportsPhysicsTickCatchUp: true as const,
+            ...(this.participantId && this.resumeToken
+              ? { participantId: this.participantId, resumeToken: this.resumeToken }
+              : this.displayName
+                ? { displayName: this.displayName }
+                : {}),
+          };
     this.send(message);
   }
 
@@ -433,7 +493,10 @@ export class SharedRoomClient extends EventTarget {
       case 'joined':
         this.participantId = message.participantId;
         this.resumeToken = message.resumeToken;
-        writeSession(roomStorageKey(this.roomCode), JSON.stringify({ participantId: this.participantId, resumeToken: this.resumeToken }));
+        writeSession(
+          roomStorageKey(this.roomCode),
+          JSON.stringify({ participantId: this.participantId, resumeToken: this.resumeToken })
+        );
         if (!this.acceptSnapshot(message.snapshot)) {
           this.sawSnapshot = true;
           resolve();
@@ -460,6 +523,33 @@ export class SharedRoomClient extends EventTarget {
           if (!this.acceptRound(round)) return;
           this.emit({ type: 'started', round });
         }
+        break;
+      case 'round.sync-request':
+        this.emit({
+          type: 'sync-request',
+          requestId: message.requestId,
+          roundId: message.roundId,
+          participantId: message.participantId,
+        });
+        break;
+      case 'round.catchup':
+        this.emit({
+          type: 'catchup',
+          requestId: message.requestId,
+          round: message.round,
+          physicsTick: message.physicsTick,
+          sampledAt: message.sampledAt,
+          playback: message.playback,
+          playbackSequence: message.playbackSequence,
+        });
+        break;
+      case 'round.catchup-failed':
+        this.emit({
+          type: 'catchup-failed',
+          requestId: message.requestId,
+          roundId: message.roundId,
+          reason: message.reason,
+        });
         break;
       case 'round.playback-control':
         {

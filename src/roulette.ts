@@ -5,19 +5,20 @@ import type { FairnessExport, FairnessMode, FairnessProfile, FairnessState } fro
 import {
   FairnessCancelledError,
   FairnessCoordinator,
-  FairnessStaleStateError,
   type FairnessPrecomputedPlan,
   type FairnessPreparedDraw,
+  FairnessStaleStateError,
 } from './fairnessCoordinator';
 import { FastForwader } from './fastForwader';
 import { Minimap } from './minimap';
 import { isRenderScale, type RenderScale, type WinnerRange } from './options';
 import { PresentationEffects } from './presentationEffects';
-import { FIXED_PHYSICS_INTERVAL, type RaceRenderState } from './raceSimulation';
+import { FIXED_PHYSICS_INTERVAL, MAX_CATCH_UP_PHYSICS_STEPS, type RaceRenderState } from './raceSimulation';
 import { RankRenderer } from './rankRenderer';
 import { type ReplayDescriptor, type RouletteState, type ThemeName, validateReplayDescriptor } from './replay';
 import { RouletteRenderer } from './rouletteRenderer';
-import { RoundSession, type RoundState } from './roundSession';
+import { RoundSession, type RoundState, type RoundStepCallbacks } from './roundSession';
+import { type SharedPlaybackPatch, type SharedPlaybackState, validateSharedPlaybackState } from './sharedRoomProtocol';
 import { SimulationClient } from './simulationClient';
 import { type SponsorAssetInfo, SponsorManager, type SponsorState } from './sponsorStore';
 import type { ColorTheme } from './types/ColorTheme';
@@ -26,7 +27,6 @@ import type { UIObject } from './UIObject';
 import { bound } from './utils/bound.decorator';
 import type { Seed } from './utils/random';
 import { VideoRecorder } from './utils/videoRecorder';
-import type { SharedPlaybackPatch, SharedPlaybackState } from './sharedRoomProtocol';
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
@@ -50,8 +50,8 @@ export type {
   FairnessExport,
   FairnessMemberSnapshot,
   FairnessMode,
-  FairnessPublicParticipant,
   FairnessProfile,
+  FairnessPublicParticipant,
   FairnessState,
   FairnessWinnerMemberSnapshot,
 } from './fairness';
@@ -123,6 +123,8 @@ export class Roulette extends EventTarget {
   private _sharedPreparedRound: (SharedPreparedRound & { activate: () => void }) | null = null;
 
   private _lastTime: number = 0;
+  private _catchUpInProgress = false;
+  private _updateFrameScheduled = false;
 
   private _speed = 1;
   private _playbackControlMode: PlaybackControlMode = 'local';
@@ -217,7 +219,7 @@ export class Roulette extends EventTarget {
   @bound
   private _handleVisibilityChange() {
     this._lastTime = Date.now();
-    if (document.hidden) return;
+    if (document.hidden || this._catchUpInProgress) return;
 
     this._roundSession.resetTiming();
     if (this._roundSession.isInitialized) {
@@ -227,46 +229,22 @@ export class Roulette extends EventTarget {
 
   @bound
   private _update() {
+    if (this._catchUpInProgress) {
+      this._lastTime = Date.now();
+      return;
+    }
     if (!this._lastTime) this._lastTime = Date.now();
     const currentTime = Date.now();
     const frameDelta = currentTime - this._lastTime;
 
     this._lastTime = currentTime;
 
-    const alpha = this._roundSession.advance(frameDelta, this._speed, this.fastForwarder.speed, {
-      onImpact: (position) => {
-        this._presentationEffects.addImpact(position);
-      },
-      onFinish: (_marble, isWinningRank) => {
-        if (isWinningRank) {
-          this._presentationEffects.shot(this._renderer.width, this._renderer.height);
-        }
-      },
-      afterStep: () => {
-        const targetIndex = this._targetIndex;
-        const topY = this._roundSession.getActiveMarbleY(targetIndex) ?? 0;
-        const stage = this._roundSession.currentStage;
-        this._goalDist = Math.abs(stage ? stage.camera.zoomTriggerY - topY : Infinity);
-        const timeScale = this._calcTimeScale();
-        this._checkFinish();
-        return timeScale;
-      },
-      onStepComplete: () => {
-        this._presentationEffects.update(FIXED_PHYSICS_INTERVAL);
-        this._uiObjects.forEach((obj) => obj.update(FIXED_PHYSICS_INTERVAL));
-        const fairnessRound = this._fairnessRound;
-        if (
-          fairnessRound &&
-          this._roundSession.isRunning(fairnessRound.generation) &&
-          this._firstFairnessPhysicsDiagnosticGeneration !== fairnessRound.generation
-        ) {
-          this._firstFairnessPhysicsDiagnosticGeneration = fairnessRound.generation;
-          this._fairnessCoordinator.recordDiagnostic('start.first-physics-step', {
-            roundGeneration: fairnessRound.generation,
-          });
-        }
-      },
-    });
+    const alpha = this._roundSession.advance(
+      frameDelta,
+      this._speed,
+      this.fastForwarder.speed,
+      this._createStepCallbacks()
+    );
 
     const renderStates = this._roundSession.getRenderStates(alpha);
     const stage = this._roundSession.currentStage;
@@ -281,7 +259,56 @@ export class Roulette extends EventTarget {
     }
 
     this._render(alpha, renderStates);
-    window.requestAnimationFrame(this._update);
+    this._scheduleUpdateFrame();
+  }
+
+  private _scheduleUpdateFrame(): void {
+    if (this._updateFrameScheduled) return;
+    this._updateFrameScheduled = true;
+    window.requestAnimationFrame(() => {
+      this._updateFrameScheduled = false;
+      this._update();
+    });
+  }
+
+  private _createStepCallbacks(
+    deferGoalEvent?: (detail: { winner: string; winners: string[] }) => void
+  ): RoundStepCallbacks {
+    const isCatchUp = deferGoalEvent !== undefined;
+    return {
+      onImpact: (position) => {
+        if (!isCatchUp) this._presentationEffects.addImpact(position);
+      },
+      onFinish: (_marble, isWinningRank) => {
+        if (!isCatchUp && isWinningRank) this._presentationEffects.shot(this._renderer.width, this._renderer.height);
+      },
+      afterStep: () => {
+        const targetIndex = this._targetIndex;
+        const topY = this._roundSession.getActiveMarbleY(targetIndex) ?? 0;
+        const stage = this._roundSession.currentStage;
+        this._goalDist = Math.abs(stage ? stage.camera.zoomTriggerY - topY : Infinity);
+        const timeScale = this._calcTimeScale();
+        this._checkFinish(deferGoalEvent);
+        return timeScale;
+      },
+      onStepComplete: () => {
+        if (isCatchUp) return;
+        this._presentationEffects.update(FIXED_PHYSICS_INTERVAL);
+        this._uiObjects.forEach((obj) => obj.update(FIXED_PHYSICS_INTERVAL));
+        const fairnessRound = this._fairnessRound;
+        if (
+          fairnessRound &&
+          this._roundSession.isRunning(fairnessRound.generation) &&
+          this._firstFairnessPhysicsDiagnosticGeneration !== fairnessRound.generation
+        ) {
+          this._firstFairnessPhysicsDiagnosticGeneration = fairnessRound.generation;
+          this._fairnessCoordinator.recordDiagnostic('start.first-physics-step', {
+            roundGeneration: fairnessRound.generation,
+          });
+        }
+      },
+      ...(isCatchUp ? { captureRenderState: false } : {}),
+    };
   }
 
   /** 카메라와 슬로우모션이 주목할 구슬 = 당첨 커트라인에 걸쳐있는 구슬 */
@@ -595,25 +622,29 @@ export class Roulette extends EventTarget {
     }
   }
 
-  private _checkFinish() {
+  private _checkFinish(deferGoalEvent?: (detail: { winner: string; winners: string[] }) => void) {
     const finish = this._roundSession.checkFinish();
     if (!finish) return;
 
-    if (finish.earlyWinning) {
+    if (!deferGoalEvent && finish.earlyWinning) {
       this._presentationEffects.shot(this._renderer.width, this._renderer.height);
     }
 
-    this._clearRecordingStopTimer();
-    this._recordingStopTimer = setTimeout(() => {
-      this._recordingStopTimer = null;
-      this._activeRecordingGeneration = null;
-      this._recorder.stop();
-    }, 1000);
-    this.dispatchEvent(
-      new CustomEvent('goal', {
-        detail: { winner: finish.result[0].name, winners: finish.result.map((m) => m.name) },
-      })
-    );
+    if (!deferGoalEvent) {
+      this._clearRecordingStopTimer();
+      this._recordingStopTimer = setTimeout(() => {
+        this._recordingStopTimer = null;
+        this._activeRecordingGeneration = null;
+        this._recorder.stop();
+      }, 1000);
+    }
+    const goalDetail = { winner: finish.result[0].name, winners: finish.result.map((m) => m.name) };
+    if (deferGoalEvent) deferGoalEvent(goalDetail);
+    else this.dispatchEvent(new CustomEvent('goal', { detail: goalDetail }));
+
+    // Catch-up records the guest's local result after the invisible replay has
+    // completed, without touching Fairness history or presentation effects.
+    if (deferGoalEvent) return;
 
     const fairnessRound = this._fairnessRound;
     if (fairnessRound && fairnessRound.generation === this._roundSession.generation) {
@@ -850,6 +881,92 @@ export class Roulette extends EventTarget {
     }
 
     return this._startWithoutFairness();
+  }
+
+  public getPhysicsTick(): number {
+    return this._roundSession.getPhysicsTick();
+  }
+
+  /** Rebuild a guest replay and bring it to the host's sampled fixed tick. */
+  public async startSharedReplayCatchUp(
+    replay: ReplayDescriptor,
+    physicsTick: number,
+    playback: SharedPlaybackState,
+    elapsedSinceSampleProvider: () => number
+  ): Promise<number> {
+    if (!this._roundSession.isInitialized) throw new Error('Roulette is not ready');
+    if (this._catchUpInProgress) throw new Error('Shared replay catch-up is already running');
+    if (!Number.isSafeInteger(physicsTick) || physicsTick < 0) throw new Error('Shared physics tick is invalid');
+    const validatedPlayback = validateSharedPlaybackState(playback);
+    if (!validatedPlayback) throw new Error('Shared playback state is invalid');
+    const descriptor = validateReplayDescriptor(replay, stages.length);
+
+    this._catchUpInProgress = true;
+    this._invalidateRecording();
+    this._presentationEffects.clear();
+    this._replayPending = false;
+    let goalDetail: { winner: string; winners: string[] } | null = null;
+    const callbacks = this._createStepCallbacks((detail) => {
+      goalDetail = detail;
+    });
+
+    try {
+      this._roundSession.setSeed(descriptor.seed);
+      this._roundSession.setSkillsEnabled(descriptor.skillsEnabled);
+      this._roundSession.setMap(stages[descriptor.mapIndex]);
+      this._roundSession.setParticipants(descriptor.participants.slice());
+      this._roundSession.setWinnerRange(descriptor.winnerRange.start, descriptor.winnerRange.end);
+      this._camera.initializePosition();
+      this.applySharedPlaybackState(validatedPlayback);
+
+      const generation = this._roundSession.prepareStart();
+      if (generation === null || !this._roundSession.activate(generation)) {
+        throw new Error('Shared replay could not start');
+      }
+      this._camera.startFollowingMarbles();
+
+      while (this._roundSession.getPhysicsTick() < physicsTick) {
+        const count = Math.min(MAX_CATCH_UP_PHYSICS_STEPS, physicsTick - this._roundSession.getPhysicsTick());
+        const completed = this._roundSession.advanceExactSteps(count, callbacks);
+        if (completed !== count) throw new Error('Shared replay stopped before the sampled physics tick');
+        if (this._roundSession.getPhysicsTick() < physicsTick) await yieldRouletteTask();
+      }
+
+      let appliedElapsed = 0;
+      while (true) {
+        const observedElapsed = elapsedSinceSampleProvider();
+        if (!Number.isFinite(observedElapsed)) throw new Error('Shared replay sample time is invalid');
+        const elapsedDelta = Math.max(0, observedElapsed - appliedElapsed);
+        const completed = this._roundSession.advanceCatchUp(
+          elapsedDelta,
+          this._speed,
+          this.fastForwarder.speed,
+          callbacks,
+          MAX_CATCH_UP_PHYSICS_STEPS
+        );
+        appliedElapsed = Math.max(appliedElapsed, observedElapsed);
+        if (!this._roundSession.hasPendingPhysicsSteps()) break;
+        if (completed === 0) throw new Error('Shared replay could not consume elapsed physics time');
+        await yieldRouletteTask();
+      }
+
+      this._roundSession.resetInterpolationSnapshots();
+      this._lastTime = Date.now();
+      this._catchUpInProgress = false;
+      this._scheduleUpdateFrame();
+      if (goalDetail) this.dispatchEvent(new CustomEvent('goal', { detail: goalDetail }));
+      return this._roundSession.getPhysicsTick();
+    } catch (error) {
+      // The in-progress state was never rendered; retire it before allowing
+      // the normal update loop to resume at the next-round lobby.
+      this._roundSession.reset();
+      this._presentationEffects.clear();
+      this._goalDist = Infinity;
+      this._lastTime = Date.now();
+      this._catchUpInProgress = false;
+      this._scheduleUpdateFrame();
+      throw error;
+    }
   }
 
   /**
@@ -1692,4 +1809,8 @@ export class Roulette extends EventTarget {
     this._camera.initializePosition();
     this._scheduleFairnessPrecompute();
   }
+}
+
+function yieldRouletteTask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
 }

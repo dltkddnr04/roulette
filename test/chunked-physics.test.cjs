@@ -412,3 +412,75 @@ test('chunked Box2D stage preparation matches one-shot stage and race results', 
     }
   });
 });
+
+test('exact fixed-step catch-up matches normal Box2D stepping at the same physics tick', async () => {
+  await withNodeBox2d(async () => {
+    const stage = chunkedEquivalenceStage();
+    const participants = [
+      { name: 'A', weight: 0.5, count: 2 },
+      { name: 'B', weight: 1, count: 2 },
+    ];
+    const positions = [
+      { x: 10.25, y: 1 },
+      { x: 10.85, y: 1 },
+      { x: 11.45, y: 1 },
+      { x: 12.05, y: 1 },
+    ];
+    const seed = 'physics-tick-catch-up-equivalence';
+    const normal = new RaceSimulation(undefined, seed);
+    const caughtUp = new RaceSimulation(undefined, seed);
+    const targetTick = 240;
+    const createCallbacks = (finished, captureRenderState) => {
+      let step = 0;
+      return {
+        onImpact() {},
+        onFinish(marble) {
+          finished.push(marble.id);
+        },
+        afterStep() {
+          step++;
+          return step % 11 === 0 ? 0.65 : 1;
+        },
+        onStepComplete() {},
+        captureRenderState,
+      };
+    };
+
+    try {
+      await normal.init();
+      await caughtUp.init();
+      for (const simulation of [normal, caughtUp]) {
+        simulation.loadStage(stage);
+        simulation.setSkillsEnabled(true);
+        simulation.replaceMarbles(participants, 4, positions, seed);
+        simulation.start();
+      }
+
+      const normalFinished = [];
+      const normalCallbacks = createCallbacks(normalFinished, true);
+      let attempts = 0;
+      while (normal.getPhysicsTick() < targetTick && attempts++ < 5000) {
+        normal.advance(1, 1, 1, normalCallbacks);
+      }
+      assert.equal(normal.getPhysicsTick(), targetTick);
+
+      const caughtUpFinished = [];
+      const caughtUpCallbacks = createCallbacks(caughtUpFinished, false);
+      assert.equal(caughtUp.advanceExactSteps(targetTick, caughtUpCallbacks), targetTick);
+      caughtUp.resetInterpolationSnapshots();
+
+      assert.equal(caughtUp.getPhysicsTick(), normal.getPhysicsTick());
+      assert.deepEqual(caughtUpFinished, normalFinished);
+      assert.deepEqual(
+        caughtUp
+          .getRenderStates(1)
+          .marbles.map(({ id, name, position, coolTime }) => ({ id, name, position, coolTime })),
+        normal.getRenderStates(1).marbles.map(({ id, name, position, coolTime }) => ({ id, name, position, coolTime }))
+      );
+      assert.deepEqual(caughtUp.getRenderStates(1).entities, normal.getRenderStates(1).entities);
+    } finally {
+      normal.dispose();
+      caughtUp.dispose();
+    }
+  });
+});

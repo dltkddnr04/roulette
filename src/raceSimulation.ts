@@ -13,6 +13,7 @@ import { shuffle } from './utils/utils';
 
 export const FIXED_PHYSICS_INTERVAL = 10;
 export const MAX_PHYSICS_STEPS_PER_FRAME = 8;
+export const MAX_CATCH_UP_PHYSICS_STEPS = 128;
 
 export type MarbleParticipant = Readonly<{
   name: string;
@@ -112,6 +113,7 @@ export class RaceSimulation {
 
   private elapsed = 0;
   private physicsDebt = 0;
+  private physicsTick = 0;
   private timeScale = 1;
   private skillsEnabled = true;
   private stage: StageDef | null = null;
@@ -147,6 +149,14 @@ export class RaceSimulation {
 
   getSeedMode(): 'random' | 'explicit' {
     return this.hasExplicitSeed ? 'explicit' : 'random';
+  }
+
+  getPhysicsTick(): number {
+    return this.physicsTick;
+  }
+
+  resetPhysicsTick(): void {
+    this.physicsTick = 0;
   }
 
   setRandomSeedMode(): void {
@@ -369,6 +379,47 @@ export class RaceSimulation {
   }
 
   advance(frameDelta: number, speed: number, fastForwardSpeed: number, callbacks: SimulationStepCallbacks): number {
+    return this.advanceWithStepLimit(frameDelta, speed, fastForwardSpeed, callbacks, MAX_PHYSICS_STEPS_PER_FRAME).alpha;
+  }
+
+  /** Run an exact number of production fixed steps without adding wall time. */
+  advanceExactSteps(stepCount: number, callbacks: SimulationStepCallbacks): number {
+    const target = Math.max(0, Math.floor(stepCount));
+    const captureRenderState = callbacks.captureRenderState !== false;
+    let completed = 0;
+    while (completed < target) {
+      if (callbacks.shouldContinue && !callbacks.shouldContinue()) break;
+      this.completePhysicsStep(callbacks, captureRenderState);
+      completed++;
+      callbacks.onStepComplete();
+      if (callbacks.shouldContinue && !callbacks.shouldContinue()) break;
+    }
+    return completed;
+  }
+
+  /** Advance accumulated elapsed time in bounded chunks while preserving dynamic timeScale debt. */
+  advanceCatchUp(
+    frameDelta: number,
+    speed: number,
+    fastForwardSpeed: number,
+    callbacks: SimulationStepCallbacks,
+    stepLimit = MAX_CATCH_UP_PHYSICS_STEPS
+  ): number {
+    return this.advanceWithStepLimit(frameDelta, speed, fastForwardSpeed, callbacks, Math.max(1, Math.floor(stepLimit)))
+      .steps;
+  }
+
+  hasPendingPhysicsSteps(): boolean {
+    return this.physicsDebt + this.elapsed >= getStepBudget(FIXED_PHYSICS_INTERVAL, this.timeScale);
+  }
+
+  private advanceWithStepLimit(
+    frameDelta: number,
+    speed: number,
+    fastForwardSpeed: number,
+    callbacks: SimulationStepCallbacks,
+    stepLimit: number
+  ): { alpha: number; steps: number } {
     this.elapsed += frameDelta * speed * fastForwardSpeed;
     const captureRenderState = callbacks.captureRenderState !== false;
 
@@ -376,24 +427,13 @@ export class RaceSimulation {
     this.physicsDebt = 0;
     let physicsSteps = 0;
 
-    // Keep each Box2D step fixed at 10ms. The cap prevents a long stall from
-    // monopolizing a frame, while the unprocessed whole budgets remain debt.
-    while (physicsSteps < MAX_PHYSICS_STEPS_PER_FRAME) {
+    // Keep each Box2D step fixed at 10ms. Normal frames use a small cap;
+    // replay catch-up uses the same accumulator with a larger yielding cap.
+    while (physicsSteps < stepLimit) {
       const stepBudget = getStepBudget(FIXED_PHYSICS_INTERVAL, this.timeScale);
       if (accumulatedTime < stepBudget) break;
 
-      if (captureRenderState) this.capturePreviousTransforms();
-      this.physics.step(FIXED_PHYSICS_INTERVAL / 1000);
-      if (this.marbles.length > 1) {
-        this.marbles.sort((a, b) => b.y - a.y || a.id - b.id);
-      }
-      if (captureRenderState) {
-        this.currentEntities = this.copyEntityStates(this.physics.getEntityRenderStates());
-      }
-      this.updateMarbles(callbacks);
-
-      this.timeScale = callbacks.afterStep();
-      if (captureRenderState) this.captureCurrentMarbleTransforms();
+      this.completePhysicsStep(callbacks, captureRenderState);
 
       accumulatedTime -= stepBudget;
       physicsSteps++;
@@ -406,7 +446,23 @@ export class RaceSimulation {
     this.physicsDebt = preserved.debt;
     this.elapsed = preserved.remainder;
 
-    return this.elapsed / stepBudget;
+    return { alpha: this.elapsed / stepBudget, steps: physicsSteps };
+  }
+
+  private completePhysicsStep(callbacks: SimulationStepCallbacks, captureRenderState: boolean): void {
+    if (captureRenderState) this.capturePreviousTransforms();
+    this.physics.step(FIXED_PHYSICS_INTERVAL / 1000);
+    this.physicsTick++;
+    if (this.marbles.length > 1) {
+      this.marbles.sort((a, b) => b.y - a.y || a.id - b.id);
+    }
+    if (captureRenderState) {
+      this.currentEntities = this.copyEntityStates(this.physics.getEntityRenderStates());
+    }
+    this.updateMarbles(callbacks);
+
+    this.timeScale = callbacks.afterStep();
+    if (captureRenderState) this.captureCurrentMarbleTransforms();
   }
 
   private updateMarbles(callbacks: SimulationStepCallbacks): void {

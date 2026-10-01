@@ -449,6 +449,7 @@ export class RoundSession {
     if (this.simulation.getCount() === 0) return null;
 
     this.reservedNextRoundSeed = null;
+    this.simulation.resetPhysicsTick();
     this.simulation.resetInterpolationSnapshots();
     this.state = 'running';
     this.simulationActive = false;
@@ -486,8 +487,57 @@ export class RoundSession {
   }
 
   advance(frameDelta: number, speed: number, fastForwardSpeed: number, callbacks: RoundStepCallbacks): number {
-    if (this.state === 'initializing' || (this.state === 'running' && !this.simulationActive) || this.hasDeferredCleanup(this.simulation)) return 0;
-    const simulationCallbacks: SimulationStepCallbacks = {
+    if (
+      this.state === 'initializing' ||
+      (this.state === 'running' && !this.simulationActive) ||
+      this.hasDeferredCleanup(this.simulation)
+    )
+      return 0;
+    return this.simulation.advance(frameDelta, speed, fastForwardSpeed, this.toSimulationCallbacks(callbacks));
+  }
+
+  advanceExactSteps(stepCount: number, callbacks: RoundStepCallbacks): number {
+    if (
+      this.state === 'initializing' ||
+      (this.state === 'running' && !this.simulationActive) ||
+      this.hasDeferredCleanup(this.simulation)
+    )
+      return 0;
+    return this.simulation.advanceExactSteps(stepCount, this.toSimulationCallbacks(callbacks));
+  }
+
+  advanceCatchUp(
+    frameDelta: number,
+    speed: number,
+    fastForwardSpeed: number,
+    callbacks: RoundStepCallbacks,
+    stepLimit?: number
+  ): number {
+    if (
+      this.state === 'initializing' ||
+      (this.state === 'running' && !this.simulationActive) ||
+      this.hasDeferredCleanup(this.simulation)
+    )
+      return 0;
+    return this.simulation.advanceCatchUp(
+      frameDelta,
+      speed,
+      fastForwardSpeed,
+      this.toSimulationCallbacks(callbacks),
+      stepLimit
+    );
+  }
+
+  hasPendingPhysicsSteps(): boolean {
+    return this.simulation.hasPendingPhysicsSteps();
+  }
+
+  getPhysicsTick(): number {
+    return this.simulation.getPhysicsTick();
+  }
+
+  private toSimulationCallbacks(callbacks: RoundStepCallbacks): SimulationStepCallbacks {
+    return {
       onImpact: callbacks.onImpact,
       onFinish: (marble) => {
         this.winners.push(marble);
@@ -501,7 +551,6 @@ export class RoundSession {
       // rounds may consume the whole physics budget.
       shouldContinue: () => this.state === 'running' || (this.state === 'finished' && this.resultFinalized),
     };
-    return this.simulation.advance(frameDelta, speed, fastForwardSpeed, simulationCallbacks);
   }
 
   checkFinish(): RoundFinish | null {

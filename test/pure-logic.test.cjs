@@ -43,6 +43,7 @@ const { createMarblePreviewStates, getStepBudget, preservePhysicsDebt, RaceSimul
 const { HeadlessSimulationCancelledError, simulateHeadlessRace } = loadTypeScriptModule('src/headlessSimulation.ts');
 const { RoundSession } = loadTypeScriptModule('src/roundSession.ts');
 const { validateReplayDescriptor } = loadTypeScriptModule('src/replay.ts');
+const { parseRoomClientMessage, parseRoomServerMessage } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
 const { createSeededRandom } = loadTypeScriptModule('src/utils/random.ts');
 const { SimulationClient } = loadTypeScriptModule('src/simulationClient.ts');
 const {
@@ -95,6 +96,72 @@ test('replay descriptor validates simulation inputs and returns defensive copies
   assert.throws(() => validateReplayDescriptor({ ...input, participants: ['Alice/1.5'] }, 4), /participants/);
   assert.throws(() => validateReplayDescriptor({ ...input, seed: Number.NaN }, 4), /seed/);
   assert.throws(() => validateReplayDescriptor({ ...input, winnerRange: { start: 2, end: 1 } }, 4), /winnerRange/);
+});
+
+test('physics-tick sync protocol validates one-shot requests and catch-up samples', () => {
+  const request = { type: 'guest.sync-request', requestId: 'sync-1', roundId: 'round-1' };
+  assert.deepEqual(parseRoomClientMessage(request), request);
+  assert.equal(parseRoomClientMessage({ ...request, roundId: '' }), null);
+
+  const response = {
+    type: 'host.sync-response',
+    requestId: 'sync-1',
+    roundId: 'round-1',
+    physicsTick: 42,
+    sampledAt: 1234.5,
+    playback: { speed: 2, fastForward: true },
+    playbackSequence: 3,
+  };
+  assert.deepEqual(parseRoomClientMessage(response), response);
+  assert.equal(parseRoomClientMessage({ ...response, physicsTick: 1.5 }), null);
+  assert.equal(parseRoomClientMessage({ ...response, physicsTick: -1 }), null);
+  assert.equal(parseRoomClientMessage({ ...response, playbackSequence: -1 }), null);
+
+  const catchup = {
+    type: 'round.catchup',
+    requestId: 'sync-1',
+    round: {
+      roundId: 'round-1',
+      sequence: 1,
+      replay: {
+        version: 1,
+        seed: 'fixed-seed',
+        mapIndex: 0,
+        participants: ['Alice', 'Bob'],
+        winnerRange: { start: 0, end: 0 },
+        skillsEnabled: true,
+      },
+      startAt: 1000,
+      status: 'running',
+      playback: { speed: 2, fastForward: true },
+      playbackEffectiveAt: 1000,
+      playbackSequence: 3,
+    },
+    physicsTick: 42,
+    sampledAt: 1234.5,
+    playback: { speed: 2, fastForward: true },
+    playbackSequence: 3,
+  };
+  assert.equal(parseRoomServerMessage(catchup)?.type, 'round.catchup');
+  assert.equal(parseRoomServerMessage({ ...catchup, physicsTick: Number.MAX_SAFE_INTEGER + 1 }), null);
+  assert.equal(
+    parseRoomServerMessage({
+      type: 'round.catchup-failed',
+      requestId: 'sync-1',
+      roundId: 'round-1',
+      reason: 'host_unavailable',
+    })?.type,
+    'round.catchup-failed'
+  );
+  assert.equal(
+    parseRoomServerMessage({
+      type: 'round.catchup-failed',
+      requestId: 'sync-1',
+      roundId: 'round-1',
+      reason: 'arbitrary',
+    }),
+    null
+  );
 });
 
 test('participant normalization safely aggregates special names without changing order', () => {

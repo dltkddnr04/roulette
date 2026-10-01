@@ -20,6 +20,15 @@ export const SHARED_ROOM_MAX_TOKEN_LENGTH = 256;
 export const SHARED_ROOM_MAX_REQUEST_ID_LENGTH = 128;
 export const SHARED_ROOM_MAX_ROUND_ID_LENGTH = 160;
 export const SHARED_ROOM_MAX_MESSAGE_BYTES = 512 * 1024;
+export const SHARED_ROOM_SYNC_FAILURE_REASONS = [
+  'host_unavailable',
+  'round_not_running',
+  'timeout',
+  'room_closed',
+  'invalid_sample',
+] as const;
+
+export type SharedRoomSyncFailureReason = (typeof SHARED_ROOM_SYNC_FAILURE_REASONS)[number];
 
 const ROOM_CODE_PATTERN = /^[0-9A-HJKMNP-TV-Z]{10}$/;
 const PARTICIPANT_PATTERN = /^\s*([^/*]+?)(?:(?:\/([0-9]+)(?:\*([0-9]+))?)|(?:\*([0-9]+)(?:\/([0-9]+))?))?\s*$/;
@@ -95,6 +104,7 @@ export type RoomHelloMessage = Readonly<{
   resumeToken?: string;
   participantId?: string;
   displayName?: string;
+  supportsPhysicsTickCatchUp?: true;
 }>;
 
 export type RoomPingMessage = Readonly<{
@@ -132,6 +142,22 @@ export type RoomHostCloseMessage = Readonly<{
   type: 'host.close';
 }>;
 
+export type RoomGuestSyncRequestMessage = Readonly<{
+  type: 'guest.sync-request';
+  requestId: string;
+  roundId: string;
+}>;
+
+export type RoomHostSyncResponseMessage = Readonly<{
+  type: 'host.sync-response';
+  requestId: string;
+  roundId: string;
+  physicsTick: number;
+  sampledAt: number;
+  playback: SharedPlaybackState;
+  playbackSequence: number;
+}>;
+
 export type RoomLeaveMessage = Readonly<{
   type: 'leave';
 }>;
@@ -144,6 +170,8 @@ export type RoomClientMessage =
   | RoomHostResultMessage
   | RoomHostCancelMessage
   | RoomHostCloseMessage
+  | RoomGuestSyncRequestMessage
+  | RoomHostSyncResponseMessage
   | RoomLeaveMessage;
 
 export type RoomSnapshotMessage = Readonly<{
@@ -167,6 +195,30 @@ export type RoomRoundScheduledMessage = Readonly<{
 export type RoomRoundStartedMessage = Readonly<{
   type: 'round.started';
   round: ScheduledRound;
+}>;
+
+export type RoomRoundSyncRequestMessage = Readonly<{
+  type: 'round.sync-request';
+  requestId: string;
+  roundId: string;
+  participantId: string;
+}>;
+
+export type RoomRoundCatchupMessage = Readonly<{
+  type: 'round.catchup';
+  requestId: string;
+  round: ScheduledRound;
+  physicsTick: number;
+  sampledAt: number;
+  playback: SharedPlaybackState;
+  playbackSequence: number;
+}>;
+
+export type RoomRoundCatchupFailedMessage = Readonly<{
+  type: 'round.catchup-failed';
+  requestId: string;
+  roundId: string;
+  reason: SharedRoomSyncFailureReason;
 }>;
 
 export type RoomRoundPlaybackControlMessage = Readonly<{
@@ -220,6 +272,9 @@ export type RoomServerMessage =
   | RoomJoinedMessage
   | RoomRoundScheduledMessage
   | RoomRoundStartedMessage
+  | RoomRoundSyncRequestMessage
+  | RoomRoundCatchupMessage
+  | RoomRoundCatchupFailedMessage
   | RoomRoundPlaybackControlMessage
   | RoomRoundResultMessage
   | RoomRoundCancelledMessage
@@ -254,7 +309,7 @@ function hasRouletteGrammarCharacter(value: string): boolean {
   // Room participants are plain display names. Do not allow a guest to inject
   // weight, multiplicity, grouping, or input-separator syntax into the host's
   // roulette input.
-  return /[,+*\/\\]/u.test(value);
+  return /[,+*/\\]/u.test(value);
 }
 
 function isBoundedString(value: unknown, maximum: number, allowEmpty = false): value is string {
@@ -303,9 +358,7 @@ export function validateSharedPlaybackPatch(value: unknown): SharedPlaybackPatch
   if (value.speed === undefined && value.fastForward === undefined) return null;
   if (
     (value.speed !== undefined &&
-      (!isFiniteNumber(value.speed) ||
-        value.speed <= 0 ||
-        value.speed > SHARED_ROOM_MAX_PLAYBACK_SPEED)) ||
+      (!isFiniteNumber(value.speed) || value.speed <= 0 || value.speed > SHARED_ROOM_MAX_PLAYBACK_SPEED)) ||
     (value.fastForward !== undefined && typeof value.fastForward !== 'boolean')
   ) {
     return null;
@@ -373,13 +426,7 @@ export function validateRoomReplay(value: unknown): ReplayDescriptor | null {
 
   if (!isRecord(value.winnerRange)) return null;
   const { start, end } = value.winnerRange;
-  if (
-    !isSafeInteger(start) ||
-    !isSafeInteger(end) ||
-    start < 0 ||
-    end < start ||
-    end >= SHARED_ROOM_MAX_PARTICIPANTS
-  ) {
+  if (!isSafeInteger(start) || !isSafeInteger(end) || start < 0 || end < start || end >= SHARED_ROOM_MAX_PARTICIPANTS) {
     return null;
   }
   if (typeof value.skillsEnabled !== 'boolean') return null;
@@ -449,6 +496,7 @@ function parseHello(value: RecordLike): RoomHelloMessage | null {
   if (value.resumeToken !== undefined && !isValidToken(value.resumeToken)) return null;
   if (value.participantId !== undefined && !isValidToken(value.participantId)) return null;
   if (value.displayName !== undefined && !isValidRoomDisplayName(value.displayName)) return null;
+  if (value.supportsPhysicsTickCatchUp !== undefined && value.supportsPhysicsTickCatchUp !== true) return null;
 
   return {
     type: 'hello',
@@ -458,6 +506,7 @@ function parseHello(value: RecordLike): RoomHelloMessage | null {
     ...(typeof value.resumeToken === 'string' ? { resumeToken: value.resumeToken } : {}),
     ...(typeof value.participantId === 'string' ? { participantId: value.participantId } : {}),
     ...(typeof value.displayName === 'string' ? { displayName: value.displayName } : {}),
+    ...(value.supportsPhysicsTickCatchUp === true ? { supportsPhysicsTickCatchUp: true as const } : {}),
   } satisfies RoomHelloMessage;
 }
 
@@ -611,6 +660,34 @@ export function parseRoomClientMessage(value: unknown): RoomClientMessage | null
     return { type: 'host.cancel', roundId: value.roundId };
   }
   if (value.type === 'host.close') return { type: 'host.close' };
+  if (value.type === 'guest.sync-request') {
+    if (!isValidRequestId(value.requestId) || !isValidRoundId(value.roundId)) return null;
+    return { type: 'guest.sync-request', requestId: value.requestId, roundId: value.roundId };
+  }
+  if (value.type === 'host.sync-response') {
+    const playback = validateSharedPlaybackState(value.playback);
+    if (
+      !isValidRequestId(value.requestId) ||
+      !isValidRoundId(value.roundId) ||
+      !isSafeInteger(value.physicsTick) ||
+      value.physicsTick < 0 ||
+      !isFiniteNumber(value.sampledAt) ||
+      !playback ||
+      !isSafeInteger(value.playbackSequence) ||
+      value.playbackSequence < 0
+    ) {
+      return null;
+    }
+    return {
+      type: 'host.sync-response',
+      requestId: value.requestId,
+      roundId: value.roundId,
+      physicsTick: value.physicsTick,
+      sampledAt: value.sampledAt,
+      playback: copyPlayback(playback),
+      playbackSequence: value.playbackSequence,
+    };
+  }
   if (value.type === 'leave') return { type: 'leave' };
   return null;
 }
@@ -635,6 +712,58 @@ export function parseRoomServerMessage(value: unknown): RoomServerMessage | null
   if (value.type === 'round.started') {
     const round = parseScheduledRound(value.round);
     return round && round.status === 'running' ? { type: 'round.started', round } : null;
+  }
+  if (value.type === 'round.sync-request') {
+    if (!isValidRequestId(value.requestId) || !isValidRoundId(value.roundId) || !isValidToken(value.participantId)) {
+      return null;
+    }
+    return {
+      type: 'round.sync-request',
+      requestId: value.requestId,
+      roundId: value.roundId,
+      participantId: value.participantId,
+    };
+  }
+  if (value.type === 'round.catchup') {
+    const round = parseScheduledRound(value.round);
+    const playback = validateSharedPlaybackState(value.playback);
+    if (
+      !isValidRequestId(value.requestId) ||
+      !round ||
+      round.status !== 'running' ||
+      !isSafeInteger(value.physicsTick) ||
+      value.physicsTick < 0 ||
+      !isFiniteNumber(value.sampledAt) ||
+      !playback ||
+      !isSafeInteger(value.playbackSequence) ||
+      value.playbackSequence < 0
+    ) {
+      return null;
+    }
+    return {
+      type: 'round.catchup',
+      requestId: value.requestId,
+      round,
+      physicsTick: value.physicsTick,
+      sampledAt: value.sampledAt,
+      playback: copyPlayback(playback),
+      playbackSequence: value.playbackSequence,
+    };
+  }
+  if (value.type === 'round.catchup-failed') {
+    if (
+      !isValidRequestId(value.requestId) ||
+      !isValidRoundId(value.roundId) ||
+      !(SHARED_ROOM_SYNC_FAILURE_REASONS as readonly unknown[]).includes(value.reason)
+    ) {
+      return null;
+    }
+    return {
+      type: 'round.catchup-failed',
+      requestId: value.requestId,
+      roundId: value.roundId,
+      reason: value.reason as SharedRoomSyncFailureReason,
+    };
   }
   if (value.type === 'round.playback-control') {
     const playback = validateSharedPlaybackState(value.playback);
@@ -683,11 +812,7 @@ export function parseRoomServerMessage(value: unknown): RoomServerMessage | null
   }
   if (value.type === 'error') {
     const requestId = parseRequestId(value.requestId);
-    if (
-      requestId === null ||
-      !isBoundedString(value.code, 96) ||
-      !isBoundedString(value.message, 512)
-    ) {
+    if (requestId === null || !isBoundedString(value.code, 96) || !isBoundedString(value.message, 512)) {
       return null;
     }
     return {
