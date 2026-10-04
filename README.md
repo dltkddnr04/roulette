@@ -43,18 +43,18 @@
 ## 개발
 
 ```sh
-yarn
-yarn dev
+pnpm install
+pnpm run dev
 ```
 
 ```sh
-yarn test
-yarn typecheck
-yarn build
+pnpm run test
+pnpm run typecheck
+pnpm run build
 ```
 
 ```sh
-yarn deploy
+pnpm run deploy
 ```
 
 Cloudflare 배포에는 `RoomDurableObject` SQLite migration이 포함되어 있으므로 Wrangler 설정의 Durable Object migration을 함께 관리해야 합니다.

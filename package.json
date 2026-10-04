@@ -1,9 +1,21 @@
 {
   "name": "roulette",
+  "packageManager": "pnpm@10.34.2",
+  "pnpm": {
+    "overrides": {
+      "@parcel/core>semver": "7.7.4",
+      "@parcel/package-manager>semver": "7.7.4",
+      "@parcel/transformer-postcss>semver": "7.7.4",
+      "@parcel/node-resolver-core>semver": "7.7.4",
+      "@parcel/transformer-js>semver": "7.7.4",
+      "@parcel/transformer-babel>semver": "7.7.4"
+    }
+  },
   "version": "1.0.0",
   "license": "MIT",
   "devDependencies": {
     "@biomejs/biome": "2.4.4",
+    "@parcel/config-default": "2.16.4",
     "@parcel/packager-raw-url": "^2.16.4",
     "@parcel/transformer-sass": "^2.16.4",
     "@parcel/transformer-webmanifest": "^2.16.4",
