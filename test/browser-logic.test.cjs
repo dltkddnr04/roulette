@@ -362,6 +362,55 @@ test('entity bloom and viewport clipping use the same backing-pixel scale', () =
   }
 });
 
+test('a winding wall is culled only when every segment misses the view and its glow', () => {
+  const { RouletteRenderer } = loadTypeScriptModule('src/rouletteRenderer.ts');
+  const { Themes } = loadTypeScriptModule('src/data/constants.ts');
+  const strokes = [];
+  const ctx = {
+    lineWidth: 0.1,
+    save() {},
+    restore() {},
+    translate() {},
+    rotate() {},
+    beginPath() {},
+    moveTo() {},
+    lineTo() {},
+    stroke() {
+      strokes.push(this.strokeStyle);
+    },
+  };
+  const wall = (color, points, angle = 0) => ({
+    x: 5,
+    y: 10,
+    angle,
+    shape: { type: 'polyline', color, points },
+  });
+  const outside = [
+    [-20, -20],
+    [20, -20],
+    [20, 20],
+    [-20, 20],
+  ];
+  const entities = [
+    wall('outside', outside),
+    wall('crossing', [
+      [-20, 0],
+      [20, 0],
+    ]),
+    wall('glow', [
+      [-20, -20],
+      [11, -20],
+      [11, 20],
+    ]),
+    wall('rotating', outside, 0.25),
+  ];
+  RouletteRenderer.prototype.renderEntities.call(
+    { ctx, _theme: Themes.dark, _logicalToPhysicalScale: 2 },
+    { camera: { x: 5, y: 10, zoom: 1 }, size: { x: 600, y: 400 }, entities }
+  );
+  assert.deepEqual(strokes, ['crossing', 'glow', 'rotating']);
+});
+
 test('snapshot memory is bounded and missing or lost canvas contexts fall back to painting', (t) => {
   const { CanvasSnapshot } = loadTypeScriptModule('src/canvasSnapshot.ts');
   const snapshot = new CanvasSnapshot();

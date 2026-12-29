@@ -507,6 +507,16 @@ export class RoundSession {
     return this.state === 'running' && this.roundId === generation;
   }
 
+  // The remaining marbles keep moving after the result is shown.
+  get hasLiveRace(): boolean {
+    return this.state === 'running' || (this.state === 'finished' && this.resultFinalized);
+  }
+
+  prepareNextStep(generation: number): void {
+    if (this.roundId !== generation || !this.simulationActive || !this.hasLiveRace) return;
+    if (!this.hasDeferredCleanup(this.simulation)) this.simulation.prepareNextStep();
+  }
+
   advance(frameDelta: number, speed: number, fastForwardSpeed: number, callbacks: RoundStepCallbacks): number {
     if (
       this.state === 'initializing' ||
@@ -572,7 +582,7 @@ export class RoundSession {
       // current visible world is still live. Ready previews retain their
       // historical one-step-per-frame behavior; running and result-finalized
       // rounds may consume the whole physics budget.
-      shouldContinue: () => this.state === 'running' || (this.state === 'finished' && this.resultFinalized),
+      shouldContinue: () => this.hasLiveRace,
     };
   }
 
@@ -580,8 +590,8 @@ export class RoundSession {
     if (this.state !== 'running') return null;
 
     const { start, end } = this.winnerRange;
-    const lastMarble = this.simulation.getActiveMarblePresentationAt(0);
     const early = this.winners.length > 0 && this.simulation.getCount() === 1;
+    const lastMarble = early ? this.simulation.getActiveMarblePresentationAt(0) : undefined;
     const ranked = early && lastMarble ? [...this.winners, lastMarble] : this.winners;
     if (ranked.length <= end) return null;
 
@@ -620,7 +630,8 @@ export class RoundSession {
   }
 
   resetInterpolationSnapshots(): void {
-    this.simulation.resetInterpolationSnapshots();
+    // A tab may resume between cleanup batches, with some bodies already gone.
+    if (!this.hasDeferredCleanup(this.simulation)) this.simulation.resetInterpolationSnapshots();
   }
 
   private rebuildParticipants(): MarbleSpawnLayout | null {

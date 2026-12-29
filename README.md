@@ -75,6 +75,7 @@ pnpm exec wrangler dev --local
 - `pnpm run check`는 파일을 수정하지 않고 Biome 검사, TypeScript 타입 검사, Node 테스트를 차례로 실행합니다. 자동 수정은 `pnpm run lint:fix`로 분리했습니다.
 - `pnpm run benchmark`는 고정 시드로 Box2D를 400단계 실행하고 1,000명 명단을 다시 동기화합니다. 예열 후 5회 중앙값을 출력합니다. 명단 실험은 `fake-indexeddb`를 사용하며 실제 브라우저 저장 속도와 다를 수 있습니다.
 - `pnpm run build` 후 `pnpm run benchmark:browser`로 대기 화면과 경기 중 처리 시간을 측정합니다. [렌더링 성능 보고서](docs/performance.md)에 화면별 비교 결과와 원본 빌드의 픽셀을 대조하는 방법이 있습니다.
+- `pnpm run benchmark:refresh`는 120Hz 부하를 재현합니다. 고주사율 모니터에서는 `pnpm run benchmark:refresh --headed`로 브라우저의 프레임 간격을 확인할 수 있습니다. Chromium의 합성 횟수도 보려면 `--trace`를 붙입니다. [고주사율 측정 방법과 결과](docs/high-refresh.md)에 지표와 제약을 정리했습니다.
 - 브라우저 검사는 프로덕션 빌드와 별도 로컬 Wrangler 서버를 사용합니다. 포트 8789와 9239를 비워 두세요. 첫 실행 전 Chromium과 WebKit 설치가 필요합니다.
 
 ```sh

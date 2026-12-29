@@ -1,31 +1,20 @@
 const assert = require('node:assert/strict');
-const { existsSync } = require('node:fs');
-const { join, resolve } = require('node:path');
+const { resolve } = require('node:path');
 const { parseArgs } = require('node:util');
-const { chromium, webkit } = require('@playwright/test');
+const { withBuild } = require('./benchmark-page.cjs');
 
 const { values } = parseArgs({
   options: {
     'dist-dir': { type: 'string', default: 'dist' },
     baseline: { type: 'string' },
     profile: { type: 'string', default: 'desktop' },
+    hz: { type: 'string' },
   },
 });
-const profiles = {
-  desktop: { browser: chromium, viewport: { width: 1365, height: 850 }, deviceScaleFactor: 1 },
-  retina: { browser: chromium, viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2 },
-  mobile: {
-    browser: webkit,
-    viewport: { width: 390, height: 844 },
-    deviceScaleFactor: 2,
-    isMobile: true,
-    hasTouch: true,
-  },
-};
 
 // Runs in an isolated browser context. Use the normal update loop with a
 // controlled frame clock, including camera, physics, rank list and minimap.
-async function measureInPage(compare) {
+async function measureInPage({ compare, interval }) {
   const game = window.roulette;
   const session = game._roundSession;
   const renderer = game._renderer;
@@ -41,11 +30,12 @@ async function measureInPage(compare) {
     return random / 4294967296;
   };
   const tick = () => {
-    time += 16;
+    time += interval;
     const now = Date.now;
     Date.now = () => time;
     try {
-      game._update();
+      // Pass the animation timestamp and keep older wall-clock builds comparable.
+      game._update(time);
     } finally {
       Date.now = now;
     }
@@ -138,36 +128,18 @@ async function measureInPage(compare) {
 }
 
 async function measure(directory) {
-  const root = resolve(directory);
-  assert.ok(existsSync(join(root, 'index.html')), `Build first. No index.html in ${root}`);
-  const { browser: engine, ...settings } = profiles[values.profile];
-  const browser = await engine.launch();
-  try {
-    const page = await browser.newPage({ ...settings, locale: 'ko-KR' });
-    const errors = [];
-    page.on('pageerror', (error) => errors.push(error.message));
-    await page.route('**/*', (route) => {
-      const url = new URL(route.request().url());
-      if (url.origin !== 'http://localhost') return route.abort();
-      const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-      if (!/^(assets\/)?[A-Za-z0-9_.-]+$/.test(name) || !existsSync(join(root, name)))
-        return route.fulfill({ status: 404 });
-      return route.fulfill({ path: join(root, name) });
-    });
-    await page.goto('http://localhost/');
-    await page.waitForFunction(() => window.roulette?.isReady && window.roulette.getCount() === 6);
-    const data = await page.evaluate(measureInPage, !!values.baseline);
-    assert.deepEqual(errors, []);
-    console.log(root, values.profile, 'ms/frame, median of 9 batches after warm-up');
-    console.table(data.rows);
-    return data.frames;
-  } finally {
-    await browser.close();
-  }
+  // Preserve the original 16ms benchmark unless a presentation rate is requested.
+  const interval = values.hz === undefined ? 16 : 1000 / Number(values.hz);
+  assert.ok(Number.isFinite(interval) && interval > 0, 'Choose a positive frame rate');
+  const data = await withBuild(directory, values.profile, {}, (page) =>
+    page.evaluate(measureInPage, { compare: !!values.baseline, interval })
+  );
+  console.log(resolve(directory), values.profile, 'ms/frame, median of 9 batches after warm-up');
+  console.table(data.rows);
+  return data.frames;
 }
 
 async function main() {
-  assert.ok(Object.hasOwn(profiles, values.profile), 'Choose desktop, retina or mobile');
   const before = values.baseline && (await measure(values.baseline));
   const after = await measure(values['dist-dir']);
   if (before) {

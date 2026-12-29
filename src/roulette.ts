@@ -19,7 +19,7 @@ import { FastForwader } from './fastForwader';
 import { Minimap } from './minimap';
 import { isRenderScale, type RenderScale, type WinnerRange } from './options';
 import { PresentationEffects } from './presentationEffects';
-import { ProgressMap } from './progressMap';
+import { warmProgressMap } from './progressMapWarmup';
 import { FIXED_PHYSICS_INTERVAL, MAX_CATCH_UP_PHYSICS_STEPS, type RaceRenderState } from './raceSimulation';
 import { RaceStandings } from './raceStandings';
 import { RankRenderer } from './rankRenderer';
@@ -36,6 +36,12 @@ import type { UIObject } from './UIObject';
 import { bound } from './utils/bound.decorator';
 import type { Seed } from './utils/random';
 import { VideoRecorder } from './utils/videoRecorder';
+
+// The solver is only expensive enough to move off the frame callback in
+// dense races. Leave shorter idle slots for input and browser work.
+const MIN_IDLE_MARBLES = 256;
+const MIN_IDLE_MS = 3;
+const TARGET_FRAME_MS = 1000 / 120;
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
@@ -132,7 +138,9 @@ export class Roulette extends EventTarget {
   private _applyingReplay = false;
   private _sharedPreparedRound: (SharedPreparedRound & { activate: () => void }) | null = null;
 
-  private _lastTime: number = 0;
+  private _lastTime?: number;
+  private _idleGeneration?: number;
+  private _nextFrameTime = 0;
   private _catchUp: AbortController | null = null;
   private _updateFrameScheduled = false;
   private readonly _stepCallbacks = this._createStepCallbacks();
@@ -209,7 +217,7 @@ export class Roulette extends EventTarget {
     await this._renderer.init();
     await this._init();
     this._roundSession.markReady();
-    this._update();
+    this._update(performance.now());
   }
 
   public getZoom() {
@@ -230,7 +238,7 @@ export class Roulette extends EventTarget {
 
   @bound
   private _handleVisibilityChange() {
-    this._lastTime = Date.now();
+    this._lastTime = performance.now();
     if (document.hidden || this._catchUp) return;
 
     this._roundSession.resetTiming();
@@ -240,16 +248,14 @@ export class Roulette extends EventTarget {
   }
 
   @bound
-  private _update() {
-    if (this._catchUp) {
-      this._lastTime = Date.now();
-      return;
-    }
-    if (!this._lastTime) this._lastTime = Date.now();
-    const currentTime = Date.now();
-    const frameDelta = currentTime - this._lastTime;
-
-    this._lastTime = currentTime;
+  private _update(frameTime: number) {
+    this._updateFrameScheduled = false;
+    // Use the browser's presentation clock, including fractions of a millisecond.
+    // A reset in another callback may be newer than this frame's timestamp.
+    const previous = this._lastTime ?? frameTime;
+    this._lastTime = Math.max(previous, frameTime);
+    if (this._catchUp) return;
+    const frameDelta = this._lastTime - previous;
 
     const alpha = this._roundSession.advance(frameDelta, this._speed, this.fastForwarder.speed, this._stepCallbacks);
 
@@ -270,15 +276,36 @@ export class Roulette extends EventTarget {
 
     this._render(alpha, renderStates);
     this._scheduleUpdateFrame();
+
+    // On fast displays a dense collision step can consume most of a frame.
+    // Offer it the post-paint idle slot, with the normal synchronous fallback.
+    if (
+      frameDelta > 0 &&
+      frameDelta <= 1000 / 90 &&
+      renderStates.marbles.length >= MIN_IDLE_MARBLES &&
+      this._roundSession.hasLiveRace &&
+      this._idleGeneration === undefined &&
+      typeof window.requestIdleCallback === 'function'
+    ) {
+      this._idleGeneration = this._roundSession.generation;
+      this._nextFrameTime = frameTime + Math.min(TARGET_FRAME_MS, frameDelta);
+      window.requestIdleCallback(this._preparePhysicsStep);
+    }
+  }
+
+  @bound
+  private _preparePhysicsStep(deadline: IdleDeadline): void {
+    const generation = this._idleGeneration;
+    this._idleGeneration = undefined;
+    if (generation === undefined || this._catchUp || document.hidden) return;
+    if (Math.min(deadline.timeRemaining(), this._nextFrameTime - performance.now()) < MIN_IDLE_MS) return;
+    this._roundSession.prepareNextStep(generation);
   }
 
   private _scheduleUpdateFrame(): void {
     if (this._updateFrameScheduled) return;
     this._updateFrameScheduled = true;
-    window.requestAnimationFrame(() => {
-      this._updateFrameScheduled = false;
-      this._update();
-    });
+    window.requestAnimationFrame(this._update);
   }
 
   private _createStepCallbacks(
@@ -735,10 +762,7 @@ export class Roulette extends EventTarget {
 
   private _prepareProgressMap(): void {
     const stage = this._roundSession.currentStage;
-    if (!stage) return;
-    this._scheduleBackgroundWork(() => {
-      if (stage === this._roundSession.currentStage) ProgressMap.for(stage);
-    });
+    if (stage) warmProgressMap(stage);
   }
 
   private _render(alpha: number, renderStates: RaceRenderState) {
@@ -972,7 +996,7 @@ export class Roulette extends EventTarget {
       }
 
       this._roundSession.resetInterpolationSnapshots();
-      this._lastTime = Date.now();
+      this._lastTime = performance.now();
       this._catchUp = null;
       this._scheduleUpdateFrame();
       if (goalDetail) this.dispatchEvent(new CustomEvent('goal', { detail: goalDetail }));
@@ -990,7 +1014,7 @@ export class Roulette extends EventTarget {
     this._catchUp = null;
     this._roundSession.reset();
     this._presentationEffects.clear();
-    this._lastTime = Date.now();
+    this._lastTime = performance.now();
     this._scheduleUpdateFrame();
   }
 
@@ -1604,7 +1628,7 @@ export class Roulette extends EventTarget {
     this._invalidateRecording();
     this._presentationEffects.clear();
     this._roundSession.reset();
-    this._lastTime = Date.now();
+    this._lastTime = performance.now();
     this._scheduleFairnessPrecompute();
   }
 

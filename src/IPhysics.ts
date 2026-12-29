@@ -39,6 +39,9 @@ export interface IPhysics {
 
   start(ruleset?: SimulationRuleset): void;
 
+  /** Optional one-step lookahead. Only step() may publish contacts or consume it. */
+  readonly hasPreparedStep?: boolean;
+  prepareStep?(deltaSeconds: number): void;
   step(deltaSeconds: number): void;
 
   dispose?(): void;

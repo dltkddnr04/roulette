@@ -3,7 +3,7 @@ import { CanvasSnapshot } from './canvasSnapshot';
 import { canvasHeight, canvasWidth, initialZoom, Themes, winnerAreaHeight } from './data/constants';
 import type { StageDef } from './data/maps';
 import { getLocaleRevision, translate } from './localization';
-import { type MarbleColors, renderMarble } from './marbleRenderer';
+import { type MarbleColors, type MarbleRenderOptions, renderMarble } from './marbleRenderer';
 import { MINIMAP_INSET, MINIMAP_WIDTH } from './minimap';
 import { isRenderScale, type RenderScale, type WinnerRange } from './options';
 import type { PresentationEffectsRenderState } from './presentationEffects';
@@ -111,6 +111,20 @@ function getShapeBounds(shape: EntityShape): Rect {
   }
   shapeBounds.set(shape, bounds);
   return bounds;
+}
+
+// Long winding walls can have bounds spanning the entire track. Reject only
+// if every segment lies outside the padded viewport. Any potentially visible
+// stroke keeps its full original path, joins and shadow surface.
+function wallInView(points: [number, number][], x: number, y: number, w: number, h: number): boolean {
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    if ((a[1] < y - h && b[1] < y - h) || (a[1] > y + h && b[1] > y + h)) continue;
+    if ((a[0] < x - w && b[0] < x - w) || (a[0] > x + w && b[0] > x + w)) continue;
+    return true;
+  }
+  return false;
 }
 
 const kkwak = new URL('../assets/images/kkwak.png', import.meta.url);
@@ -467,6 +481,11 @@ export class RouletteRenderer {
           y + bounds.h < -halfHeight - margin
         )
           continue;
+        if (
+          shape.type === 'polyline' &&
+          !wallInView(shape.points, camera.x - entity.x, camera.y - entity.y, halfWidth + margin, halfHeight + margin)
+        )
+          continue;
       }
       if (rotating) stable = false;
       this.ctx.save();
@@ -559,7 +578,15 @@ export class RouletteRenderer {
     const right = camera.x + halfWidth;
     const top = camera.y - halfHeight;
     const bottom = camera.y + halfHeight;
-    const transform = this.ctx.getTransform();
+    const options: MarbleRenderOptions = {
+      colors: this._marbleColors,
+      zoom,
+      transform: this.ctx.getTransform(),
+      outline: false,
+      skin: undefined,
+      theme: this._theme,
+      skillsEnabled,
+    };
     this.ctx.font = '12pt sans-serif';
     this.ctx.shadowBlur = 0;
     for (let i = 0; i < marbles.length; i++) {
@@ -569,15 +596,9 @@ export class RouletteRenderer {
       // Start loading every named skin on its first frame even if it is off screen.
       const skin = this.getMarbleImage(marble.name);
       if (x + radius < left || x - radius > right || y + radius < top || y - radius > bottom) continue;
-      renderMarble(this.ctx, marble, {
-        colors: this._marbleColors,
-        zoom,
-        transform,
-        outline: i >= firstIndex && i <= lastIndex,
-        skin,
-        theme: this._theme,
-        skillsEnabled,
-      });
+      options.outline = i >= firstIndex && i <= lastIndex;
+      options.skin = skin;
+      renderMarble(this.ctx, marble, options);
     }
   }
 

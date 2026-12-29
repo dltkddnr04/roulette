@@ -32,6 +32,15 @@ const LIFT_MARGIN = MARBLE_RADIUS + 0.5;
 /** 튕겨 내는 장애물(탄성 1 초과) 표면에서 이 거리 안은 올라갈 수 있다고 본다 */
 const BOUNCE_RANGE = 1.5;
 
+/** Transfer format for an exactly computed progress grid. */
+export type ProgressGrid = {
+  cols: number;
+  rows: number;
+  minX: number;
+  minY: number;
+  dist: Float32Array;
+};
+
 export class ProgressMap {
   readonly cols: number;
   readonly rows: number;
@@ -40,7 +49,15 @@ export class ProgressMap {
   /** 칸마다 결승까지 거리. BLOCKED 는 벽, Infinity 는 결승선과 이어지지 않은 칸 */
   private readonly dist: Float32Array;
 
-  private constructor(stage: StageDef) {
+  private constructor(stage: StageDef, grid?: ProgressGrid) {
+    if (grid) {
+      this.cols = grid.cols;
+      this.rows = grid.rows;
+      this.minX = grid.minX;
+      this.minY = grid.minY;
+      this.dist = grid.dist;
+      return;
+    }
     const entities = (stage.entities ?? []).filter(isBlocking);
 
     let minX = Infinity;
@@ -70,6 +87,34 @@ export class ProgressMap {
   }
 
   private static cache = new WeakMap<StageDef, ProgressMap>();
+
+  static has(stage: StageDef): boolean {
+    return ProgressMap.cache.has(stage);
+  }
+
+  /** Used by the worker to transfer its completed grid without copying it. */
+  toGrid(): ProgressGrid {
+    const { cols, rows, minX, minY, dist } = this;
+    return { cols, rows, minX, minY, dist };
+  }
+
+  /** A synchronous lookup may already have populated the cache while warming. */
+  static installGrid(stage: StageDef, grid: ProgressGrid): void {
+    if (ProgressMap.cache.has(stage)) return;
+    if (
+      !grid ||
+      !Number.isSafeInteger(grid.cols) ||
+      grid.cols <= 0 ||
+      !Number.isSafeInteger(grid.rows) ||
+      grid.rows <= 0 ||
+      !Number.isFinite(grid.minX) ||
+      !Number.isFinite(grid.minY) ||
+      !(grid.dist instanceof Float32Array) ||
+      grid.dist.length !== grid.cols * grid.rows
+    )
+      return;
+    ProgressMap.cache.set(stage, new ProgressMap(stage, grid));
+  }
 
   /** 같은 맵 객체면 다시 만들지 않는다 */
   static for(stage: StageDef): ProgressMap {

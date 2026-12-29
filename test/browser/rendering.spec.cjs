@@ -131,3 +131,93 @@ test('reused canvas regions match live painting through scene and result changes
     released: true,
   });
 });
+
+test('the progress worker transfers a grid once per map and releases each worker', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.grids = [];
+    window.Worker = class extends Worker {
+      constructor(url, options) {
+        super(url, options);
+        if (!String(url).includes('progressMapWorker')) return;
+        const record = { valid: false, terminated: false };
+        window.grids.push(record);
+        this.addEventListener('message', ({ data }) => {
+          record.valid = data.dist instanceof Float32Array && data.dist.length === data.cols * data.rows;
+        });
+        const stop = this.terminate.bind(this);
+        this.terminate = () => {
+          record.terminated = true;
+          stop();
+        };
+      }
+    };
+  });
+  await page.goto('/join?room=1234567890');
+  await expect(page.locator('#participant-display-name')).toBeVisible();
+  expect(await page.evaluate(() => window.grids)).toEqual([]);
+  await page.goto('/');
+  await page.waitForFunction(() => window.roulette?.isReady && window.roulette.getCount() === 6);
+  const ready = { valid: true, terminated: true };
+  await expect.poll(() => page.evaluate(() => window.grids)).toEqual([ready]);
+  await page.evaluate(() => window.roulette.setMap(1));
+  await expect.poll(() => page.evaluate(() => window.grids)).toEqual([ready, ready]);
+  await page.evaluate(() => window.roulette.setMap(0));
+  expect(await page.evaluate(() => window.grids)).toEqual([ready, ready]);
+});
+
+test('high-refresh frames interpolate motion between identical 10ms physics ticks without a worker', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    window.Worker = class extends Worker {
+      constructor(url, options) {
+        if (String(url).includes('progressMapWorker')) throw new Error('Worker disabled');
+        super(url, options);
+      }
+    };
+  });
+  await page.goto('/');
+  await page.waitForFunction(() => window.roulette?.isReady && window.roulette.getCount() === 6);
+  const runs = await page.evaluate(async () => {
+    const game = window.roulette;
+    game._scheduleUpdateFrame = () => {};
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const session = game._roundSession;
+    const render = game._render.bind(game);
+    return [60, 120, 144, 240].map((hz) => {
+      game.reset();
+      game.setMap(0);
+      game.setSeed(4932);
+      game.setMarbles(['A*3', 'B*3'], 200000);
+      const generation = session.prepareStart();
+      if (!session.activate(generation)) throw Error('Activation failed');
+      game._camera.startFollowingMarbles();
+      game._lastTime = 1000;
+      let draws = 0;
+      let interpolated = 0;
+      let lastTick;
+      let lastY;
+      game._render = (alpha, frame) => {
+        draws++;
+        const tick = session.getPhysicsTick();
+        const y = frame.marbles.find((m) => m.id === 0).position.y;
+        if (tick === lastTick && y !== lastY) interpolated++;
+        lastTick = tick;
+        lastY = y;
+        render(alpha, frame);
+      };
+      for (let i = 1; i <= hz; i++) {
+        if (hz > 60) session.prepareNextStep(generation);
+        game._update(1000 + (i * 1000) / hz);
+      }
+      const positions = session.getRenderStates(1).marbles.map(({ id, position }) => [id, position]);
+      return { hz, draws, interpolated, ticks: session.getPhysicsTick(), positions };
+    });
+  });
+  for (const run of runs) {
+    expect(run.draws).toBe(run.hz);
+    expect(run.ticks).toBe(100);
+    expect(run.positions).toEqual(runs[0].positions);
+    if (run.hz > 100) expect(run.interpolated).toBeGreaterThanOrEqual(run.hz - 103);
+  }
+});

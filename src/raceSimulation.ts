@@ -134,6 +134,8 @@ export class RaceSimulation {
   // sample per step serves ranking, skills, finish checks and interpolation.
   private readonly stepPositions: Transform[] = [];
   private readonly liveMarbles: MarbleRenderState[] = [];
+  private readonly liveEntities: MapEntityRenderState[] = [];
+  private readonly movingEntities: MapEntityRenderState[] = [];
   private previousMarbleTransforms: Transform[] = [];
   private currentMarbleTransforms: Transform[] = [];
 
@@ -251,6 +253,15 @@ export class RaceSimulation {
     return shouldContinue();
   }
 
+  private beginMarbleReplacement(seed: Seed, clearExisting: boolean): void {
+    if (clearExisting) this.clearMarbles();
+    // An in-place replacement reuses the stage. Finish its pending solver
+    // step before creating bodies that did not participate in that step.
+    if (this.physics.hasPreparedStep) this.physics.step(FIXED_PHYSICS_INTERVAL / 1000);
+    this.seed = seed;
+    this.randomSource.reset(this.seed);
+  }
+
   replaceMarbles(
     participants: readonly MarbleParticipant[],
     totalCount: number,
@@ -258,9 +269,7 @@ export class RaceSimulation {
     seed: Seed = this.prepareSeedForRebuild(),
     clearExisting = true
   ): void {
-    if (clearExisting) this.clearMarbles();
-    this.seed = seed;
-    this.randomSource.reset(this.seed);
+    this.beginMarbleReplacement(seed, clearExisting);
 
     const orders = this.createMarbleOrders(totalCount);
     participants.forEach((participant) => {
@@ -287,9 +296,7 @@ export class RaceSimulation {
     shouldContinue: () => boolean = () => true
   ): Promise<boolean> {
     if (!shouldContinue()) return false;
-    if (clearExisting) this.clearMarbles();
-    this.seed = seed;
-    this.randomSource.reset(this.seed);
+    this.beginMarbleReplacement(seed, clearExisting);
 
     const orders = this.createMarbleOrders(totalCount);
     const effectiveBatchSize = Math.max(1, Math.floor(batchSize));
@@ -334,9 +341,13 @@ export class RaceSimulation {
   }
 
   resetInterpolationSnapshots(): void {
-    this.samplePositions();
-    this.captureCurrentMarbleTransforms();
-    this.currentEntities = this.physics.getEntityRenderStates();
+    // On visibility changes collapse to the last published tick. The world
+    // may already hold the next tick, while stepPositions still holds this one.
+    if (!this.physics.hasPreparedStep) {
+      this.samplePositions();
+      this.captureCurrentMarbleTransforms();
+      this.currentEntities = this.physics.getEntityRenderStates();
+    }
     this.capturePreviousTransforms();
     this.captureCurrentMarbleTransforms();
   }
@@ -371,6 +382,11 @@ export class RaceSimulation {
 
   getEntityRenderStates(alpha: number, borrow = false): MapEntityRenderState[] {
     return this.getInterpolatedEntities(alpha, borrow);
+  }
+
+  /** Do only the fixed solver work. Time, snapshots, skills and events wait for advance(). */
+  prepareNextStep(): void {
+    if (this.marbles.length > 0) this.physics.prepareStep?.(FIXED_PHYSICS_INTERVAL / 1000);
   }
 
   advance(frameDelta: number, speed: number, fastForwardSpeed: number, callbacks: SimulationStepCallbacks): number {
@@ -541,6 +557,8 @@ export class RaceSimulation {
   private clearMarbleStateForNewWorld(): void {
     this.marbles = [];
     this.liveMarbles.length = 0;
+    this.liveEntities.length = 0;
+    this.movingEntities.length = 0;
     this.stepPositions.length = 0;
     this.previousMarbleTransforms.length = 0;
     this.currentMarbleTransforms.length = 0;
@@ -564,7 +582,10 @@ export class RaceSimulation {
     // Avoid rebuilding a map on every fixed step. Indices only move when an
     // obstacle disappears, and only visible frames need the matching pair.
     let byId: Map<number, Readonly<MapEntityRenderState>> | undefined;
-    return this.currentEntities.map((entity, index) => {
+    const frames = borrow ? this.liveEntities : [];
+    frames.length = this.currentEntities.length;
+    for (let index = 0; index < this.currentEntities.length; index++) {
+      const entity = this.currentEntities[index];
       let previous: Readonly<MapEntityRenderState> | undefined = this.previousEntities[index];
       if (previous?.id !== entity.id) {
         byId ??= new Map(this.previousEntities.map((item) => [item.id, item]));
@@ -575,14 +596,21 @@ export class RaceSimulation {
         !previous ||
         (previous.x === entity.x && previous.y === entity.y && previous.angle === entity.angle)
       ) {
-        return borrow ? entity : { ...entity };
+        frames[index] = borrow ? entity : { ...entity };
+        continue;
       }
 
-      return {
-        ...entity,
-        ...interpolateTransform(previous, entity, alpha),
-      };
-    });
+      // Keep writable interpolation buffers separate from frozen static
+      // physics snapshots. A breakable obstacle can shift the next index.
+      let frame = borrow ? this.movingEntities[index] : undefined;
+      if (!frame || frame.id !== entity.id || frame.shape !== entity.shape) {
+        frame = { ...entity };
+        if (borrow) this.movingEntities[index] = frame;
+      }
+      interpolateTransform(previous, entity, alpha, frame);
+      frames[index] = frame;
+    }
+    return frames;
   }
 
   private createMarbleOrders(totalCount: number): number[] {

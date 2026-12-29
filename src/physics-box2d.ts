@@ -26,6 +26,7 @@ export class Box2dPhysics implements IPhysics {
   private Box2D!: Box2DModule;
   private world!: Box2D.b2World;
   private worldDestroyed = false;
+  private preparedDelta?: number;
   private ruleset: SimulationRuleset = CURRENT_SIMULATION_RULESET;
 
   // Objects created with new own WASM memory. Objects returned by a world
@@ -101,6 +102,7 @@ export class Box2dPhysics implements IPhysics {
   }
 
   dispose(): void {
+    this.preparedDelta = undefined;
     const pending = this.stageLoadState?.pendingEntity;
     if (pending) this.Box2D.destroy(pending.fixtureDef);
     this.stageLoadState = null;
@@ -380,14 +382,35 @@ export class Box2dPhysics implements IPhysics {
     return false;
   }
 
-  step(deltaSeconds: number): void {
+  get hasPreparedStep(): boolean {
+    return this.preparedDelta !== undefined;
+  }
+
+  private solve(deltaSeconds: number): void {
     this.deleteCandidates.forEach((body) => {
       this.world.DestroyBody(body);
     });
     this.deleteCandidates.length = 0;
 
     this.world.Step(deltaSeconds, 6, 2);
+  }
 
+  prepareStep(deltaSeconds: number): void {
+    if (this.hasPreparedStep) return;
+    this.solve(deltaSeconds);
+    this.preparedDelta = deltaSeconds;
+  }
+
+  step(deltaSeconds: number): void {
+    if (this.hasPreparedStep) {
+      if (this.preparedDelta !== deltaSeconds) throw new Error('Prepared step duration changed');
+      this.preparedDelta = undefined;
+    } else {
+      this.solve(deltaSeconds);
+    }
+
+    // Wait for the logical tick before publishing breakable obstacles. If the
+    // race was cleared in the interim, its removed marbles no longer touch them.
     for (let i = this.entities.length - 1; i >= 0; i--) {
       const entity = this.entities[i];
       if (entity.destroyOnContact && this.isTouchingAny(entity.body)) {

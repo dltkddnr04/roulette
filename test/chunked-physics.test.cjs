@@ -215,7 +215,13 @@ test('deferred finish cleanup destroys marble bodies in bounded batches', async 
   assert.equal(beforeCleanup.cleanupBatchCalls, 0);
   assert.equal(beforeCleanup.maxCleanupBatch, 0);
   assert.equal(session.getResult().length, 1);
+  let preparations = 0;
+  physics.prepareStep = () => preparations++;
+  session.prepareNextStep(generation);
+  assert.equal(preparations, 1);
   session.setParticipants(['A*1000']);
+  session.prepareNextStep(generation);
+  assert.equal(preparations, 1);
 
   await waitForTask();
   const firstBatch = physics.counters();
@@ -223,6 +229,7 @@ test('deferred finish cleanup destroys marble bodies in bounded batches', async 
   assert.equal(firstBatch.maxCleanupBatch, 64);
   assert.ok(firstBatch.marbleCount > 0);
   assert.equal(firstBatch.destroyedBodies, 65);
+  assert.doesNotThrow(() => session.resetInterpolationSnapshots());
 
   for (let attempt = 0; physics.counters().marbleCount > 0 && attempt < 40; attempt++) {
     await waitForTask();
@@ -565,6 +572,62 @@ test('breakable obstacles consider all contacts, regardless of broad-phase conta
   });
 });
 
+test('idle solver work cannot change the presented frame or publish a contact before its tick', async () => {
+  await withNodeBox2d(async () => {
+    const stage = {
+      finish: { y: 20 },
+      entities: [
+        {
+          type: 'kinematic',
+          position: { x: 5, y: 5 },
+          shape: { type: 'box', halfWidth: 2.2, halfHeight: 0.1, rotation: Math.PI / 4 },
+          props: { angularVelocity: 1, restitution: 1.3, destroyOnContact: true },
+        },
+      ],
+    };
+    const session = new RoundSession(new RaceSimulation(undefined, 88));
+    await session.init();
+    const sim = session.simulation;
+    const callbacks = { onImpact() {}, onFinish() {}, afterStep: () => 1, onStepComplete() {} };
+    try {
+      session.loadStage(stage);
+      session.markReady();
+      sim.replaceMarbles([{ name: 'A', count: 1, weight: 1 }], 1, [{ x: 5, y: 4.8 }]);
+      session.configuredCount = 1;
+      const generation = session.prepareStart();
+      session.prepareNextStep(generation);
+      assert.equal(sim.physics.hasPreparedStep, false);
+      assert.equal(session.activate(generation), true);
+      session.prepareNextStep(generation - 1);
+      assert.equal(sim.physics.hasPreparedStep, false);
+      const snapshot = session.getRenderStates(1);
+      session.prepareNextStep(generation);
+      assert.equal(sim.physics.hasPreparedStep, true);
+      session.prepareNextStep(generation);
+      assert.equal(session.advance(8, 1, 1, callbacks), 0.8);
+      assert.equal(session.getPhysicsTick(), 0);
+      assert.deepEqual(session.getRenderStates(0.8), snapshot);
+      session.resetTiming();
+      session.resetInterpolationSnapshots();
+      assert.deepEqual(session.getRenderStates(1), snapshot);
+      session.advance(10, 1, 1, callbacks);
+      assert.equal(session.getPhysicsTick(), 1);
+      assert.equal(sim.physics.hasPreparedStep, false);
+      assert.equal(session.getRenderStates(1).entities.length, 0);
+      assert.deepEqual(session.getRenderStates(0).marbles[0].position, snapshot.marbles[0].position);
+      session.prepareNextStep(generation);
+      assert.equal(sim.physics.hasPreparedStep, true);
+      session.reset();
+      assert.equal(sim.physics.hasPreparedStep, false);
+      session.prepareNextStep(generation);
+      assert.equal(sim.physics.hasPreparedStep, false);
+      assert.equal(session.getRenderStates(1).entities.length, 1);
+    } finally {
+      sim.dispose();
+    }
+  });
+});
+
 test('old and current rulesets reproduce the correct finish ticks and marble IDs on all bundled maps', async () => {
   await withNodeBox2d(async () => {
     const { stages } = loadTypeScriptModule('src/data/maps.ts');
@@ -662,7 +725,10 @@ test('old and current rulesets reproduce the correct finish ticks and marble IDs
             },
             onStepComplete() {},
           };
-          for (let frame = 0; frame < 1000 && sim.getCount() > 0; frame++) sim.advance(80, 1, 1, callbacks);
+          for (let frame = 0; frame < 1000 && sim.getCount() > 0; frame++) {
+            if (frame % 2 === 0) sim.prepareNextStep();
+            sim.advance(80, 1, 1, callbacks);
+          }
           assert.deepEqual(finished, (ruleset === 1 ? expected : withFixedContacts)[index], stage.title);
         } finally {
           sim.dispose();
@@ -801,6 +867,7 @@ test('synchronous frame reuse matches independent snapshots and never changes a 
         const frame = simulation.getRenderStates(alpha, true);
         assert.deepEqual(frame, simulation.getRenderStates(alpha));
         assert.equal(frame.marbles, live.marbles);
+        assert.equal(frame.entities, live.entities);
         for (const m of frame.marbles) assert.equal(m, initialById.get(m.id));
       }
       assert.deepEqual(snapshot, original);
