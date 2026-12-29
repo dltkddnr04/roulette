@@ -26,6 +26,9 @@ export const DEFAULT_MARBLE_SPAWN: MarbleSpawnDefinition = {
   maxUnshiftedRows: 5,
 };
 
+/** A rectangle centered at (x, y), measured in world units. */
+export type CameraZone = VectorLike & { w: number; h: number };
+
 export type StageDef = {
   title: string;
   entities?: MapEntity[];
@@ -34,6 +37,8 @@ export type StageDef = {
   };
   camera: {
     zoomTriggerY: number;
+    cameraZones?: CameraZone[];
+    zoomZones?: CameraZone[];
   };
   spawn: MarbleSpawnDefinition;
   branding?: BrandingBoard[];
@@ -915,7 +920,11 @@ export const stages: StageDef[] = [
   {
     title: 'Pot of greed',
     finish: { y: 91 },
-    camera: { zoomTriggerY: 92.5 },
+    camera: {
+      zoomTriggerY: 92.5,
+      cameraZones: [{ x: 13, y: 74, w: 24, h: 28 }],
+      zoomZones: [{ x: 13, y: 77, w: 8, h: 10 }],
+    },
     spawn: DEFAULT_MARBLE_SPAWN,
     branding: [{ x: 13.0, y: 75.5, w: 9.5, h: 2.375 }],
     entities: [

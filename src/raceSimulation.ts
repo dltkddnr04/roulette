@@ -25,7 +25,12 @@ export type MarbleParticipant = Readonly<{
 export type SimulationStepCallbacks = {
   onImpact: (position: VectorLike) => void;
   onFinish: (marble: MarblePresentationState) => void;
-  afterStep: () => number;
+  /** Borrowed snapshots for the duration of this callback. Positions are indexed by marble id. */
+  afterStep: (
+    tick: number,
+    active: readonly { readonly id: number }[],
+    positions: readonly Readonly<VectorLike>[]
+  ) => number;
   onStepComplete: () => void;
   /**
    * Headless callers can skip interpolation snapshots because they consume
@@ -351,14 +356,6 @@ export class RaceSimulation {
     return this.marbles.length;
   }
 
-  getActiveMarbleY(index: number): number | undefined {
-    return this.marbles[index]?.y;
-  }
-
-  hasActiveMarbleAt(index: number): boolean {
-    return this.marbles[index] !== undefined;
-  }
-
   getActiveMarblePresentationAt(index: number): MarblePresentationState | undefined {
     return this.marbles[index]?.getPresentationState();
   }
@@ -459,7 +456,7 @@ export class RaceSimulation {
     }
     this.updateMarbles(callbacks);
 
-    this.timeScale = callbacks.afterStep();
+    this.timeScale = callbacks.afterStep(this.physicsTick, this.marbles, this.stepPositions);
     if (captureRenderState) this.captureCurrentMarbleTransforms();
   }
 

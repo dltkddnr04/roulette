@@ -1,4 +1,4 @@
-import { Camera } from './camera';
+import { Camera, focusIntensity } from './camera';
 import { canvasHeight, canvasWidth, initialZoom, Themes, zoomThreshold } from './data/constants';
 import { stages } from './data/maps';
 import type {
@@ -19,7 +19,9 @@ import { FastForwader } from './fastForwader';
 import { Minimap } from './minimap';
 import { isRenderScale, type RenderScale, type WinnerRange } from './options';
 import { PresentationEffects } from './presentationEffects';
+import { ProgressMap } from './progressMap';
 import { FIXED_PHYSICS_INTERVAL, MAX_CATCH_UP_PHYSICS_STEPS, type RaceRenderState } from './raceSimulation';
+import { RaceStandings } from './raceStandings';
 import { RankRenderer } from './rankRenderer';
 import { type ReplayDescriptor, type RouletteState, type ThemeName, validateReplayDescriptor } from './replay';
 import { RouletteRenderer } from './rouletteRenderer';
@@ -146,7 +148,7 @@ export class Roulette extends EventTarget {
   protected _camera: Camera = new Camera();
   protected _renderer: RouletteRenderer;
 
-  private _goalDist: number = Infinity;
+  private readonly _standings = new RaceStandings();
 
   private _uiObjects: UIObject[] = [];
 
@@ -254,10 +256,13 @@ export class Roulette extends EventTarget {
     const renderStates = this._roundSession.getRenderStates(alpha);
     const stage = this._roundSession.currentStage;
     if (stage) {
+      if (this.roundState !== 'ready') {
+        renderStates.marbles = this._standings.forDisplay(this._roundSession.generation, renderStates.marbles);
+      }
       this._camera.update({
         marbleRenderStates: renderStates.marbles,
         stage,
-        needToZoom: this._goalDist < zoomThreshold,
+        viewSize: { x: this._renderer.width / initialZoom, y: this._renderer.height / initialZoom },
         targetIndex: this._roundSession.winnerCount > 0 ? this._targetIndex : 0,
         deltaTime: frameDelta,
       });
@@ -287,12 +292,30 @@ export class Roulette extends EventTarget {
       onFinish: (_marble, isWinningRank) => {
         if (!isCatchUp && isWinningRank) this._presentationEffects.shot(this._renderer.width, this._renderer.height);
       },
-      afterStep: () => {
-        const targetIndex = this._targetIndex;
-        const topY = this._roundSession.getActiveMarbleY(targetIndex) ?? 0;
-        const stage = this._roundSession.currentStage;
-        this._goalDist = Math.abs(stage ? stage.camera.zoomTriggerY - topY : Infinity);
-        const timeScale = this._calcTimeScale();
+      afterStep: (tick, active, positions) => {
+        const session = this._roundSession;
+        const stage = session.currentStage;
+        if (!stage || session.roundState === 'ready') return 1;
+        this._standings.update(stage, session.generation, tick * FIXED_PHYSICS_INTERVAL, active, positions);
+        let timeScale = 1;
+        const index = this._targetIndex;
+        if (index >= 0 && index < active.length && active.length > 1) {
+          if (session.ruleset === 1) {
+            // Unversioned replays also retain their original slow-motion timing.
+            const distance = Math.abs(stage.camera.zoomTriggerY - positions[active[index].id].y);
+            timeScale = Math.max(0.2, Math.min(1, distance / zoomThreshold));
+          } else {
+            const target = this._standings.idAt(index);
+            const rival = this._standings.idAt(index + 1) ?? this._standings.idAt(index - 1);
+            if (target !== undefined && rival !== undefined) {
+              const intensity = Math.max(
+                focusIntensity(stage, positions[target]),
+                focusIntensity(stage, positions[rival])
+              );
+              timeScale = Math.max(0.2, 1 - intensity);
+            }
+          }
+        }
         this._checkFinish(deferGoalEvent);
         return timeScale;
       },
@@ -465,7 +488,7 @@ export class Roulette extends EventTarget {
       seed: plan.seed,
       reservationId: plan.reservationId,
     });
-    this._standbyScheduleCancel = this._scheduleStandbyPreparation(prepare);
+    this._standbyScheduleCancel = this._scheduleBackgroundWork(prepare);
   }
 
   private _beginStandbyPreparation(plan: FairnessPrecomputedPlan, token: number): Promise<unknown> {
@@ -562,7 +585,7 @@ export class Roulette extends EventTarget {
    * preparation. requestIdleCallback is preferred; the frame fallback waits
    * until after a paint, and the timer fallback yields to a later task.
    */
-  private _scheduleStandbyPreparation(callback: () => void): () => void {
+  private _scheduleBackgroundWork(callback: () => void): () => void {
     const scope = globalThis as typeof globalThis & {
       requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
       cancelIdleCallback?: (handle: number) => void;
@@ -710,22 +733,12 @@ export class Roulette extends EventTarget {
     }
   }
 
-  private _calcTimeScale(): number {
+  private _prepareProgressMap(): void {
     const stage = this._roundSession.currentStage;
-    if (!stage) return 1;
-    const targetIndex = this._targetIndex;
-    const targetMarbleY = this._roundSession.getActiveMarbleY(targetIndex);
-    const winnerRange = this._roundSession.getWinnerRange();
-    if (this._roundSession.winnerCount <= winnerRange.end && this._goalDist < zoomThreshold) {
-      if (
-        targetMarbleY !== undefined &&
-        targetMarbleY > stage.camera.zoomTriggerY - zoomThreshold * 1.2 &&
-        (this._roundSession.hasActiveMarbleAt(targetIndex - 1) || this._roundSession.hasActiveMarbleAt(targetIndex + 1))
-      ) {
-        return Math.max(0.2, this._goalDist / zoomThreshold);
-      }
-    }
-    return 1;
+    if (!stage) return;
+    this._scheduleBackgroundWork(() => {
+      if (stage === this._roundSession.currentStage) ProgressMap.for(stage);
+    });
   }
 
   private _render(alpha: number, renderStates: RaceRenderState) {
@@ -770,6 +783,7 @@ export class Roulette extends EventTarget {
     this.fastForwarder = this.createFastForwader();
     this.addUiObject(this.fastForwarder);
     this._roundSession.loadStage(stages[0]);
+    this._prepareProgressMap();
     this._camera.initializePosition();
     this._fairnessCoordinator.initializeBackgroundResources();
   }
@@ -975,7 +989,6 @@ export class Roulette extends EventTarget {
     this._catchUp = null;
     this._roundSession.reset();
     this._presentationEffects.clear();
-    this._goalDist = Infinity;
     this._lastTime = Date.now();
     this._scheduleUpdateFrame();
   }
@@ -1591,7 +1604,6 @@ export class Roulette extends EventTarget {
     this._presentationEffects.clear();
     this._roundSession.reset();
     this._lastTime = Date.now();
-    this._goalDist = Infinity;
     this._scheduleFairnessPrecompute();
   }
 
@@ -1697,6 +1709,7 @@ export class Roulette extends EventTarget {
     this._invalidateRecording();
     this._presentationEffects.clear();
     this._roundSession.setMap(stages[index]);
+    this._prepareProgressMap();
     this._camera.initializePosition();
     this._scheduleFairnessPrecompute();
   }

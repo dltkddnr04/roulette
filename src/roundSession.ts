@@ -598,14 +598,6 @@ export class RoundSession {
     return this.state === 'running' ? this.simulation.getCount() : this.configuredCount;
   }
 
-  getActiveMarbleY(index: number): number | undefined {
-    return this.simulation.getActiveMarbleY(index);
-  }
-
-  hasActiveMarbleAt(index: number): boolean {
-    return this.simulation.hasActiveMarbleAt(index);
-  }
-
   getActiveMarblePresentationAt(index: number): MarblePresentationState | undefined {
     return this.simulation.getActiveMarblePresentationAt(index);
   }
