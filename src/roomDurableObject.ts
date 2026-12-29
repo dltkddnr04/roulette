@@ -443,7 +443,7 @@ function messageByteLength(value: string): number {
 }
 
 export class RoomDurableObject {
-  private readonly fallbackAttachments = new WeakMap<object, SocketAttachment>();
+  private readonly attachments = new WeakMap<object, SocketAttachment>();
 
   constructor(private readonly state: DurableObjectStateLike) {
     this.ensureTable();
@@ -542,11 +542,14 @@ export class RoomDurableObject {
     }
   }
 
-  async webSocketClose(webSocket: WebSocket): Promise<void> {
+  async webSocketClose(webSocket: WebSocket, code = 1000): Promise<void> {
     const socket = webSocket as RoomWebSocket;
     const attachment = this.getAttachment(socket);
-    this.fallbackAttachments.delete(socket);
-    if (!attachment.authenticated || attachment.role !== 'host') return;
+    // Complete the close handshake even when the peer initiated it. The
+    // disconnect of a replaced host must not invalidate its successor's work.
+    this.setAttachment(socket, { role: 'unknown', authenticated: false });
+    this.safeClose(socket, code >= 3000 && code <= 4999 ? code : 1000, '');
+    if (!attachment.authenticated || attachment.role !== 'host' || this.isHostConnected()) return;
 
     const state = this.readState();
     if (!state) return;
@@ -557,8 +560,6 @@ export class RoomDurableObject {
       for (const request of pending) this.failSyncRequest(request, 'host_unavailable');
     }
     if (state.status !== 'open' || state.scheduledRound?.status !== 'scheduled') return;
-    if (this.isHostConnected()) return;
-
     state.hostDisconnectCheckAt = Date.now() + HOST_DISCONNECT_GRACE_MS;
     this.writeState(state);
     await this.scheduleAlarm(state);
@@ -618,6 +619,7 @@ export class RoomDurableObject {
       return jsonError('invalid_request', 'Room creation payload is invalid', 400);
     }
 
+    const hostTokenHash = await hashSecret(body.hostToken);
     const existing = this.readState();
     if (existing) return jsonError('room_exists', 'Room already exists', 409);
 
@@ -637,7 +639,7 @@ export class RoomDurableObject {
       joinsOpen: true,
       participants: [],
       pendingSyncRequests: [],
-      hostTokenHash: await hashSecret(body.hostToken),
+      hostTokenHash,
       nextParticipantOrder: 0,
       nextSequence: 0,
     };
@@ -901,7 +903,21 @@ export class RoomDurableObject {
       return;
     }
 
-    const state = this.readState();
+    // Web Crypto yields to the event loop. Resolve credentials before
+    // reading the state we may subsequently modify.
+    const suppliedHash =
+      message.role === 'host' && message.hostToken
+        ? await hashSecret(message.hostToken)
+        : message.role === 'guest' && message.participantId && message.resumeToken
+          ? await hashSecret(message.resumeToken)
+          : null;
+    const newGuest = message.role === 'guest' && message.displayName ? await this.makeGuestCredentials() : null;
+    if (!this.liveSockets().includes(socket)) return;
+    if (this.getAttachment(socket).authenticated) {
+      this.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
+      return;
+    }
+    let state = this.readState();
     if (!state) {
       this.sendError(socket, 'room_not_found', 'Room was not found');
       return;
@@ -912,24 +928,53 @@ export class RoomDurableObject {
       return;
     }
 
-    if (message.role === 'host') {
-      await this.handleHostHello(socket, message, state);
-    } else {
-      await this.handleGuestHello(socket, message, state);
+    // A late alarm must be reflected in the joining guest's snapshot.
+    if (
+      message.role === 'guest' &&
+      state.scheduledRound?.status === 'scheduled' &&
+      Date.now() >= state.scheduledRound.startAt
+    ) {
+      await this.startScheduledRoundIfDue(state, Date.now());
+      state = this.readState();
+      if (!state || !this.liveSockets().includes(socket)) return;
+      if (this.getAttachment(socket).authenticated) {
+        this.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
+        return;
+      }
+      if (Date.now() >= state.expiresAt) {
+        await this.expireRoom(state);
+        this.sendError(socket, 'room_expired', 'Room has expired');
+        return;
+      }
     }
+    if (message.role === 'host') {
+      await this.handleHostHello(socket, message, state, suppliedHash);
+    } else {
+      await this.handleGuestHello(socket, message, state, suppliedHash, newGuest);
+    }
+  }
+
+  private async makeGuestCredentials(): Promise<{
+    participantId: string;
+    resumeToken: string;
+    resumeTokenHash: string;
+  }> {
+    const participantId = generateToken(18);
+    const resumeToken = generateToken(32);
+    return { participantId, resumeToken, resumeTokenHash: await hashSecret(resumeToken) };
   }
 
   private async handleHostHello(
     socket: RoomWebSocket,
-    message: Extract<RoomClientMessage, { type: 'hello' }> & { role: 'host' },
-    state: PersistedRoomState
+    message: Extract<RoomClientMessage, { type: 'hello' }>,
+    state: PersistedRoomState,
+    suppliedHash: string | null
   ): Promise<void> {
     if (!message.hostToken) {
       this.sendError(socket, 'invalid_host_token', 'Host credentials are required');
       return;
     }
-    const suppliedHash = await hashSecret(message.hostToken);
-    if (!equalSecrets(suppliedHash, state.hostTokenHash)) {
+    if (!suppliedHash || !equalSecrets(suppliedHash, state.hostTokenHash)) {
       this.sendError(socket, 'invalid_host_token', 'Host credentials are invalid');
       return;
     }
@@ -969,8 +1014,10 @@ export class RoomDurableObject {
 
   private async handleGuestHello(
     socket: RoomWebSocket,
-    message: Extract<RoomClientMessage, { type: 'hello' }> & { role: 'guest' },
-    state: PersistedRoomState
+    message: Extract<RoomClientMessage, { type: 'hello' }>,
+    state: PersistedRoomState,
+    suppliedHash: string | null,
+    newGuest: { participantId: string; resumeToken: string; resumeTokenHash: string } | null
   ): Promise<void> {
     if (state.status === 'expired') {
       this.sendError(socket, 'room_expired', 'Room has expired');
@@ -981,18 +1028,10 @@ export class RoomDurableObject {
       return;
     }
 
-    // Alarm delivery can be slightly late. A guest arriving after the shared
-    // deadline must receive a running snapshot so it requests a physics-tick
-    // catch-up instead of replaying the round from tick zero.
-    if (state.scheduledRound?.status === 'scheduled' && Date.now() >= state.scheduledRound.startAt) {
-      await this.startScheduledRoundIfDue(state, Date.now());
-    }
-
     if (message.participantId && message.resumeToken) {
       const participant = state.participants.find((candidate) => candidate.participantId === message.participantId);
       if (participant) {
-        const suppliedHash = await hashSecret(message.resumeToken);
-        if (equalSecrets(suppliedHash, participant.resumeTokenHash)) {
+        if (suppliedHash && equalSecrets(suppliedHash, participant.resumeTokenHash)) {
           this.setAttachment(socket, {
             role: 'guest',
             authenticated: true,
@@ -1018,7 +1057,7 @@ export class RoomDurableObject {
       }
     }
 
-    if (!message.displayName || !isValidRoomDisplayName(message.displayName)) {
+    if (!message.displayName || !newGuest || !isValidRoomDisplayName(message.displayName)) {
       this.sendError(socket, 'invalid_name', 'Display name is invalid');
       return;
     }
@@ -1034,37 +1073,30 @@ export class RoomDurableObject {
       return;
     }
 
-    const participantId = generateToken(18);
-    const resumeToken = generateToken(32);
+    const { participantId, resumeToken, resumeTokenHash } = newGuest;
     const participant: PersistedParticipant = {
       participantId,
       displayName,
       joinedAt: Date.now(),
       order: state.nextParticipantOrder,
-      resumeTokenHash: await hashSecret(resumeToken),
+      resumeTokenHash,
     };
     state.nextParticipantOrder += 1;
     state.participants.push(participant);
     state.revision += 1;
     state.updatedAt = participant.joinedAt;
     refreshRoomExpiry(state, participant.joinedAt);
-    state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    await this.scheduleAlarm(state);
-
     this.setAttachment(socket, {
       role: 'guest',
       authenticated: true,
       participantId,
       ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
     });
-    this.send(socket, {
-      type: 'joined',
-      participantId,
-      resumeToken,
-      snapshot: this.snapshot(state),
-    });
-    this.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) }, socket);
+    await this.scheduleAlarm(state);
+    const snapshot = this.snapshot(state);
+    this.send(socket, { type: 'joined', participantId, resumeToken, snapshot });
+    this.broadcast({ type: 'snapshot', snapshot }, socket);
   }
 
   private async handleSchedule(
@@ -1487,14 +1519,22 @@ export class RoomDurableObject {
   }
 
   private broadcast(message: RoomServerMessage, except?: RoomWebSocket): void {
+    const payload = JSON.stringify(message);
     for (const socket of this.liveSockets()) {
-      if (socket !== except) this.send(socket, message);
+      if (socket === except || !this.getAttachment(socket).authenticated) continue;
+      try {
+        socket.send(payload);
+      } catch {
+        // A disconnected peer must not interrupt the remaining recipients.
+      }
     }
   }
 
   private liveSockets(): RoomWebSocket[] {
     try {
-      return this.state.getWebSockets(ROOM_TAG).map((socket) => socket as RoomWebSocket);
+      return this.state
+        .getWebSockets(ROOM_TAG)
+        .filter((socket) => socket.readyState === undefined || socket.readyState === 1);
     } catch {
       return [];
     }
@@ -1538,7 +1578,7 @@ export class RoomDurableObject {
       ...(attachment.participantId ? { participantId: attachment.participantId } : {}),
       ...(attachment.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
     };
-    this.fallbackAttachments.set(socket, copy);
+    this.attachments.set(socket, copy);
     try {
       socket.serializeAttachment?.(copy);
     } catch {
@@ -1547,15 +1587,21 @@ export class RoomDurableObject {
   }
 
   private getAttachment(socket: RoomWebSocket): SocketAttachment {
+    const cached = this.attachments.get(socket);
+    if (cached) return cached;
     try {
       if (socket.deserializeAttachment) {
         const serialized = socket.deserializeAttachment();
-        if (serialized !== undefined) return attachmentRole(serialized);
+        if (serialized !== undefined) {
+          const attachment = attachmentRole(serialized);
+          this.attachments.set(socket, attachment);
+          return attachment;
+        }
       }
     } catch {
       // Fall through to the local fallback for a socket without a readable attachment.
     }
-    return this.fallbackAttachments.get(socket) ?? { role: 'unknown', authenticated: false };
+    return { role: 'unknown', authenticated: false };
   }
 
   private safeClose(socket: RoomWebSocket, code: number, reason: string): void {

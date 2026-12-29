@@ -1,16 +1,18 @@
+import { translate } from '../../localization';
 import type { BrandingSettingsProps } from './BrandingSettings';
 import { BrandingSettings } from './BrandingSettings';
 import type { FairnessSettingsProps } from './FairnessSettings';
 import { FairnessSettings } from './FairnessSettings';
 import type { GeneralSettingsProps } from './GeneralSettings';
 import { GeneralSettings } from './GeneralSettings';
+import { type SettingsTabDefinition, SettingsTabs } from './SettingsTabs';
 import type { SharingSettingsProps } from './SharingSettings';
 import { SharingSettings } from './SharingSettings';
-import { type SettingsTabDefinition, SettingsTabs } from './SettingsTabs';
 
 export type SettingsPanelProps = {
   collapsed: boolean;
   onToggle: () => void;
+  onTabChange: (id: string) => void;
   generalSettings: GeneralSettingsProps;
   brandingSettings: BrandingSettingsProps;
   fairnessSettings: FairnessSettingsProps;
@@ -20,6 +22,7 @@ export type SettingsPanelProps = {
 export function SettingsPanel({
   collapsed,
   onToggle,
+  onTabChange,
   generalSettings,
   brandingSettings,
   fairnessSettings,
@@ -57,13 +60,13 @@ export function SettingsPanel({
         aria-controls="settings-tab-content"
         onClick={onToggle}
       >
-        <span data-trans>Settings</span>
+        <span>{translate('Settings')}</span>
         <i className="toggle-arrow" aria-hidden="true">
           {collapsed ? '▲' : '▼'}
         </i>
       </button>
       <div id="settings-tab-content" className={`settings-collapsible${collapsed ? ' collapsed' : ''}`}>
-        <SettingsTabs tabs={tabs} id="settings-tabs" defaultTabId="general" />
+        <SettingsTabs tabs={tabs} id="settings-tabs" defaultTabId="general" onTabChange={onTabChange} />
       </div>
     </div>
   );

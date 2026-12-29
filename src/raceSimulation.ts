@@ -122,10 +122,13 @@ export class RaceSimulation {
   // explicit seed keeps the stream stable across those rebuilds.
   private hasExplicitSeed: boolean;
 
-  private previousEntities: MapEntityRenderState[] = [];
-  private currentEntities: MapEntityRenderState[] = [];
-  private previousMarbleTransforms = new Map<number, Transform>();
-  private currentMarbleTransforms = new Map<number, Transform>();
+  private readonly previousEntities = new Map<number, MapEntityRenderState>();
+  private currentEntities: readonly Readonly<MapEntityRenderState>[] = [];
+  // Marble IDs are the dense, shuffled spawn indices. A single position
+  // sample per step serves ranking, skills, finish checks and interpolation.
+  private readonly stepPositions: Transform[] = [];
+  private previousMarbleTransforms: Transform[] = [];
+  private currentMarbleTransforms: Transform[] = [];
 
   constructor(physics?: IPhysics, seed?: Seed) {
     this.seed = seed ?? createRandomSeed();
@@ -313,11 +316,7 @@ export class RaceSimulation {
       return true;
     }
     const complete = clearMarblesBatch.call(this.physics, limit);
-    if (complete) {
-      this.marbles = [];
-      this.previousMarbleTransforms.clear();
-      this.currentMarbleTransforms.clear();
-    }
+    if (complete) this.clearMarbleStateForNewWorld();
     return complete;
   }
 
@@ -328,13 +327,11 @@ export class RaceSimulation {
   }
 
   resetInterpolationSnapshots(): void {
+    this.samplePositions();
     this.captureCurrentMarbleTransforms();
-    this.previousMarbleTransforms = new Map(
-      [...this.currentMarbleTransforms].map(([id, transform]) => [id, { ...transform }])
-    );
-    const entities = this.copyEntityStates(this.physics.getEntityRenderStates());
-    this.previousEntities = entities;
-    this.currentEntities = this.copyEntityStates(entities);
+    this.currentEntities = this.physics.getEntityRenderStates();
+    this.capturePreviousTransforms();
+    this.captureCurrentMarbleTransforms();
   }
 
   start(): void {
@@ -344,11 +341,9 @@ export class RaceSimulation {
 
   dispose(): void {
     this.physics.dispose?.();
-    this.marbles = [];
-    this.previousEntities = [];
+    this.clearMarbleStateForNewWorld();
+    this.previousEntities.clear();
     this.currentEntities = [];
-    this.previousMarbleTransforms.clear();
-    this.currentMarbleTransforms.clear();
   }
 
   getCount(): number {
@@ -453,11 +448,13 @@ export class RaceSimulation {
     if (captureRenderState) this.capturePreviousTransforms();
     this.physics.step(FIXED_PHYSICS_INTERVAL / 1000);
     this.physicsTick++;
+    this.samplePositions();
     if (this.marbles.length > 1) {
-      this.marbles.sort((a, b) => b.y - a.y || a.id - b.id);
+      const positions = this.stepPositions;
+      this.marbles.sort((a, b) => positions[b.id].y - positions[a.id].y || a.id - b.id);
     }
     if (captureRenderState) {
-      this.currentEntities = this.copyEntityStates(this.physics.getEntityRenderStates());
+      this.currentEntities = this.physics.getEntityRenderStates();
     }
     this.updateMarbles(callbacks);
 
@@ -466,64 +463,86 @@ export class RaceSimulation {
   }
 
   private updateMarbles(callbacks: SimulationStepCallbacks): void {
-    const finishedMarbles: Marble[] = [];
+    let finishedIds: number[] | undefined;
+    let remaining = 0;
     const finishY = this.stage?.finish.y;
 
     for (const marble of this.marbles) {
-      marble.update(FIXED_PHYSICS_INTERVAL, this.skillsEnabled);
+      const position = this.stepPositions[marble.id];
+      marble.update(FIXED_PHYSICS_INTERVAL, this.skillsEnabled, position);
       if (marble.skill) {
-        const position = marble.getSimulationPosition();
         callbacks.onImpact({ x: position.x, y: position.y });
         this.physics.impact(marble.id);
       }
-      if (finishY !== undefined && marble.y > finishY) {
-        finishedMarbles.push(marble);
+      if (finishY !== undefined && position.y > finishY) {
+        (finishedIds ??= []).push(marble.id);
         callbacks.onFinish(marble.getPresentationState());
+      } else {
+        this.marbles[remaining++] = marble;
       }
     }
 
-    // Filter before destroying bodies so no later path can read a finished
-    // marble through a missing physics body.
-    this.marbles = this.marbles.filter((marble) => !finishedMarbles.includes(marble));
-    finishedMarbles.forEach((marble) => this.physics.removeMarble(marble.id));
-  }
-
-  private copyEntityStates(entities: MapEntityRenderState[]): MapEntityRenderState[] {
-    return entities.map((entity) => ({ ...entity }));
+    // Impacts later in this step still act on all bodies. Retire finishers
+    // only after the last marble has consumed its deterministic update.
+    this.marbles.length = remaining;
+    if (finishedIds) for (const id of finishedIds) this.physics.removeMarble(id);
   }
 
   private capturePreviousTransforms(): void {
-    this.previousMarbleTransforms = new Map(
-      [...this.currentMarbleTransforms].map(([id, transform]) => [id, { ...transform }])
-    );
-    this.previousEntities = this.copyEntityStates(this.currentEntities);
+    const previous = this.previousMarbleTransforms;
+    this.previousMarbleTransforms = this.currentMarbleTransforms;
+    this.currentMarbleTransforms = previous;
+    this.indexPreviousEntities();
+  }
+
+  private indexPreviousEntities(): void {
+    this.previousEntities.clear();
+    for (const entity of this.currentEntities) this.previousEntities.set(entity.id, entity);
+  }
+
+  private samplePositions(): void {
+    for (const marble of this.marbles) this.stepPositions[marble.id] = marble.getSimulationPosition();
   }
 
   private captureCurrentMarbleTransforms(): void {
-    this.currentMarbleTransforms = new Map(
-      this.marbles.map((marble) => [marble.id, { ...marble.getSimulationPosition() }])
-    );
+    for (const { id } of this.marbles) {
+      const position = this.stepPositions[id];
+      const target = this.currentMarbleTransforms[id];
+      if (target) {
+        target.x = position.x;
+        target.y = position.y;
+        target.angle = position.angle;
+      } else {
+        this.currentMarbleTransforms[id] = { ...position };
+      }
+    }
   }
 
   private clearMarbleStateForNewWorld(): void {
     this.marbles = [];
-    this.previousMarbleTransforms.clear();
-    this.currentMarbleTransforms.clear();
+    this.stepPositions.length = 0;
+    this.previousMarbleTransforms.length = 0;
+    this.currentMarbleTransforms.length = 0;
   }
 
   private getMarbleRenderStates(alpha: number): MarbleRenderState[] {
     return this.marbles.map((marble) => {
-      const current = this.currentMarbleTransforms.get(marble.id) ?? marble.getSimulationPosition();
-      const previous = this.previousMarbleTransforms.get(marble.id) ?? current;
+      const current = this.currentMarbleTransforms[marble.id] ?? marble.getSimulationPosition();
+      const previous = this.previousMarbleTransforms[marble.id] ?? current;
       return marble.getRenderState(interpolateTransform(previous, current, alpha));
     });
   }
 
   private getInterpolatedEntities(alpha: number): MapEntityRenderState[] {
-    const previousById = new Map(this.previousEntities.map((entity) => [entity.id, entity]));
     return this.currentEntities.map((entity) => {
-      const previous = previousById.get(entity.id);
-      if (!previous) return { ...entity };
+      const previous = this.previousEntities.get(entity.id);
+      if (
+        previous === entity ||
+        !previous ||
+        (previous.x === entity.x && previous.y === entity.y && previous.angle === entity.angle)
+      ) {
+        return { ...entity };
+      }
 
       return {
         ...entity,

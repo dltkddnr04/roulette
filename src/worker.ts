@@ -1,8 +1,4 @@
-import {
-  isValidRoomCode,
-  SHARED_ROOM_PROTOCOL_VERSION,
-  SHARED_ROOM_TTL_MS,
-} from './sharedRoomProtocol';
+import { isValidRoomCode, SHARED_ROOM_PROTOCOL_VERSION, SHARED_ROOM_TTL_MS } from './sharedRoomProtocol';
 
 export { RoomDurableObject } from './roomDurableObject';
 

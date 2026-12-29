@@ -46,7 +46,7 @@ type WorkerScope = {
 
 const scope = globalThis as unknown as WorkerScope;
 const controllers = new Map<string, AbortController>();
-const cancelledBeforeStart = new Set<string>();
+const queuedJobs = new Set<string>();
 const plans = new Map<string, HeadlessSimulationRequestWithoutSeed>();
 
 let initializationError: Error | null = null;
@@ -77,7 +77,7 @@ function runJob(message: Extract<WorkerMessage, { type: 'run' }>): void {
   // A dropPlan/cancel race is a normal stale-generation lifecycle. Honor a
   // queued cancellation before validating the plan so it cannot be promoted
   // to a pool-wide protocol failure.
-  if (cancelledBeforeStart.delete(message.jobId)) {
+  if (!queuedJobs.delete(message.jobId)) {
     postCancelled(message.jobId);
     return;
   }
@@ -136,15 +136,20 @@ scope.onmessage = (event) => {
   if (message.type === 'cancel') {
     const controller = controllers.get(message.jobId);
     if (controller) controller.abort();
-    else cancelledBeforeStart.add(message.jobId);
+    else queuedJobs.delete(message.jobId);
     return;
   }
 
+  // A late cancellation for an already-finished job should leave no record.
+  if (message.type === 'run') queuedJobs.add(message.jobId);
   // Keep non-cancellation messages in arrival order behind initialization.
   // This makes configurePlan -> run and configurePlan -> dropPlan ordering
   // deterministic even when the main thread posts before ready.
   void initialization.then(() => {
-    if (initializationError) return;
+    if (initializationError) {
+      if (message.type === 'run') queuedJobs.delete(message.jobId);
+      return;
+    }
     if (message.type === 'configurePlan') {
       plans.set(message.planId, message.requestWithoutSeed);
       scope.postMessage({ type: 'planReady', planId: message.planId });

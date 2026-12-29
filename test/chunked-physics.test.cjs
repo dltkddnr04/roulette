@@ -1,35 +1,6 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const test = require('node:test');
-const typescript = require('typescript');
-
-const moduleCache = new Map();
-
-function loadTypeScriptModule(filePath) {
-  const resolvedPath = path.resolve(filePath);
-  if (moduleCache.has(resolvedPath)) return moduleCache.get(resolvedPath).exports;
-
-  const module = { exports: {} };
-  moduleCache.set(resolvedPath, module);
-  const source = fs.readFileSync(resolvedPath, 'utf8');
-  const output = typescript.transpileModule(source, {
-    compilerOptions: {
-      module: typescript.ModuleKind.CommonJS,
-      target: typescript.ScriptTarget.ES2020,
-      esModuleInterop: true,
-    },
-    fileName: resolvedPath,
-  }).outputText;
-  const localRequire = (request) => {
-    if (!request.startsWith('.')) return require(request);
-    const dependency = path.resolve(path.dirname(resolvedPath), request);
-    return loadTypeScriptModule(dependency.endsWith('.ts') ? dependency : `${dependency}.ts`);
-  };
-
-  new Function('exports', 'module', 'require', output)(module.exports, module, localRequire);
-  return module.exports;
-}
+const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
 const { RaceSimulation } = loadTypeScriptModule('src/raceSimulation.ts');
 const { RoundSession } = loadTypeScriptModule('src/roundSession.ts');
@@ -260,7 +231,8 @@ test('deferred finish cleanup destroys marble bodies in bounded batches', async 
   assert.equal(complete.marbleCount, 0);
   assert.equal(complete.destroyedBodies, 1000);
   assert.equal(complete.cleanupBatchCalls, 16);
-  assert.equal(complete.bulkClearCalls, 1);
+  // The stage load already replaced the world. No bulk DestroyBody pass is needed.
+  assert.equal(complete.bulkClearCalls, 0);
 
   const stepsAfterFinish = complete.stepCalls;
   session.advance(80, 1, 1, {
@@ -481,6 +453,186 @@ test('exact fixed-step catch-up matches normal Box2D stepping at the same physic
     } finally {
       normal.dispose();
       caughtUp.dispose();
+    }
+  });
+});
+
+test('empty and malformed previews cannot restart the previous completed race', async () => {
+  for (const invalid of [[], ['A', 'B*0'], ['A*1001']]) {
+    const physics = createCleanupPhysics();
+    const session = new RoundSession(new RaceSimulation(physics, 'invalid-preview'));
+    await session.init();
+    session.loadStage(chunkedEquivalenceStage());
+    session.markReady();
+    session.setParticipants(['A*100']);
+    assert.equal(session.setWinnerRange(Number.NaN, 1), false);
+    assert.equal(session.setWinnerRange(0, 1.2), false);
+    assert.deepEqual(session.getWinnerRange(), { start: 0, end: 0 });
+    assert.ok(session.activate(session.prepareStart()));
+    session.advance(80, 1, 1, {
+      onImpact() {},
+      onFinish() {},
+      afterStep() {
+        return 1;
+      },
+      onStepComplete() {},
+    });
+    assert.ok(session.checkFinish());
+    assert.equal(session.setParticipants(invalid), null);
+    assert.equal(session.roundState, 'ready');
+    assert.equal(session.getCount(), 0);
+    assert.equal(session.getResult(), null);
+    assert.equal(session.prepareStart(), null);
+    assert.equal(physics.counters().cleanupBatchCalls, 0);
+  }
+});
+
+test('cancelled stage preparation and repeated impacts release Box2D native object wrappers', async () => {
+  await withNodeBox2d(async () => {
+    const physics = new Box2dPhysics(createSeededRandom('cache-bounds'));
+    await physics.init();
+    const box = physics.Box2D;
+    physics.dispose();
+    const counts = () =>
+      Object.fromEntries(
+        [
+          'b2World',
+          'b2Body',
+          'b2BodyDef',
+          'b2Fixture',
+          'b2FixtureDef',
+          'b2EdgeShape',
+          'b2CircleShape',
+          'b2PolygonShape',
+          'b2Vec2',
+          'b2Contact',
+          'b2ContactEdge',
+        ].map((type) => [type, Object.keys(box.getCache(box[type])).filter((ptr) => ptr !== '0').length])
+      );
+    const baseline = counts();
+    const stage = chunkedEquivalenceStage();
+    for (let round = 0; round < 4; round++) {
+      physics.beginStageLoad(stage);
+      assert.equal(physics.loadStageEntityBatch(1), false);
+      physics.dispose();
+      assert.deepEqual(counts(), baseline);
+      physics.loadStage(stage);
+      for (let id = 0; id < 20; id++) physics.createMarble(id, 2 + id * 0.48, 2);
+      physics.start();
+      for (let tick = 0; tick < 50; tick++) {
+        physics.impact(tick % 20);
+        physics.step(0.01);
+      }
+      physics.clearMarblesBatch(3);
+      physics.dispose();
+      physics.dispose();
+      assert.deepEqual(counts(), baseline);
+    }
+  });
+});
+
+test('fixed seed reproduces pre-optimization finish ticks and marble IDs on all bundled maps', async () => {
+  await withNodeBox2d(async () => {
+    const { stages } = loadTypeScriptModule('src/data/maps.ts');
+    const { getMarbleSpawnLayout } = loadTypeScriptModule('src/utils/marbleSpawn.ts');
+    const expected = [
+      [
+        [1523, 4],
+        [1759, 1],
+        [1997, 3],
+        [2178, 6],
+        [2201, 0],
+        [2232, 5],
+        [2544, 7],
+        [3368, 2],
+      ],
+      [
+        [2005, 6],
+        [2024, 4],
+        [2048, 1],
+        [2147, 0],
+        [2157, 7],
+        [2234, 3],
+        [2312, 5],
+        [2416, 2],
+      ],
+      [
+        [640, 0],
+        [754, 4],
+        [851, 7],
+        [1364, 1],
+        [2777, 3],
+        [3235, 2],
+        [6897, 5],
+        [6937, 6],
+      ],
+      [
+        [3642, 1],
+        [3806, 7],
+        [4371, 6],
+        [5264, 4],
+        [5339, 3],
+        [5340, 2],
+        [5400, 5],
+        [6727, 0],
+      ],
+    ];
+    for (const [index, stage] of stages.entries()) {
+      const sim = new RaceSimulation(undefined, 'match-29');
+      await sim.init();
+      try {
+        sim.loadStage(stage);
+        sim.setSkillsEnabled(true);
+        sim.replaceMarbles(
+          [
+            { name: 'A', count: 4, weight: 0.1 },
+            { name: 'B', count: 4, weight: 1.1 },
+          ],
+          8,
+          getMarbleSpawnLayout(8, stage.spawn).positions
+        );
+        sim.start();
+        const finished = [];
+        const callbacks = {
+          onImpact() {},
+          onFinish(marble) {
+            finished.push([sim.getPhysicsTick(), marble.id]);
+          },
+          afterStep() {
+            return 1;
+          },
+          onStepComplete() {},
+        };
+        for (let frame = 0; frame < 1000 && sim.getCount() > 0; frame++) sim.advance(80, 1, 1, callbacks);
+        assert.deepEqual(finished, expected[index], stage.title);
+      } finally {
+        sim.dispose();
+      }
+    }
+  });
+});
+
+test('obstacle snapshots preserve old angles and reuse static transforms across steps', async () => {
+  await withNodeBox2d(async () => {
+    const physics = new Box2dPhysics(createSeededRandom('snapshot'));
+    await physics.init();
+    try {
+      physics.loadStage(chunkedEquivalenceStage());
+      const before = physics.getEntityRenderStates();
+      physics.step(0.01);
+      const after = physics.getEntityRenderStates();
+      assert.equal(before[0], after[0]);
+      assert.ok(Object.isFrozen(before[0]));
+      assert.equal(before[2], after[2]);
+      assert.notEqual(before[1], after[1]);
+      assert.equal(before[1].angle, 0);
+      assert.ok(after[1].angle > 0);
+      const angle = after[1].angle;
+      physics.step(0.01);
+      assert.equal(after[1].angle, angle);
+      assert.ok(physics.getEntityRenderStates()[1].angle > angle);
+    } finally {
+      physics.dispose();
     }
   });
 });

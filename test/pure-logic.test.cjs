@@ -2,37 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
-const typescript = require('typescript');
-
-const moduleCache = new Map();
-
-function loadTypeScriptModule(filePath, options = {}) {
-  const resolvedPath = path.resolve(filePath);
-  if (moduleCache.has(resolvedPath)) return moduleCache.get(resolvedPath).exports;
-
-  const module = { exports: {} };
-  moduleCache.set(resolvedPath, module);
-  const source = fs.readFileSync(resolvedPath, 'utf8');
-  let output = typescript.transpileModule(source, {
-    compilerOptions: {
-      module: typescript.ModuleKind.CommonJS,
-      target: typescript.ScriptTarget.ES2020,
-      esModuleInterop: true,
-    },
-    fileName: resolvedPath,
-  }).outputText;
-  if (options.replaceImportMeta) {
-    output = output.split('import.meta.url').join(JSON.stringify(`file://${resolvedPath}`));
-  }
-  const localRequire = (request) => {
-    if (!request.startsWith('.')) return require(request);
-    const dependency = path.resolve(path.dirname(resolvedPath), request);
-    return loadTypeScriptModule(dependency.endsWith('.ts') ? dependency : `${dependency}.ts`);
-  };
-
-  new Function('exports', 'module', 'require', output)(module.exports, module, localRequire);
-  return module.exports;
-}
+const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
 const { parseName, shuffle } = loadTypeScriptModule('src/utils/utils.ts');
 const { normalizeParticipantNames } = loadTypeScriptModule('src/utils/participants.ts');
@@ -62,9 +32,7 @@ const {
 const { FairnessCoordinator, mapMarbleIdsToParticipants, parseFairnessEntryName, runHeadlessRace } =
   loadTypeScriptModule('src/fairnessCoordinator.ts');
 const { InMemoryFairnessStore } = loadTypeScriptModule('src/fairnessStore.ts');
-const { FairnessWorkerPool, WorkerPoolUnavailableError } = loadTypeScriptModule('src/fairnessWorkerPool.ts', {
-  replaceImportMeta: true,
-});
+const { FairnessWorkerPool, WorkerPoolUnavailableError } = loadTypeScriptModule('src/fairnessWorkerPool.ts');
 
 test('parseName preserves supported participant syntax and rejects malformed modifiers', () => {
   assert.deepEqual(parseName('Alice'), { name: 'Alice', weight: 1, count: 1 });
@@ -495,7 +463,11 @@ test('ready Shuffle uses render-only marble previews and preserves authoritative
 
   const generation = session.prepareStart();
   assert.notEqual(generation, null);
-  assert.deepEqual(physics.counters(), { createMarbleCalls: 3, clearMarblesCalls: 1 });
+  assert.deepEqual(physics.counters(), { createMarbleCalls: 3, clearMarblesCalls: 0 });
+  assert.deepEqual(
+    session.getRenderStates(0).marbles.map(({ id, name, position }) => ({ id, name, position })),
+    preview.map(({ id, name, position }) => ({ id, name, position }))
+  );
 });
 
 test('presentation-side Math.random calls cannot consume the simulation stream', () => {
@@ -1419,6 +1391,17 @@ test('group winner accounting credits every member once and void reverses it', (
   const voided = projectFairnessEvents([...events, event('drawVoided', 8, { drawId: 'draw-group' })]);
   assert.equal(voided.participants.find(({ id }) => id === 'B').actualWins, 0);
   assert.equal(voided.participants.find(({ id }) => id === 'C').currentEpochWins, 0);
+
+  const rejoined = projectFairnessEvents([
+    ...events,
+    event('participantInactive', 8, { participantId: 'B' }),
+    event('drawVoided', 9, { drawId: 'draw-group' }),
+    event('participantParticipationChanged', 10, { participantId: 'B', active: true }),
+  ]);
+  const member = rejoined.participants.find(({ id }) => id === 'B');
+  assert.equal(member.actualWins, 0);
+  assert.equal(member.effectiveBalance, 0);
+  assert.equal(member.previousEffectiveBalance, 0);
 });
 
 test('incremental fairness projection matches a full event replay', () => {
@@ -1520,6 +1503,7 @@ test('group identity survives regrouping and duplicate member entries are reject
     ['B', 'C']
   );
 
+  await coordinator.cancelDraw(prepared.drawId);
   coordinator.setCurrentParticipantInputs(['A+B', 'C', 'D']);
   const regrouped = await coordinator.getState();
   assert.equal(regrouped.participants.find(({ displayName }) => displayName === 'A').id, ids.A);
@@ -1618,11 +1602,20 @@ test('group search accepts an eligible draw entry and keeps plus literal when fa
     ordinaryDraw.event.members.map(({ displayName }) => displayName),
     ['B+C']
   );
+  await ordinary.cancelDraw(ordinaryDraw.drawId);
   await ordinary.setEnabled(true);
   const migratedState = await ordinary.getState();
-  assert.equal(migratedState.participants.find(({ displayName }) => displayName === 'B+C').active, false);
+  // Roster activation survives input changes. The literal identity remains
+  // in history, but is not a member of the new grouped physical entry.
+  assert.equal(migratedState.participants.find(({ displayName }) => displayName === 'B+C').active, true);
   assert.equal(migratedState.participants.find(({ displayName }) => displayName === 'B').active, true);
   assert.equal(migratedState.participants.find(({ displayName }) => displayName === 'C').active, true);
+  const grouped = await ordinary.prepareDraw(request(['B+C'], 'grouped-plus'), ordinary.beginStart());
+  assert.deepEqual(
+    grouped.event.members.filter(({ included }) => included).map(({ displayName }) => displayName),
+    ['B', 'C']
+  );
+  await ordinary.cancelDraw(grouped.drawId);
 });
 
 test('legacy v1 B+C data remains a singleton during v2 migration', () => {
@@ -2527,6 +2520,8 @@ test('finish result stays live until the next round action retires the simulatio
   assert.ok(presentationUpdates > presentationUpdatesAtFinish);
   assert.equal(physics.counters().clearMarblesCalls, clearCallsBeforeFinish);
   assert.deepEqual(session.getResult(), finish.result);
+  assert.equal(session.getResult(), session.getResult());
+  assert.ok(Object.isFrozen(session.getResult()));
   assert.equal(session.getRenderStates(0).marbles.length, 1);
 
   const stepsAfterFinish = physics.counters().stepCalls;
@@ -2742,7 +2737,7 @@ test('fairness precompute reuses one ready candidate without creating draw event
   assert.equal(prepared.seed, 'precomputed-seed');
 });
 
-test('durable fairness reservation removes storage I/O from prepared Start', async () => {
+test('prepared Start claims a durable reservation and atomically records both events on confirmation', async () => {
   let calls = 0;
   const diagnostics = [];
   const { coordinator, stage, store } = await createUnbalancedSearchCoordinator(
@@ -2756,6 +2751,12 @@ test('durable fairness reservation removes storage I/O from prepared Start', asy
   );
   let appendCalls = 0;
   let reserveCalls = 0;
+  let finalizeCalls = 0;
+  const finalize = store.finalizeReservation.bind(store);
+  store.finalizeReservation = async (...args) => {
+    finalizeCalls++;
+    return finalize(...args);
+  };
   const append = store.append.bind(store);
   const reserve = store.reserve.bind(store);
   store.append = async (event) => {
@@ -2786,6 +2787,8 @@ test('durable fairness reservation removes storage I/O from prepared Start', asy
   assert.equal(appendCalls, 0);
   assert.equal((await store.loadReservations()).length, 1);
   assert.ok(diagnostics.some(({ phase }) => phase === 'reservation.claim'));
+  assert.equal(finalizeCalls, 0);
+  assert.equal((await store.loadReservations())[0].state, 'claimed');
   assert.equal(
     diagnostics.some(({ phase }) => phase === 'draw.durability.start'),
     false
@@ -2805,7 +2808,8 @@ test('durable fairness reservation removes storage I/O from prepared Start', asy
     prepared.expectedWinnerEntryIds
   );
   assert.equal(confirmation.confirmed, true);
-  assert.equal(appendCalls, 2);
+  assert.equal(appendCalls, 0);
+  assert.equal(finalizeCalls, 1);
   const persistedAfterConfirmation = await store.load();
   assert.ok(
     persistedAfterConfirmation
@@ -3073,15 +3077,19 @@ test('strict precompute caches its prepared draft and rebuilds it for a new seed
     const prepared = await coordinator.prepareDraw(request, coordinator.beginStart());
     assert.equal(draftCalls, 1);
     assert.equal(prepared.event.seed, 'first-seed');
+    await assert.rejects(() => coordinator.startNewEpoch(), { name: 'FairnessStateBusyError' });
+    await coordinator.cancelDraw(prepared.drawId);
 
     const rebuilt = await coordinator.prepareDraw({ ...request, currentSeed: 'second-seed' }, coordinator.beginStart());
     assert.equal(draftCalls, 2);
     assert.equal(rebuilt.event.seed, 'second-seed');
+    await coordinator.cancelDraw(rebuilt.drawId);
 
     coordinator.invalidatePrecompute();
     const afterInvalidation = await coordinator.prepareDraw(request, coordinator.beginStart());
     assert.equal(draftCalls, 3);
     assert.equal(afterInvalidation.event.seed, 'first-seed');
+    await coordinator.cancelDraw(afterInvalidation.drawId);
   } finally {
     FairnessCoordinator.prototype.createPreparedDrawDraft = originalCreatePreparedDrawDraft;
   }
@@ -3201,7 +3209,7 @@ test('rapid participant renames persist the final requested name', async () => {
   try {
     await Promise.all([
       coordinator.renameParticipant(participant.id, 'A'),
-      coordinator.renameParticipant(participant.id, 'B'),
+      coordinator.renameParticipant(participant.id, 'Bravo'),
       coordinator.renameParticipant(participant.id, 'C'),
     ]);
   } finally {
@@ -3218,8 +3226,9 @@ test('rapid participant renames persist the final requested name', async () => {
   const renameEvents = exported.events.filter(({ type }) => type === 'participantRenamed');
   assert.deepEqual(
     renameEvents.map(({ displayName }) => displayName),
-    ['B', 'C']
+    ['Bravo', 'C']
   );
+  await assert.rejects(() => coordinator.renameParticipant(participant.id, 'B'), /already in use/);
   const replay = new FairnessCoordinator({ store });
   assert.equal((await replay.getState()).participants.find(({ id }) => id === participant.id).displayName, 'C');
 });
@@ -3514,4 +3523,61 @@ test('worker failure keeps a completed lower-order result and the failed seed fo
   assert.equal(prepared.seed, 'infra-1');
   assert.deepEqual(fallbackCalls, ['infra-1']);
   assert.deepEqual(workerCalls.slice(0, 3), ['infra-0', 'infra-1', 'infra-2']);
+});
+
+test('a local edit queues behind a speculative reservation, but cannot bypass a peer draw lock', async (t) => {
+  const store = new InMemoryFairnessStore();
+  const coordinator = new FairnessCoordinator({ store, headlessRunner: async () => [0] });
+  const inputs = ['A', 'B'];
+  coordinator.setCurrentParticipantInputs(inputs);
+  await coordinator.setEnabled(true);
+  const id = (await coordinator.getState()).participants[0].id;
+  let held = false,
+    conflicts = 0;
+  const locks = {
+    async request(_name, options, callback) {
+      assert.equal(options.ifAvailable, true);
+      if (held) {
+        conflicts++;
+        return callback(null);
+      }
+      held = true;
+      try {
+        return await callback({});
+      } finally {
+        held = false;
+      }
+    },
+  };
+  for (const [key, value] of Object.entries({ window: {}, navigator: { locks } })) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { value, configurable: true });
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else delete globalThis[key];
+    });
+  }
+  const writing = deferred();
+  const release = deferred();
+  const reserve = store.reserve.bind(store);
+  store.reserve = async (reservation) => {
+    writing.resolve();
+    await release.promise;
+    return reserve(reservation);
+  };
+  const planning = coordinator.precompute(searchTestRequest(searchTestStage(), inputs)).catch((error) => error);
+  await writing.promise;
+  const edit = coordinator.setParticipantExcluded(id, true).catch((error) => error);
+  await new Promise((resolve) => setImmediate(resolve));
+  release.resolve();
+  assert.equal((await planning).name, 'FairnessCancelledError');
+  assert.equal(await edit, undefined);
+  assert.equal(conflicts, 0);
+  assert.equal((await coordinator.getState()).participants.find((p) => p.id === id).excluded, true);
+  assert.equal((await store.loadReservations()).length, 0);
+
+  held = true;
+  await assert.rejects(coordinator.setParticipantExcluded(id, false), { name: 'FairnessStateBusyError' });
+  assert.equal(conflicts, 1);
+  assert.equal((await coordinator.getState()).participants.find((p) => p.id === id).excluded, true);
 });

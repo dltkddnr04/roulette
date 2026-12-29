@@ -40,12 +40,17 @@ export class Box2dPhysics implements IPhysics {
   private world!: Box2D.b2World;
   private worldDestroyed = false;
 
-  private marbleMap: { [id: number]: Box2D.b2Body } = {};
+  // Objects created with new own WASM memory. Objects returned by a world
+  // belong to Box2D, but their JS wrappers also need releasing on teardown.
+  private borrowed!: Box2D.LeakMitigator;
+  private scratch!: Box2D.b2Vec2;
+  private marbleMap: Record<number, { body: Box2D.b2Body; position: Box2D.b2Vec2 }> = {};
   private marbleCleanupIds: number[] | null = null;
   private marbleCleanupIndex = 0;
   private entities: {
     body: Box2D.b2Body;
-    renderState: MapEntityRenderState;
+    renderState: Readonly<MapEntityRenderState>;
+    rotating: boolean;
     destroyOnContact: boolean;
   }[] = [];
 
@@ -77,9 +82,9 @@ export class Box2dPhysics implements IPhysics {
     let removed = 0;
     while (this.marbleCleanupIndex < ids.length && removed < batchSize) {
       const id = ids[this.marbleCleanupIndex++];
-      const body = this.marbleMap[id];
-      if (!body) continue;
-      this.world.DestroyBody(body);
+      const marble = this.marbleMap[id];
+      if (!marble) continue;
+      this.world.DestroyBody(marble.body);
       delete this.marbleMap[id];
       removed++;
     }
@@ -100,24 +105,16 @@ export class Box2dPhysics implements IPhysics {
   }
 
   resetWorld(): void {
-    this.stageLoadState = null;
-    this.marbleCleanupIds = null;
-    this.marbleCleanupIndex = 0;
-    this.marbleMap = {};
-    this.entities = [];
-    this.deleteCandidates = [];
-
-    if (this.world && !this.worldDestroyed) {
-      this.Box2D.destroy(this.world);
-    }
-
-    const gravity = new this.Box2D.b2Vec2(0, 10);
-    this.world = new this.Box2D.b2World(gravity);
-    this.Box2D.destroy(gravity);
+    this.dispose();
+    this.borrowed = new this.Box2D.LeakMitigator();
+    this.scratch = new this.Box2D.b2Vec2(0, 10);
+    this.world = new this.Box2D.b2World(this.scratch);
     this.worldDestroyed = false;
   }
 
   dispose(): void {
+    const pending = this.stageLoadState?.pendingEntity;
+    if (pending) this.Box2D.destroy(pending.fixtureDef);
     this.stageLoadState = null;
     this.marbleCleanupIds = null;
     this.marbleCleanupIndex = 0;
@@ -126,6 +123,8 @@ export class Box2dPhysics implements IPhysics {
     this.deleteCandidates = [];
     if (this.world && !this.worldDestroyed) {
       this.Box2D.destroy(this.world);
+      this.Box2D.destroy(this.scratch);
+      this.borrowed.freeLeaked();
       this.worldDestroyed = true;
     }
   }
@@ -191,7 +190,8 @@ export class Box2dPhysics implements IPhysics {
 
     const bodyDef = new this.Box2D.b2BodyDef();
     bodyDef.set_type(bodyTypes[entity.type]);
-    const body = this.world.CreateBody(bodyDef);
+    const body = this.borrowed.recordLeak(this.world.CreateBody(bodyDef));
+    this.Box2D.destroy(bodyDef);
     const fixtureDef = new this.Box2D.b2FixtureDef();
     fixtureDef.set_restitution(entity.props.restitution);
     return {
@@ -210,14 +210,16 @@ export class Box2dPhysics implements IPhysics {
         const shape = new this.Box2D.b2PolygonShape();
         shape.SetAsBox(entity.shape.halfWidth, entity.shape.halfHeight, 0, entity.shape.rotation);
         fixtureDef.set_shape(shape);
-        body.CreateFixture(fixtureDef);
+        this.borrowed.recordLeak(body.CreateFixture(fixtureDef));
+        this.Box2D.destroy(shape);
         break;
       }
       case 'circle': {
         const shape = new this.Box2D.b2CircleShape();
         shape.set_m_radius(entity.shape.radius);
         fixtureDef.set_shape(shape);
-        body.CreateFixture(fixtureDef);
+        this.borrowed.recordLeak(body.CreateFixture(fixtureDef));
+        this.Box2D.destroy(shape);
         break;
       }
     }
@@ -229,27 +231,32 @@ export class Box2dPhysics implements IPhysics {
     const index = pending.nextPolylineSegment;
     const p1 = points[index];
     const p2 = points[index + 1];
-    const v1 = new this.Box2D.b2Vec2(p1[0], p1[1]);
+    this.scratch.Set(p1[0], p1[1]);
     const v2 = new this.Box2D.b2Vec2(p2[0], p2[1]);
     const edge = new this.Box2D.b2EdgeShape();
-    edge.SetTwoSided(v1, v2);
+    edge.SetTwoSided(this.scratch, v2);
+    this.Box2D.destroy(v2);
     pending.fixtureDef.set_shape(edge);
-    pending.body.CreateFixture(pending.fixtureDef);
+    this.borrowed.recordLeak(pending.body.CreateFixture(pending.fixtureDef));
+    this.Box2D.destroy(edge);
   }
 
   private finishStageEntity(state: StageLoadState, pending: PendingStageEntity): void {
     const { entity, body } = pending;
+    this.Box2D.destroy(pending.fixtureDef);
     if (entity.props.angularVelocity !== undefined) body.SetAngularVelocity(entity.props.angularVelocity);
-    body.SetTransform(new this.Box2D.b2Vec2(entity.position.x, entity.position.y), 0);
+    this.scratch.Set(entity.position.x, entity.position.y);
+    body.SetTransform(this.scratch, 0);
     this.entities.push({
       body,
-      renderState: {
+      rotating: Boolean(entity.props.angularVelocity),
+      renderState: Object.freeze({
         id: this.entities.length,
         x: entity.position.x,
         y: entity.position.y,
         angle: 0,
         shape: entity.shape,
-      },
+      }),
       destroyOnContact: entity.props.destroyOnContact ?? false,
     });
     state.entityIndex++;
@@ -258,7 +265,10 @@ export class Box2dPhysics implements IPhysics {
 
   clearEntities(): void {
     const pending = this.stageLoadState?.pendingEntity;
-    if (pending) this.world.DestroyBody(pending.body);
+    if (pending) {
+      this.Box2D.destroy(pending.fixtureDef);
+      this.world.DestroyBody(pending.body);
+    }
     this.stageLoadState = null;
     this.deleteCandidates.forEach((body) => {
       this.world.DestroyBody(body);
@@ -280,29 +290,32 @@ export class Box2dPhysics implements IPhysics {
 
     const bodyDef = new this.Box2D.b2BodyDef();
     bodyDef.set_type(this.Box2D.b2_dynamicBody);
-    bodyDef.set_position(new this.Box2D.b2Vec2(x, y));
+    this.scratch.Set(x, y);
+    bodyDef.set_position(this.scratch);
 
-    const body = this.world.CreateBody(bodyDef);
-    body.CreateFixture(circleShape, 1 + this.randomSource.next());
+    const body = this.borrowed.recordLeak(this.world.CreateBody(bodyDef));
+    this.Box2D.destroy(bodyDef);
+    this.borrowed.recordLeak(body.CreateFixture(circleShape, 1 + this.randomSource.next()));
+    this.Box2D.destroy(circleShape);
     body.SetAwake(false);
     body.SetEnabled(false);
-    this.marbleMap[id] = body;
+    // GetPosition returns a reference to the body's transform, valid for
+    // the life of the body. Avoid wrapping the same pointer on every read.
+    this.marbleMap[id] = { body, position: this.borrowed.recordLeak(body.GetPosition()) };
   }
 
   shakeMarble(id: number): void {
-    const body = this.marbleMap[id];
-    if (body) {
-      body.ApplyLinearImpulseToCenter(
-        new this.Box2D.b2Vec2(this.randomSource.next() * 10 - 5, this.randomSource.next() * 10 - 5),
-        true
-      );
+    const marble = this.marbleMap[id];
+    if (marble) {
+      this.scratch.Set(this.randomSource.next() * 10 - 5, this.randomSource.next() * 10 - 5);
+      marble.body.ApplyLinearImpulseToCenter(this.scratch, true);
     }
   }
 
   removeMarble(id: number): void {
     const marble = this.marbleMap[id];
     if (marble) {
-      this.world.DestroyBody(marble);
+      this.world.DestroyBody(marble.body);
       delete this.marbleMap[id];
     }
   }
@@ -311,28 +324,27 @@ export class Box2dPhysics implements IPhysics {
     const marble = this.marbleMap[id];
     if (!marble) return undefined;
 
-    const pos = marble.GetPosition();
-    return { x: pos.x, y: pos.y, angle: marble.GetAngle() };
+    return { x: marble.position.x, y: marble.position.y, angle: marble.body.GetAngle() };
   }
 
-  getEntityRenderStates(): MapEntityRenderState[] {
-    return this.entities.map(({ body, renderState }) => {
-      return {
-        ...renderState,
-        angle: body.GetAngle(),
-      };
-    });
+  getEntityRenderStates(): readonly Readonly<MapEntityRenderState>[] {
+    // Stage bodies have fixed positions. Only rotating kinematic obstacles
+    // need an angle read across the WASM boundary and a fresh snapshot.
+    return this.entities.map(({ body, renderState, rotating }) =>
+      rotating ? { ...renderState, angle: body.GetAngle() } : renderState
+    );
   }
 
   impact(id: number): void {
     const src = this.marbleMap[id];
     if (!src) return;
 
-    Object.values(this.marbleMap).forEach((body) => {
-      if (body === src) return;
-
-      const distVector = new this.Box2D.b2Vec2(body.GetPosition().x, body.GetPosition().y);
-      distVector.op_sub(src.GetPosition());
+    const distVector = this.scratch;
+    for (const key in this.marbleMap) {
+      const marble = this.marbleMap[key];
+      if (marble === src) continue;
+      distVector.Set(marble.position.x, marble.position.y);
+      distVector.op_sub(src.position);
       const distSq = distVector.LengthSquared();
 
       if (distSq < 100) {
@@ -340,16 +352,16 @@ export class Box2dPhysics implements IPhysics {
         distVector.Normalize();
         const power = 1 - distance / 10;
         distVector.op_mul(power * power * 5);
-        body.ApplyLinearImpulseToCenter(distVector, true);
+        marble.body.ApplyLinearImpulseToCenter(distVector, true);
       }
-    });
+    }
   }
 
   start(): void {
     for (const key in this.marbleMap) {
-      const marble = this.marbleMap[key];
-      marble.SetAwake(true);
-      marble.SetEnabled(true);
+      const { body } = this.marbleMap[key];
+      body.SetAwake(true);
+      body.SetEnabled(true);
     }
   }
 
@@ -357,7 +369,7 @@ export class Box2dPhysics implements IPhysics {
     this.deleteCandidates.forEach((body) => {
       this.world.DestroyBody(body);
     });
-    this.deleteCandidates = [];
+    this.deleteCandidates.length = 0;
 
     this.world.Step(deltaSeconds, 6, 2);
 
@@ -365,7 +377,10 @@ export class Box2dPhysics implements IPhysics {
       const entity = this.entities[i];
       if (entity.destroyOnContact) {
         const edge = entity.body.GetContactList();
-        if (edge.contact?.IsTouching()) {
+        if (!this.Box2D.getPointer(edge)) continue;
+        this.borrowed.recordLeak(edge);
+        const contact = this.borrowed.recordLeak(edge.contact);
+        if (contact.IsTouching()) {
           this.deleteCandidates.push(entity.body);
           this.entities.splice(i, 1);
         }

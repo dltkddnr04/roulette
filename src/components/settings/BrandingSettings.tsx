@@ -1,5 +1,6 @@
 import { Image as ImageIcon } from 'lucide-react';
 import type { ChangeEvent } from 'react';
+import { translate } from '../../localization';
 import type { SponsorState } from '../../sponsorStore';
 import { SettingsRow } from './SettingsRow';
 import { SettingsToggle } from './SettingsToggle';
@@ -17,13 +18,15 @@ export function BrandingSettings({ state, onUpload, onSelect, onEnabled, onDelet
     <div className="settings-branding">
       <SettingsRow
         className="settings-row-sponsors"
-        label={<span data-trans>Branding &amp; Sponsors</span>}
+        htmlFor="chkSponsorsEnabled"
+        label={<span>{translate('Branding & Sponsors')}</span>}
         icon={ImageIcon}
       >
         <SettingsToggle
           id="chkSponsorsEnabled"
-          label={<span data-trans>Enabled</span>}
+          label={<span>{translate('Enabled')}</span>}
           checked={state?.enabled ?? false}
+          disabled={!state}
           onChange={onEnabled}
           className="settings-sponsor-enabled"
         />
@@ -31,18 +34,18 @@ export function BrandingSettings({ state, onUpload, onSelect, onEnabled, onDelet
       <div className="settings-sponsor-controls">
         <SettingsRow
           className="settings-row-sponsor-asset"
-          label={<span data-trans>Asset</span>}
+          label={<span>{translate('Asset')}</span>}
           htmlFor="inSponsorFiles"
         >
           <input type="file" id="inSponsorFiles" accept="image/*" multiple onChange={onUpload} />
         </SettingsRow>
-        <SettingsRow label={<span data-trans>Sponsor</span>} htmlFor="sltSponsor">
+        <SettingsRow label={<span>{translate('Sponsor')}</span>} htmlFor="sltSponsor">
           <select
             id="sltSponsor"
             value={state?.selectedAssetId ?? ''}
             onChange={(event) => onSelect(event.currentTarget.value || null)}
           >
-            <option value="">No sponsor selected</option>
+            <option value="">{translate('No sponsor selected')}</option>
             {state?.assets.map((asset) => (
               <option key={asset.id} value={asset.id}>
                 {asset.name}
@@ -52,7 +55,7 @@ export function BrandingSettings({ state, onUpload, onSelect, onEnabled, onDelet
         </SettingsRow>
         <div className="settings-sponsor-actions">
           <button type="button" id="btnDeleteSponsor" disabled={!state?.selectedAssetId} onClick={onDelete}>
-            Delete selected
+            {translate('Delete selected')}
           </button>
         </div>
       </div>

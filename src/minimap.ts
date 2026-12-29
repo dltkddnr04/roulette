@@ -106,7 +106,6 @@ export class Minimap implements UIObject {
   }
 
   private drawEntities(entities: MapEntityRenderState[], theme: ColorTheme) {
-    this.ctx.save();
     entities.forEach((entity) => {
       this.ctx.save();
       this.ctx.fillStyle = entity.shape.color ?? theme.entity[entity.shape.type].fill;
@@ -114,7 +113,6 @@ export class Minimap implements UIObject {
       this.ctx.translate(entity.x, entity.y);
       this.ctx.rotate(entity.angle);
 
-      this.ctx.save();
       const shape = entity.shape;
       switch (shape.type) {
         case 'box': {
@@ -141,9 +139,7 @@ export class Minimap implements UIObject {
           break;
       }
       this.ctx.restore();
-      this.ctx.restore();
     });
-    this.ctx.restore();
   }
 
   private drawMarbles(params: RenderParameters) {

@@ -3,12 +3,12 @@
   "packageManager": "pnpm@10.34.2",
   "pnpm": {
     "overrides": {
-      "@parcel/core>semver": "7.7.4",
-      "@parcel/package-manager>semver": "7.7.4",
-      "@parcel/transformer-postcss>semver": "7.7.4",
-      "@parcel/node-resolver-core>semver": "7.7.4",
-      "@parcel/transformer-js>semver": "7.7.4",
-      "@parcel/transformer-babel>semver": "7.7.4"
+      "@parcel/core>semver": "7.8.6",
+      "@parcel/package-manager>semver": "7.8.6",
+      "@parcel/transformer-postcss>semver": "7.8.6",
+      "@parcel/node-resolver-core>semver": "7.8.6",
+      "@parcel/transformer-js>semver": "7.8.6",
+      "@parcel/transformer-babel>semver": "7.8.6"
     }
   },
   "version": "1.0.0",
@@ -16,23 +16,30 @@
   "devDependencies": {
     "@biomejs/biome": "2.4.4",
     "@parcel/config-default": "2.16.4",
+    "@parcel/core": "2.16.4",
     "@parcel/packager-raw-url": "^2.16.4",
     "@parcel/transformer-sass": "^2.16.4",
     "@parcel/transformer-webmanifest": "^2.16.4",
+    "@playwright/test": "1.64.0",
     "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
+    "fake-indexeddb": "^6.2.9",
     "parcel": "^2.16.4",
     "typescript": "^5.6.3",
-    "wrangler": "4.127.1"
+    "wrangler": "4.177.0"
   },
   "scripts": {
-    "lint": "biome check --fix src/",
+    "lint": "biome check src test scripts",
+    "lint:fix": "biome check --write src test scripts",
+    "check": "pnpm run lint && pnpm run typecheck && pnpm run test",
     "dev": "parcel index.html --port 1235",
-    "build": "parcel build index.html --public-url /",
+    "build": "node scripts/build.cjs",
+    "benchmark": "node scripts/benchmark.cjs",
     "test": "node --test test/*.test.cjs",
+    "test:browser": "playwright test --config test/playwright.config.cjs",
     "typecheck": "tsc --noEmit",
-    "deploy": "wrangler deploy"
+    "deploy": "pnpm run build && wrangler deploy"
   },
   "dependencies": {
     "box2d-wasm": "^7.0.0",

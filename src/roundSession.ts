@@ -7,7 +7,7 @@ import {
 } from './raceSimulation';
 import type { MarblePresentationState, MarbleRenderState } from './types/MarbleRenderState.type';
 import { getMarbleSpawnLayout, type MarbleSpawnLayout } from './utils/marbleSpawn';
-import { getSimulationParticipantSetup } from './utils/participants';
+import { getSimulationParticipantSetup, MAX_MARBLES } from './utils/participants';
 import { createRandomSeed, type Seed } from './utils/random';
 
 export type RoundState = 'initializing' | 'ready' | 'running' | 'finished';
@@ -22,7 +22,7 @@ export type RoundFinish = {
   earlyWinning: boolean;
 };
 
-export const MAX_MARBLES = 1000;
+export { MAX_MARBLES };
 export const MARBLE_CLEANUP_BATCH_SIZE = 64;
 export const STAGE_PREPARATION_BATCH_SIZE = 32;
 
@@ -59,7 +59,8 @@ export class RoundSession {
   private participantInputs: string[] = [];
   private seed: Seed;
   private winners: MarblePresentationState[] = [];
-  private result: MarblePresentationState[] | null = null;
+  private winnerSnapshot: readonly MarblePresentationState[] | null = null;
+  private result: readonly MarblePresentationState[] | null = null;
   private resultFinalized = false;
   private winnerRange = { start: 0, end: 0 };
   private roundId = 0;
@@ -170,6 +171,7 @@ export class RoundSession {
   }
 
   setWinnerRange(start: number, end: number): boolean {
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return false;
     const nextRange = clipWinnerRange(start, end, this.getCount());
     if (nextRange.start === this.winnerRange.start && nextRange.end === this.winnerRange.end) return false;
     this.winnerRange = nextRange;
@@ -185,11 +187,17 @@ export class RoundSession {
   }
 
   getWinners(): readonly MarblePresentationState[] {
-    return this.winners.slice();
+    return (this.winnerSnapshot ??= Object.freeze(this.winners.slice()));
+  }
+
+  get winnerCount(): number {
+    return this.winners.length;
   }
 
   getResult(): readonly MarblePresentationState[] | null {
-    return this.result ? this.result.slice() : null;
+    // The renderer uses identity to keep a dismissed multi-winner popup
+    // closed until the next result. Freeze the snapshot once at the finish.
+    return this.result;
   }
 
   getTargetIndex(): number {
@@ -439,11 +447,11 @@ export class RoundSession {
     if (this.state === 'finished') {
       if (!this.rebuildParticipants()) return null;
     }
-    if (this.state !== 'ready') return null;
+    if (this.state !== 'ready' || this.configuredCount === 0) return null;
     // Ready-state marbles are normally synthetic preview state. A finished
     // round can still have its old bodies waiting for deferred cleanup, so a
     // direct (non-Fairness) Start must never activate those old bodies.
-    if (this.previewMarbles.length > 0 || (this.simulation.getCount() === 0 && this.configuredCount > 0)) {
+    if (this.previewMarbles.length > 0 || this.simulation.getCount() === 0) {
       if (!this.rebuildParticipants()) return null;
     }
     if (this.simulation.getCount() === 0) return null;
@@ -541,10 +549,12 @@ export class RoundSession {
       onImpact: callbacks.onImpact,
       onFinish: (marble) => {
         this.winners.push(marble);
+        this.winnerSnapshot = null;
         callbacks.onFinish(marble, this.isWinningRank(this.winners.length - 1));
       },
       afterStep: callbacks.afterStep,
       onStepComplete: callbacks.onStepComplete,
+      captureRenderState: callbacks.captureRenderState,
       // A finalized result changes presentation state, not whether the
       // current visible world is still live. Ready previews retain their
       // historical one-step-per-frame behavior; running and result-finalized
@@ -563,7 +573,7 @@ export class RoundSession {
     if (ranked.length <= end) return null;
 
     const earlyWinning = early && this.isWinningRank(this.winners.length);
-    this.result = ranked.slice(start, end + 1);
+    this.result = Object.freeze(ranked.slice(start, end + 1).map((marble) => Object.freeze(marble)));
     this.resultFinalized = true;
     this.state = 'finished';
     // Result finalization is a presentation milestone, not the end of the
@@ -571,7 +581,7 @@ export class RoundSession {
     // actually retires it.
     this.previewMarbles = [];
     return {
-      result: this.result.slice(),
+      result: this.result,
       early,
       earlyWinning,
     };
@@ -594,14 +604,10 @@ export class RoundSession {
   }
 
   getRenderStates(alpha: number): RaceRenderState {
-    const renderStates = this.simulation.getRenderStates(alpha);
-    if (this.state === 'ready' && this.previewMarbles.length > 0) {
-      return { ...renderStates, marbles: this.previewMarbles };
+    if (this.state === 'ready' && (this.previewMarbles.length > 0 || this.configuredCount === 0)) {
+      return { entities: this.simulation.getEntityRenderStates(alpha), marbles: this.previewMarbles };
     }
-    if (this.state === 'ready' && this.configuredCount === 0) {
-      return { ...renderStates, marbles: [] };
-    }
-    return renderStates;
+    return this.simulation.getRenderStates(alpha);
   }
 
   resetTiming(): void {
@@ -638,13 +644,6 @@ export class RoundSession {
   private rebuildPreview(chooseNewSeed: boolean): MarbleSpawnLayout | null {
     if (!this.stage) return null;
 
-    const setup = getSimulationParticipantSetup(this.participantInputs);
-    if (!setup || setup.totalCount > MAX_MARBLES) {
-      this.configuredCount = 0;
-      this.previewMarbles = [];
-      return null;
-    }
-
     // The normal ready path already has no authoritative bodies. If a finish
     // cleanup is pending, leave those bodies owned by the deferred cleanup so
     // Shuffle itself never pays their DestroyBody cost.
@@ -661,6 +660,14 @@ export class RoundSession {
     this.clearResults();
     this.state = 'ready';
     this.simulationActive = false;
+    const setup = getSimulationParticipantSetup(this.participantInputs);
+    if (!setup || setup.totalCount > MAX_MARBLES) {
+      this.reservedNextRoundSeed = null;
+      this.configuredCount = 0;
+      this.previewMarbles = [];
+      return null;
+    }
+
     this.configuredCount = setup.totalCount;
     if (chooseNewSeed) {
       this.seed = this.simulation.prepareSeedForRebuild();
@@ -682,6 +689,7 @@ export class RoundSession {
 
   private clearResults(): void {
     this.winners = [];
+    this.winnerSnapshot = null;
     this.result = null;
     this.resultFinalized = false;
   }

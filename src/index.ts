@@ -1,8 +1,9 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ParticipantStartPage } from './components/ParticipantStartPage';
-import { initializeLocale } from './localization';
+import { initializeLocale, translate } from './localization';
 import { isRenderScale, type RenderScale } from './options';
+import type { Roulette } from './roulette';
 import {
   createRoomJoinUrl,
   createRoomPlaybackUrl,
@@ -10,7 +11,6 @@ import {
   getStoredGuestSession,
 } from './sharedRoomClient';
 import { readLocalStorage } from './utils/storage';
-import type { Roulette } from './roulette';
 
 const RENDER_SCALE_STORAGE_KEY = 'mbr_render_scale';
 
@@ -35,6 +35,7 @@ async function bootstrapRoulette(root: HTMLElement): Promise<void> {
   const [{ App }, { Roulette }] = await Promise.all([import('./app'), import('./roulette')]);
   const roulette = new Roulette(readRenderScale());
   window.roulette = roulette;
+  await roulette.ready;
   createRoot(root).render(createElement(App, { roulette }));
 }
 
@@ -58,5 +59,21 @@ document.addEventListener('DOMContentLoaded', () => {
     return;
   }
 
-  void bootstrapRoulette(root);
+  const loading = window.setTimeout(() => {
+    root.className = 'bootstrap-status';
+    root.setAttribute('role', 'status');
+    root.textContent = translate('Loading roulette…');
+  }, 300);
+  void bootstrapRoulette(root)
+    .then(() => {
+      root.removeAttribute('role');
+      root.removeAttribute('class');
+    })
+    .catch((error) => {
+      console.error('Roulette initialization failed', error);
+      root.className = 'bootstrap-status';
+      root.setAttribute('role', 'alert');
+      root.textContent = translate('The roulette could not load. Reload the page to try again.');
+    })
+    .finally(() => window.clearTimeout(loading));
 });

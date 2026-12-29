@@ -41,6 +41,6 @@
     }
   },
   "files": {
-    "includes": ["src/**", "test/**", "!src/custom/vendor/**"]
+    "includes": ["src/**", "test/**", "scripts/**", "!src/custom/vendor/**"]
   }
 }

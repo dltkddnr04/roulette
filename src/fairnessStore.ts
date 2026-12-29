@@ -1,11 +1,11 @@
 import {
   FAIRNESS_DATA_VERSION,
-  type FairnessProfile,
-  type FairnessEvent,
   type FairnessDrawCancelledEvent,
   type FairnessDrawConfirmedEvent,
   type FairnessDrawFailedEvent,
   type FairnessDrawPreparedEvent,
+  type FairnessEvent,
+  type FairnessProfile,
   validateFairnessEvent,
   validateFairnessExport,
 } from './fairness';
@@ -65,7 +65,10 @@ export interface FairnessEventStore {
   loadHistoryStamp?(profileId?: string): Promise<FairnessHistoryStamp>;
   loadProfiles?(): Promise<FairnessProfile[]>;
   saveProfile?(profile: FairnessProfile): Promise<void>;
+  createProfileWithEvents?(profile: FairnessProfile, events: readonly FairnessEvent[]): Promise<void>;
   append(event: FairnessEvent, profileId?: string): Promise<void>;
+  /** Append one logical change atomically and advance its history revision once. */
+  appendMany?(events: readonly FairnessEvent[], profileId?: string): Promise<void>;
   replace(events: readonly FairnessEvent[], profileId?: string): Promise<void>;
   clear(profileId?: string): Promise<void>;
   loadReservations?(profileId?: string): Promise<FairnessReservationRecord[]>;
@@ -80,9 +83,7 @@ export interface FairnessEventStore {
     reservationId: string,
     expected: FairnessReservationIdentity
   ): Promise<FairnessReservationDiscardResult>;
-  discardInvalidReadyReservation?(
-    reservationId: string
-  ): Promise<FairnessInvalidReservationDiscardResult>;
+  discardInvalidReadyReservation?(reservationId: string): Promise<FairnessInvalidReservationDiscardResult>;
   finalizeReservation?(
     reservationId: string,
     preparedEvent: FairnessDrawPreparedEvent,
@@ -122,7 +123,11 @@ type StoredHistoryMetadata = {
   /** Legacy v2 global revision, retained for the default profile migration. */
   revision?: number;
   revisions?: Record<string, number>;
+  /** Per-profile summaries. Older writers omit this field when updating metadata. */
+  summaries?: Record<string, FairnessHistorySummary>;
 };
+
+type FairnessHistorySummary = Pick<FairnessHistoryStamp, 'eventCount' | 'tailEventId'>;
 
 function isHistoryMetadata(value: unknown): value is StoredHistoryMetadata {
   return (
@@ -134,13 +139,16 @@ function isHistoryMetadata(value: unknown): value is StoredHistoryMetadata {
 }
 
 function profileIdOrDefault(profileId: string | undefined): string {
-  return profileId && profileId.trim() ? profileId : DEFAULT_FAIRNESS_PROFILE_ID;
+  return profileId?.trim() ? profileId : DEFAULT_FAIRNESS_PROFILE_ID;
 }
 
 function profileMatches(value: unknown, profileId: string): boolean {
   if (!value || typeof value !== 'object') return true;
   const recordProfileId = (value as { profileId?: unknown }).profileId;
-  return profileIdOrDefault(typeof recordProfileId === 'string' ? recordProfileId : undefined) === profileIdOrDefault(profileId);
+  return (
+    profileIdOrDefault(typeof recordProfileId === 'string' ? recordProfileId : undefined) ===
+    profileIdOrDefault(profileId)
+  );
 }
 
 function clone<T>(value: T): T {
@@ -172,11 +180,7 @@ function validateReservationEvents(
   const prepared = validateFairnessEvent(preparedEvent);
   const terminal = validateFairnessEvent(terminalEvent);
   if (prepared.type !== 'drawPrepared') throw new Error('Fairness prepared event is invalid');
-  if (
-    terminal.type !== 'drawConfirmed' &&
-    terminal.type !== 'drawFailed' &&
-    terminal.type !== 'drawCancelled'
-  ) {
+  if (terminal.type !== 'drawConfirmed' && terminal.type !== 'drawFailed' && terminal.type !== 'drawCancelled') {
     throw new Error('Fairness terminal event is invalid');
   }
   if (prepared.drawId !== terminal.drawId) throw new Error('Fairness reservation event identity is invalid');
@@ -195,27 +199,94 @@ function readHistoryRevision(value: unknown): number {
   return 0;
 }
 
-function withNextHistoryRevision(
+function ownValue<T>(values: Record<string, T> | undefined, key: string): T | undefined {
+  return values && Object.getOwnPropertyDescriptor(values, key) ? values[key] : undefined;
+}
+
+function historyRevision(metadata: StoredHistoryMetadata | undefined, profileId: string): number {
+  const revision = ownValue(metadata?.revisions, profileId);
+  return typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0
+    ? revision
+    : profileId === DEFAULT_FAIRNESS_PROFILE_ID
+      ? readHistoryRevision(metadata)
+      : 0;
+}
+
+function validHistorySummary(value: unknown): value is FairnessHistorySummary {
+  if (!value || typeof value !== 'object') return false;
+  const { eventCount, tailEventId } = value as Partial<FairnessHistorySummary>;
+  return (
+    typeof eventCount === 'number' &&
+    Number.isSafeInteger(eventCount) &&
+    eventCount >= 0 &&
+    (eventCount === 0 ? tailEventId === null : typeof tailEventId === 'string')
+  );
+}
+
+/** Read or reconstruct a summary while holding the event store transaction. */
+function withHistoryMetadata(
   store: IDBObjectStore,
   profileId: string,
-  callback: (revision: number, metadata: StoredHistoryMetadata) => void
+  callback: (metadata: StoredHistoryMetadata, summary: FairnessHistorySummary, migrated: boolean) => void
 ): void {
   const request = store.get(HISTORY_METADATA_SEQUENCE);
   request.onsuccess = () => {
-    const existing = request.result as StoredHistoryMetadata | undefined;
-    const revisions = { ...(existing?.revisions ?? {}) };
-    const previous =
-      revisions[profileId] ??
-      (profileId === DEFAULT_FAIRNESS_PROFILE_ID ? readHistoryRevision(existing) : 0);
-    const revision = previous + 1;
-    revisions[profileId] = revision;
+    const existing = isHistoryMetadata(request.result) ? request.result : undefined;
+    const metadata: StoredHistoryMetadata = existing ?? {
+      sequence: HISTORY_METADATA_SEQUENCE,
+      kind: 'history-metadata',
+    };
+    const summary = ownValue(metadata.summaries, profileId);
+    if (validHistorySummary(summary)) {
+      callback(metadata, summary, false);
+      return;
+    }
+    // Legacy databases and older tabs have no summary. Rebuild in this same
+    // transaction so a concurrent writer cannot race the scan.
+    const records = store.getAll();
+    records.onsuccess = () => {
+      const matching = (records.result as StoredFairnessEvent[]).filter(
+        (record) => !isHistoryMetadata(record) && profileMatches(record, profileId)
+      );
+      const rebuilt = {
+        eventCount: matching.length,
+        tailEventId: matching[matching.length - 1]?.event?.eventId ?? null,
+      };
+      callback({ ...metadata, summaries: { ...metadata.summaries, [profileId]: rebuilt } }, rebuilt, true);
+    };
+  };
+}
+
+type HistoryChange =
+  | Readonly<{ type: 'append'; events: readonly FairnessEvent[] }>
+  | Readonly<{ type: 'replace'; events: readonly FairnessEvent[] }>;
+
+function withNextHistoryRevision(
+  store: IDBObjectStore,
+  profileId: string,
+  change: HistoryChange,
+  callback: (revision: number, metadata: StoredHistoryMetadata) => void
+): void {
+  withHistoryMetadata(store, profileId, (metadata, previous) => {
+    const revision = historyRevision(metadata, profileId) + 1;
+    const revisions = {
+      ...metadata.revisions,
+      [DEFAULT_FAIRNESS_PROFILE_ID]: historyRevision(metadata, DEFAULT_FAIRNESS_PROFILE_ID),
+      [profileId]: revision,
+    };
+    const summary: FairnessHistorySummary = {
+      eventCount: (change.type === 'append' ? previous.eventCount : 0) + change.events.length,
+      tailEventId:
+        change.events[change.events.length - 1]?.eventId ?? (change.type === 'append' ? previous.tailEventId : null),
+    };
     callback(revision, {
       sequence: HISTORY_METADATA_SEQUENCE,
       kind: 'history-metadata',
-      revision: revisions[DEFAULT_FAIRNESS_PROFILE_ID] ?? 0,
+      revision: ownValue(revisions, DEFAULT_FAIRNESS_PROFILE_ID) ?? 0,
       revisions,
+      summaries: { ...metadata.summaries, [profileId]: summary },
     });
-  };
+  });
 }
 
 function validateReservation(value: unknown): FairnessReservationRecord {
@@ -384,49 +455,45 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
   async load(profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<FairnessEvent[]> {
     const scopedProfileId = profileIdOrDefault(profileId);
     const records = await this.request<StoredFairnessEvent[]>('readonly', (store) => store.getAll());
-    const events = records.filter((record) => profileMatches(record, scopedProfileId)).map((record) => {
-      if (isHistoryMetadata(record)) return null;
-      if (!record || typeof record !== 'object' || !record.event) throw new Error('Fairness storage is corrupt');
-      const event = validateFairnessEvent(record.event);
-      if (event.version !== FAIRNESS_DATA_VERSION) throw new Error('Fairness storage version is unsupported');
-      return event;
-    }).filter((event): event is FairnessEvent => event !== null);
+    const events = records
+      .filter((record) => profileMatches(record, scopedProfileId))
+      .map((record) => {
+        if (isHistoryMetadata(record)) return null;
+        if (!record || typeof record !== 'object' || !record.event) throw new Error('Fairness storage is corrupt');
+        // validateFairnessExport below validates and migrates each event once.
+        return record.event;
+      })
+      .filter((event): event is FairnessEvent => event !== null);
     return [...validateFairnessExport({ version: FAIRNESS_DATA_VERSION, mode: 'simple', events }).events];
   }
 
   async loadHistoryStamp(profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<FairnessHistoryStamp> {
     const scopedProfileId = profileIdOrDefault(profileId);
+    const stored = await this.request<unknown>('readonly', (store) => store.get(HISTORY_METADATA_SEQUENCE));
+    const metadata = isHistoryMetadata(stored) ? stored : undefined;
+    const summary = ownValue(metadata?.summaries, scopedProfileId);
+    if (validHistorySummary(summary)) {
+      return { revision: historyRevision(metadata, scopedProfileId), ...summary };
+    }
+
+    // Re-read under a write lock before migrating. A writer may have updated
+    // the metadata between the initial read and the migration transaction.
     const database = await this.open();
     return new Promise<FairnessHistoryStamp>((resolve, reject) => {
       let transaction: IDBTransaction;
-      let storedRecordCount = 0;
-      let tailEventId: string | null = null;
-      let revision = 0;
+      let stamp: FairnessHistoryStamp;
       try {
-        transaction = database.transaction(EVENT_STORE_NAME, 'readonly');
+        transaction = database.transaction(EVENT_STORE_NAME, 'readwrite');
         const eventStore = transaction.objectStore(EVENT_STORE_NAME);
-        const recordsRequest = eventStore.getAll();
-        const metadataRequest = eventStore.get(HISTORY_METADATA_SEQUENCE);
-        recordsRequest.onsuccess = () => {
-          const records = (recordsRequest.result ?? []) as StoredFairnessEvent[];
-          const profileRecords = records.filter(
-            (record) => !isHistoryMetadata(record) && profileMatches(record, scopedProfileId)
-          );
-          storedRecordCount = profileRecords.length;
-          tailEventId = profileRecords[profileRecords.length - 1]?.event?.eventId ?? null;
-        };
-        metadataRequest.onsuccess = () => {
-          const metadata = isHistoryMetadata(metadataRequest.result) ? metadataRequest.result : undefined;
-          const revisions = metadata?.revisions ?? {};
-          revision =
-            revisions[scopedProfileId] ??
-            (scopedProfileId === DEFAULT_FAIRNESS_PROFILE_ID ? readHistoryRevision(metadata) : 0);
-        };
+        withHistoryMetadata(eventStore, scopedProfileId, (current, currentSummary, migrated) => {
+          stamp = { revision: historyRevision(current, scopedProfileId), ...currentSummary };
+          if (migrated) eventStore.put(current);
+        });
       } catch (error) {
         reject(error);
         return;
       }
-      transaction.oncomplete = () => resolve({ revision, eventCount: storedRecordCount, tailEventId });
+      transaction.oncomplete = () => resolve(stamp);
       transaction.onerror = () => reject(transaction.error ?? new Error('Fairness history stamp failed'));
       transaction.onabort = () => reject(transaction.error ?? new Error('Fairness history stamp aborted'));
     });
@@ -513,18 +580,47 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
     return this.quarantinedClaimedReservationCount > 0;
   }
 
-  async append(event: FairnessEvent, profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<void> {
-    const checked = validateFairnessEvent(event);
+  append(event: FairnessEvent, profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<void> {
+    return this.appendMany([event], profileId);
+  }
+
+  appendMany(events: readonly FairnessEvent[], profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<void> {
+    return this.writeEvents(events, profileId);
+  }
+
+  async createProfileWithEvents(profile: FairnessProfile, events: readonly FairnessEvent[]): Promise<void> {
+    const checked = validateProfile(profile);
+    await this.writeEvents(events, checked.id, checked);
+  }
+
+  private async writeEvents(
+    events: readonly FairnessEvent[],
+    profileId: string,
+    newProfile?: FairnessProfile
+  ): Promise<void> {
+    if (events.length === 0 && !newProfile) return;
+    const scopedProfileId = profileIdOrDefault(profileId);
+    const checked = events.map((event) => validateFairnessEvent(event));
     const database = await this.open();
     await new Promise<void>((resolve, reject) => {
       let transaction: IDBTransaction;
       try {
-        transaction = database.transaction(EVENT_STORE_NAME, 'readwrite');
+        transaction = database.transaction(
+          newProfile ? [EVENT_STORE_NAME, PROFILE_STORE_NAME] : EVENT_STORE_NAME,
+          'readwrite'
+        );
+        if (newProfile) transaction.objectStore(PROFILE_STORE_NAME).add(newProfile);
         const eventStore = transaction.objectStore(EVENT_STORE_NAME);
-        withNextHistoryRevision(eventStore, profileIdOrDefault(profileId), (_revision, metadata) => {
-          eventStore.put(metadata);
-          eventStore.add({ event: checked, profileId: profileIdOrDefault(profileId) } satisfies StoredFairnessEvent);
-        });
+        withNextHistoryRevision(
+          eventStore,
+          scopedProfileId,
+          { type: 'append', events: checked },
+          (_revision, metadata) => {
+            eventStore.put(metadata);
+            for (const event of checked)
+              eventStore.add({ event, profileId: scopedProfileId } satisfies StoredFairnessEvent);
+          }
+        );
       } catch (error) {
         reject(error);
         return;
@@ -544,9 +640,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
     await this.request<undefined>('readwrite', (store) => store.delete(reservationId), RESERVATION_STORE_NAME);
   }
 
-  async discardInvalidReadyReservation(
-    reservationId: string
-  ): Promise<FairnessInvalidReservationDiscardResult> {
+  async discardInvalidReadyReservation(reservationId: string): Promise<FairnessInvalidReservationDiscardResult> {
     const database = await this.open();
     return new Promise<FairnessInvalidReservationDiscardResult>((resolve, reject) => {
       let transaction: IDBTransaction;
@@ -598,8 +692,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
             }
           }
         };
-        request.onerror = () =>
-          rejectOnce(request.error ?? new Error('Fairness invalid reservation discard failed'));
+        request.onerror = () => rejectOnce(request.error ?? new Error('Fairness invalid reservation discard failed'));
         transaction.oncomplete = () => resolveOnce(result);
         transaction.onerror = () =>
           rejectOnce(transaction.error ?? new Error('Fairness invalid reservation discard transaction failed'));
@@ -661,8 +754,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
             }
           }
         };
-        request.onerror = () =>
-          rejectOnce(request.error ?? new Error('Fairness reservation discard failed'));
+        request.onerror = () => rejectOnce(request.error ?? new Error('Fairness reservation discard failed'));
         transaction.oncomplete = () => resolveOnce(result);
         transaction.onerror = () =>
           rejectOnce(transaction.error ?? new Error('Fairness reservation discard transaction failed'));
@@ -775,12 +867,26 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
             ) {
               throw new Error('Fairness reservation claim identity is invalid');
             }
-            eventStore.add({ event: checked.preparedEvent, profileId: reservation.profileId } satisfies StoredFairnessEvent);
-            eventStore.add({ event: checked.terminalEvent, profileId: reservation.profileId } satisfies StoredFairnessEvent);
-            reservationStore.delete(reservationId);
-            withNextHistoryRevision(eventStore, reservation.profileId, (_revision, metadata) => {
-              eventStore.put(metadata);
-            });
+            withNextHistoryRevision(
+              eventStore,
+              reservation.profileId,
+              {
+                type: 'append',
+                events: [checked.preparedEvent, checked.terminalEvent],
+              },
+              (_revision, metadata) => {
+                eventStore.add({
+                  event: checked.preparedEvent,
+                  profileId: reservation.profileId,
+                } satisfies StoredFairnessEvent);
+                eventStore.add({
+                  event: checked.terminalEvent,
+                  profileId: reservation.profileId,
+                } satisfies StoredFairnessEvent);
+                reservationStore.delete(reservationId);
+                eventStore.put(metadata);
+              }
+            );
           } catch (error) {
             rejectOnce(error);
             try {
@@ -849,12 +955,27 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
             ) {
               throw new Error('Fairness reservation recovery identity is invalid');
             }
-            if (checkedPrepared) eventStore.add({ event: checkedPrepared, profileId: reservation.profileId } satisfies StoredFairnessEvent);
-            eventStore.add({ event: checkedTerminal, profileId: reservation.profileId } satisfies StoredFairnessEvent);
-            reservationStore.delete(reservationId);
-            withNextHistoryRevision(eventStore, reservation.profileId, (_revision, metadata) => {
-              eventStore.put(metadata);
-            });
+            withNextHistoryRevision(
+              eventStore,
+              reservation.profileId,
+              {
+                type: 'append',
+                events: [...(checkedPrepared ? [checkedPrepared] : []), checkedTerminal],
+              },
+              (_revision, metadata) => {
+                if (checkedPrepared)
+                  eventStore.add({
+                    event: checkedPrepared,
+                    profileId: reservation.profileId,
+                  } satisfies StoredFairnessEvent);
+                eventStore.add({
+                  event: checkedTerminal,
+                  profileId: reservation.profileId,
+                } satisfies StoredFairnessEvent);
+                reservationStore.delete(reservationId);
+                eventStore.put(metadata);
+              }
+            );
           } catch (error) {
             rejectOnce(error);
             try {
@@ -909,12 +1030,17 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
               if (typeof reservationId === 'string') reservationStore.delete(reservationId);
             }
           });
-          withNextHistoryRevision(eventStore, scopedProfileId, (_revision, metadata) => {
-            eventStore.put(metadata);
-            checked.forEach((event) =>
-              eventStore.add({ event, profileId: scopedProfileId } satisfies StoredFairnessEvent)
-            );
-          });
+          withNextHistoryRevision(
+            eventStore,
+            scopedProfileId,
+            { type: 'replace', events: checked },
+            (_revision, metadata) => {
+              eventStore.put(metadata);
+              checked.forEach((event) =>
+                eventStore.add({ event, profileId: scopedProfileId } satisfies StoredFairnessEvent)
+              );
+            }
+          );
         };
         eventRecordsRequest.onsuccess = () => {
           eventRecords = eventRecordsRequest.result as StoredFairnessEvent[];
@@ -935,57 +1061,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
   }
 
   async clear(profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<void> {
-    const scopedProfileId = profileIdOrDefault(profileId);
-    const database = await this.open();
-    await new Promise<void>((resolve, reject) => {
-      let transaction: IDBTransaction;
-      try {
-        transaction = database.transaction([EVENT_STORE_NAME, RESERVATION_STORE_NAME], 'readwrite');
-        const eventStore = transaction.objectStore(EVENT_STORE_NAME);
-        const reservationStore = transaction.objectStore(RESERVATION_STORE_NAME);
-        const eventRecordsRequest = eventStore.getAll();
-        const reservationRecordsRequest = reservationStore.getAll();
-        let eventRecords: StoredFairnessEvent[] | null = null;
-        let reservationRecords: unknown[] | null = null;
-        const commit = (): void => {
-          if (!eventRecords || !reservationRecords) return;
-          eventRecords.forEach((record) => {
-            if (
-              !isHistoryMetadata(record) &&
-              record &&
-              typeof record === 'object' &&
-              profileMatches(record, scopedProfileId) &&
-              record.sequence !== undefined
-            ) {
-              eventStore.delete(record.sequence);
-            }
-          });
-          reservationRecords.forEach((record) => {
-            if (profileMatches(record, scopedProfileId) && record && typeof record === 'object') {
-              const reservationId = (record as { reservationId?: unknown }).reservationId;
-              if (typeof reservationId === 'string') reservationStore.delete(reservationId);
-            }
-          });
-          withNextHistoryRevision(eventStore, scopedProfileId, (_revision, metadata) => {
-            eventStore.put(metadata);
-          });
-        };
-        eventRecordsRequest.onsuccess = () => {
-          eventRecords = eventRecordsRequest.result as StoredFairnessEvent[];
-          commit();
-        };
-        reservationRecordsRequest.onsuccess = () => {
-          reservationRecords = reservationRecordsRequest.result as unknown[];
-          commit();
-        };
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error ?? new Error('Fairness storage transaction failed'));
-      transaction.onabort = () => reject(transaction.error ?? new Error('Fairness storage transaction aborted'));
-    });
+    await this.replace([], profileId);
   }
 }
 
@@ -1003,7 +1079,10 @@ export class InMemoryFairnessStore implements FairnessEventStore {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
-    this.events.set(DEFAULT_FAIRNESS_PROFILE_ID, initialEvents.map((event) => validateFairnessEvent(event)));
+    this.events.set(
+      DEFAULT_FAIRNESS_PROFILE_ID,
+      initialEvents.map((event) => validateFairnessEvent(event))
+    );
     this.historyRevision.set(DEFAULT_FAIRNESS_PROFILE_ID, 0);
   }
 
@@ -1039,10 +1118,25 @@ export class InMemoryFairnessStore implements FairnessEventStore {
     return false;
   }
 
-  async append(event: FairnessEvent, profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<void> {
+  append(event: FairnessEvent, profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<void> {
+    return this.appendMany([event], profileId);
+  }
+
+  async createProfileWithEvents(profile: FairnessProfile, events: readonly FairnessEvent[]): Promise<void> {
+    const checked = validateProfile(profile);
+    if (this.profiles.has(checked.id)) throw new Error('Fairness profile already exists');
+    const initialEvents = events.map((event) => validateFairnessEvent(event));
+    this.profiles.set(checked.id, checked);
+    this.events.set(checked.id, initialEvents);
+    this.historyRevision.set(checked.id, 1);
+  }
+
+  async appendMany(changes: readonly FairnessEvent[], profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<void> {
+    if (changes.length === 0) return;
+    const checked = changes.map((event) => validateFairnessEvent(event));
     const scopedProfileId = profileIdOrDefault(profileId);
     const events = this.events.get(scopedProfileId) ?? [];
-    events.push(validateFairnessEvent(event));
+    for (const event of checked) events.push(event);
     this.events.set(scopedProfileId, events);
     this.historyRevision.set(scopedProfileId, (this.historyRevision.get(scopedProfileId) ?? 0) + 1);
   }
@@ -1056,9 +1150,7 @@ export class InMemoryFairnessStore implements FairnessEventStore {
     this.reservations.delete(reservationId);
   }
 
-  async discardInvalidReadyReservation(
-    reservationId: string
-  ): Promise<FairnessInvalidReservationDiscardResult> {
+  async discardInvalidReadyReservation(reservationId: string): Promise<FairnessInvalidReservationDiscardResult> {
     const stored = this.reservations.get(reservationId);
     if (!stored) return 'missing';
     try {
@@ -1093,10 +1185,7 @@ export class InMemoryFairnessStore implements FairnessEventStore {
     const reservation = validateReservation(stored);
     if (!sameReservationIdentity(reservation, expected)) return 'mismatch';
     if (reservation.state === 'claimed') return 'already-claimed';
-    this.reservations.set(
-      reservationId,
-      clone({ ...reservation, state: 'claimed', claimedAt: Date.now() })
-    );
+    this.reservations.set(reservationId, clone({ ...reservation, state: 'claimed', claimedAt: Date.now() }));
     return 'claimed';
   }
 
@@ -1151,17 +1240,17 @@ export class InMemoryFairnessStore implements FairnessEventStore {
       throw new Error('Fairness reservation recovery state is invalid');
     }
     const events = this.events.get(reservation.profileId) ?? [];
-    this.events.set(
-      reservation.profileId,
-      [...events, ...(checkedPrepared ? [checkedPrepared] : []), checkedTerminal]
-    );
+    this.events.set(reservation.profileId, [...events, ...(checkedPrepared ? [checkedPrepared] : []), checkedTerminal]);
     this.historyRevision.set(reservation.profileId, (this.historyRevision.get(reservation.profileId) ?? 0) + 1);
     this.reservations.delete(reservationId);
   }
 
   async replace(events: readonly FairnessEvent[], profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<void> {
     const scopedProfileId = profileIdOrDefault(profileId);
-    this.events.set(scopedProfileId, events.map((event) => validateFairnessEvent(event)));
+    this.events.set(
+      scopedProfileId,
+      events.map((event) => validateFairnessEvent(event))
+    );
     this.historyRevision.set(scopedProfileId, (this.historyRevision.get(scopedProfileId) ?? 0) + 1);
     [...this.reservations.values()]
       .filter((reservation) => reservation.profileId === scopedProfileId)

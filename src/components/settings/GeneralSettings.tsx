@@ -1,4 +1,5 @@
 import { Camera, Gauge, Map as MapIcon, Moon, Sparkles, Sun } from 'lucide-react';
+import { translate } from '../../localization';
 import { isRenderScale, type RenderScale } from '../../options';
 import type { Roulette } from '../../roulette';
 import { SettingsRow } from './SettingsRow';
@@ -41,7 +42,7 @@ export function GeneralSettings({
     <div className="settings-general">
       <div className="settings-general-list">
         <div className="settings-general-group settings-general-group-map">
-          <SettingsRow label={<span data-trans>Map</span>} htmlFor="sltMap" icon={MapIcon}>
+          <SettingsRow label={<span>{translate('Map')}</span>} htmlFor="sltMap" icon={MapIcon}>
             <select
               id="sltMap"
               value={mapIndex}
@@ -49,13 +50,13 @@ export function GeneralSettings({
               onChange={(event) => onMapChange(Number(event.currentTarget.value))}
             >
               {maps.map((map) => (
-                <option key={map.index} value={map.index} data-trans>
-                  {map.title}
+                <option key={map.index} value={map.index}>
+                  {translate(map.title)}
                 </option>
               ))}
             </select>
           </SettingsRow>
-          <SettingsRow label={<span data-trans>Render quality</span>} htmlFor="sltRenderScale" icon={Gauge}>
+          <SettingsRow label={<span>{translate('Render quality')}</span>} htmlFor="sltRenderScale" icon={Gauge}>
             <select
               id="sltRenderScale"
               value={renderScale}
@@ -65,19 +66,15 @@ export function GeneralSettings({
                 if (isRenderScale(value)) onRenderScaleChange(value);
               }}
             >
-              <option value="0.5" data-trans>
-                Performance
-              </option>
-              <option value="1" data-trans>
-                Native
-              </option>
+              <option value="0.5">{translate('Performance')}</option>
+              <option value="1">{translate('Native')}</option>
             </select>
           </SettingsRow>
         </div>
         <div className="settings-general-group settings-general-group-toggles">
           <SettingsToggle
             id="chkAutoRecording"
-            label={<span data-trans>Recording</span>}
+            label={<span>{translate('Recording')}</span>}
             icon={Camera}
             checked={autoRecording}
             disabled={disabled}
@@ -85,7 +82,7 @@ export function GeneralSettings({
           />
           <SettingsToggle
             id="chkSkill"
-            label={<span data-trans>Using skills</span>}
+            label={<span>{translate('Using skills')}</span>}
             icon={Sparkles}
             checked={useSkills}
             disabled={disabled}
@@ -96,7 +93,7 @@ export function GeneralSettings({
           <WinnerSettings {...winnerSettings} disabled={disabled} />
         </div>
         <div className="settings-general-group settings-general-group-theme">
-          <SettingsRow className="settings-row-theme" label={<span data-trans>Theme</span>} htmlFor="chkDarkMode">
+          <SettingsRow className="settings-row-theme" label={<span>{translate('Theme')}</span>} htmlFor="chkDarkMode">
             <div className="theme">
               <Sun className="settings-icon" aria-hidden="true" />
               <input
@@ -104,7 +101,7 @@ export function GeneralSettings({
                 id="chkDarkMode"
                 checked={darkMode}
                 disabled={disabled}
-                aria-label="Dark mode"
+                aria-label={translate('Dark mode')}
                 onChange={(event) => onDarkModeChange(event.currentTarget.checked)}
               />
               <Moon className="settings-icon" aria-hidden="true" />

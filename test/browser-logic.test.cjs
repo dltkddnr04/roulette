@@ -1,0 +1,334 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { loadTypeScriptModule } = require('./load-typescript.cjs');
+
+const { setLocale, translate } = loadTypeScriptModule('src/localization.ts');
+const { VideoRecorder } = loadTypeScriptModule('src/utils/videoRecorder.ts');
+const { participantInputError, getSimulationParticipantSetup } = loadTypeScriptModule('src/utils/participants.ts');
+
+function install(t, target, key, value) {
+  const original = Object.getOwnPropertyDescriptor(target, key);
+  Object.defineProperty(target, key, { configurable: true, writable: true, value });
+  t.after(() => {
+    if (original) Object.defineProperty(target, key, original);
+    else delete target[key];
+  });
+}
+
+test('translated text does not depend on DOM mutations or inherited keys', () => {
+  setLocale('KO-kr');
+  assert.equal(translate('Start'), '시작');
+  assert.equal(translate('Sharing'), '공유');
+  assert.equal(translate('constructor'), 'constructor');
+  assert.equal(translate('custom title'), 'custom title');
+  setLocale('unknown');
+  assert.equal(translate('Start'), 'Start');
+  assert.equal(translate('Yoru ni Kakeru'), 'Into The Night (by item4)');
+});
+
+test('invalid input cannot silently drop a participant or exceed the marble limit', () => {
+  for (const names of [['A', 'B*0'], ['A*1000', 'C'], ['A/2.5'], ['A*9/0']]) {
+    assert.ok(participantInputError(names));
+    assert.equal(getSimulationParticipantSetup(names), null);
+  }
+  const names = ['A*999/2', 'B'];
+  assert.equal(participantInputError(names), null);
+  assert.deepEqual(getSimulationParticipantSetup(names), {
+    totalCount: 1000,
+    participants: [
+      { name: 'A', count: 999, weight: 1.1 },
+      { name: 'B', count: 1, weight: 0.1 },
+    ],
+  });
+});
+
+test('marble skins load on demand, deduplicate aliases, and handle prototype names', (t) => {
+  const images = [];
+  install(
+    t,
+    globalThis,
+    'Image',
+    class {
+      constructor() {
+        images.push(this);
+      }
+    }
+  );
+  const { RouletteRenderer } = loadTypeScriptModule('src/rouletteRenderer.ts');
+  const renderer = new RouletteRenderer();
+  for (const name of ['__proto__', 'toString', 'constructor', 'Alice'])
+    assert.equal(renderer.getMarbleImage(name), undefined);
+  assert.equal(images.length, 0);
+  assert.equal(renderer.getMarbleImage('꽉변'), undefined);
+  assert.equal(renderer.getMarbleImage('꽉 변호사'), undefined);
+  assert.equal(images.length, 1);
+  images[0].onload();
+  assert.equal(renderer.getMarbleImage('꽉변호사'), images[0]);
+});
+
+function mockRecording(t) {
+  const tracks = [],
+    recorders = [],
+    blobs = [],
+    downloads = [],
+    revocations = [];
+  const canvas = {
+    captureStream() {
+      const track = {
+        stops: 0,
+        stop() {
+          this.stops++;
+        },
+      };
+      tracks.push(track);
+      return { getTracks: () => [track] };
+    },
+  };
+  class Recorder {
+    static isTypeSupported(type) {
+      return type === 'video/mp4';
+    }
+    constructor(_stream, options) {
+      this.mimeType = options.mimeType;
+      recorders.push(this);
+    }
+    start() {
+      this.state = 'recording';
+    }
+    stop() {
+      this.state = 'inactive';
+    }
+  }
+  install(t, globalThis, 'MediaRecorder', Recorder);
+  install(t, URL, 'createObjectURL', (blob) => {
+    blobs.push(blob);
+    return 'blob:test';
+  });
+  install(t, URL, 'revokeObjectURL', (url) => revocations.push(url));
+  install(t, globalThis, 'document', {
+    createElement: () => ({
+      click() {
+        downloads.push(this.download);
+      },
+    }),
+  });
+  install(t, globalThis, 'setTimeout', (fn) => fn());
+  return { canvas, Recorder, tracks, recorders, blobs, downloads, revocations };
+}
+
+test('recording owns its stream and chunks even when the last stop event arrives late', async (t) => {
+  const { canvas, tracks, recorders, blobs, downloads, revocations } = mockRecording(t);
+  const video = new VideoRecorder(canvas);
+  assert.equal(tracks.length, 0);
+  const first = video.start();
+  const duplicate = video.start();
+  assert.equal(recorders.length, 1);
+  recorders[0].onstart();
+  await Promise.all([first, duplicate]);
+  video.stop();
+  assert.equal(tracks[0].stops, 1);
+  const second = video.start();
+  recorders[1].onstart();
+  await second;
+  recorders[1].ondataavailable({ data: new Blob(['second']) });
+  recorders[0].ondataavailable({ data: new Blob(['first']) });
+  recorders[0].onstop();
+  assert.equal(video.isRecording, true);
+  video.stop();
+  video.stop();
+  recorders[1].onstop();
+  assert.deepEqual(await Promise.all(blobs.map((blob) => blob.text())), ['first', 'second']);
+  assert.equal(downloads.length, 2);
+  assert.ok(downloads.every((filename) => filename.endsWith('.mp4')));
+  assert.equal(revocations.length, 2);
+  assert.deepEqual(
+    tracks.map((track) => track.stops),
+    [1, 1]
+  );
+});
+
+test('unsupported, failed and empty recordings do not retain tracks or download files', async (t) => {
+  const { canvas, tracks, recorders, downloads, Recorder } = mockRecording(t);
+  const video = new VideoRecorder(canvas);
+  globalThis.MediaRecorder = undefined;
+  await assert.rejects(video.start(), /not supported/);
+  assert.equal(tracks.length, 0);
+  globalThis.MediaRecorder = class {
+    constructor() {
+      throw new Error('constructor failed');
+    }
+  };
+  await assert.rejects(video.start(), /constructor failed/);
+  globalThis.MediaRecorder = class extends Recorder {
+    start() {
+      throw new Error('start failed');
+    }
+  };
+  await assert.rejects(video.start(), /start failed/);
+  globalThis.MediaRecorder = Recorder;
+  const failed = video.start();
+  recorders[1].onerror();
+  recorders[1].onstop();
+  await assert.rejects(failed, /recording failed/);
+  const stopped = video.start();
+  video.stop();
+  recorders[2].onstop();
+  await assert.rejects(stopped, /before it started/);
+  assert.deepEqual(
+    tracks.map((track) => track.stops),
+    [1, 1, 1, 1]
+  );
+  assert.equal(downloads.length, 0);
+});
+
+test('a recording error after startup reports once and discards the partial file', async (t) => {
+  const { canvas, tracks, recorders, downloads } = mockRecording(t);
+  let errors = 0;
+  const video = new VideoRecorder(canvas, () => {
+    errors++;
+  });
+  const starting = video.start();
+  const recorder = recorders[0];
+  recorder.onstart();
+  await starting;
+  recorder.ondataavailable({ data: new Blob(['partial']) });
+  recorder.onerror();
+  recorder.onerror();
+  recorder.onstop();
+  assert.equal(errors, 1);
+  assert.equal(tracks[0].stops, 1);
+  assert.equal(downloads.length, 0);
+  assert.equal(video.isRecording, false);
+});
+
+function sponsorEnvironment(t) {
+  const { IDBFactory } = require('fake-indexeddb');
+  const { SponsorManager } = loadTypeScriptModule('src/sponsorStore.ts');
+  const settings = new Map();
+  const images = [];
+  const live = new Set();
+  install(t, globalThis, 'indexedDB', new IDBFactory());
+  install(t, globalThis, 'window', {
+    localStorage: { getItem: (key) => settings.get(key), setItem: (key, value) => settings.set(key, value) },
+  });
+  install(
+    t,
+    globalThis,
+    'Image',
+    class extends EventTarget {
+      constructor() {
+        super();
+        images.push(this);
+      }
+    }
+  );
+  install(t, URL, 'createObjectURL', () => {
+    const url = `blob:mock${images.length}`;
+    live.add(url);
+    return url;
+  });
+  install(t, URL, 'revokeObjectURL', (url) => assert.ok(live.delete(url)));
+  return { SponsorManager, images, live, settings };
+}
+
+test('sponsors decode only the active selection and release URLs on disable and replacement', async (t) => {
+  const { SponsorManager, images, live } = sponsorEnvironment(t);
+  const original = new SponsorManager();
+  const one = await original.addAsset(new File(['A'], 'A.png', { type: 'image/png' }));
+  const two = await original.addAsset(new File(['B'], 'B.png', { type: 'image/png' }));
+  const manager = new SponsorManager();
+  const state = await manager.getState();
+  assert.equal(state.selectedAssetId, one.id);
+  assert.equal(state.assets.length, 2);
+  assert.equal(images.length, 0);
+  const waitImage = async (count) => {
+    for (let i = 0; images.length < count && i < 60; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(images.length, count);
+  };
+  const enabling = manager.setEnabled(true);
+  await waitImage(1);
+  const selecting = manager.selectAsset(two.id);
+  await waitImage(2);
+  assert.equal(live.size, 1);
+  images[1].dispatchEvent(new Event('load'));
+  await selecting;
+  images[0].dispatchEvent(new Event('load'));
+  await enabling;
+  assert.equal(manager.renderImage, images[1]);
+  await manager.setEnabled(false);
+  assert.equal(manager.renderImage, null);
+  assert.equal(live.size, 0);
+  const loading = manager.setEnabled(true);
+  await waitImage(3);
+  await manager.deleteAsset(two.id);
+  images[2].dispatchEvent(new Event('load'));
+  await loading;
+  assert.equal((await manager.getState()).selectedAssetId, null);
+  assert.equal(manager.renderImage, null);
+  assert.equal(live.size, 0);
+});
+
+test('a storage failure on startup does not wipe the saved sponsor selection', async (t) => {
+  const { SponsorManager, settings } = sponsorEnvironment(t);
+  const saved = JSON.stringify({ enabled: true, selectedAssetId: 'saved' });
+  settings.set('mbr_sponsor_settings', saved);
+  globalThis.indexedDB = undefined;
+  install(t, console, 'warn', () => {});
+  const manager = new SponsorManager();
+  assert.equal((await manager.getState()).selectedAssetId, 'saved');
+  assert.equal(settings.get('mbr_sponsor_settings'), saved);
+  assert.equal(manager.renderImage, null);
+});
+
+test('sponsor storage can read images after a Blob write falls back to bytes', async (t) => {
+  const { SponsorManager, images } = sponsorEnvironment(t);
+  const { IDBObjectStore } = require('fake-indexeddb');
+  const put = IDBObjectStore.prototype.put;
+  install(t, IDBObjectStore.prototype, 'put', function (asset) {
+    if (asset.blob) throw new DOMException('Blob unavailable', 'DataCloneError');
+    return put.call(this, asset);
+  });
+  const first = new SponsorManager();
+  const { id } = await first.addAsset(new File(['binary data'], 'logo.png', { type: 'image/png' }));
+  const reloaded = new SponsorManager();
+  const state = await reloaded.getState();
+  assert.equal(state.selectedAssetId, id);
+  assert.equal(images.length, 0);
+  const asset = await reloaded.storage.getAsset(id);
+  assert.equal(asset.blob.type, 'image/png');
+  assert.equal(await asset.blob.text(), 'binary data');
+  assert.equal('bytes' in asset, false);
+  assert.equal('bytes' in state.assets[0], false);
+});
+
+test('an unused sponsor manager does not open storage, and an enabled one reads only its selection', async (t) => {
+  const { SponsorManager, images, settings } = sponsorEnvironment(t);
+  const { IDBObjectStore } = require('fake-indexeddb');
+  const getAll = IDBObjectStore.prototype.getAll;
+  const get = IDBObjectStore.prototype.get;
+  const calls = [];
+  install(t, IDBObjectStore.prototype, 'getAll', function (...args) {
+    calls.push('all');
+    return getAll.apply(this, args);
+  });
+  install(t, IDBObjectStore.prototype, 'get', function (...args) {
+    calls.push('single');
+    return get.apply(this, args);
+  });
+  const manager = new SponsorManager();
+  await manager.readyPromise;
+  assert.equal(manager.storage.databasePromise, null);
+  const asset = await manager.addAsset(new File(['test'], 'test.png', { type: 'image/png' }));
+  settings.set('mbr_sponsor_settings', JSON.stringify({ enabled: true, selectedAssetId: asset.id }));
+  calls.length = 0;
+  const enabled = new SponsorManager();
+  for (let i = 0; i < 60 && images.length === 0; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(images.length, 1);
+  images[0].dispatchEvent(new Event('load'));
+  await enabled.readyPromise;
+  assert.equal(enabled.renderImage, images[0]);
+  assert.deepEqual(calls, ['single']);
+  await Promise.all([enabled.getState(), enabled.getState()]);
+  assert.deepEqual(calls, ['single', 'all']);
+  await enabled.setEnabled(false);
+});

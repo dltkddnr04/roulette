@@ -235,6 +235,11 @@ export type FairnessCurrentEpoch = Readonly<{
   participantIds: readonly string[];
 }>;
 
+export type FairnessStateReadOptions = Readonly<{
+  /** Defer copies of large, immutable rosters until a history row needs them. */
+  deferDrawDetails?: boolean;
+}>;
+
 export type FairnessState = Readonly<{
   available: boolean;
   enabled: boolean;
@@ -357,7 +362,7 @@ export function evaluateStrictBalance(participants: readonly FairnessPolicyInput
   const activeIncluded = participants.filter((participant) => participant.active && !participant.excluded);
   const activeExcluded = participants.filter((participant) => participant.active && participant.excluded);
   const minimumEffectiveBalance = activeIncluded.length
-    ? Math.min(...activeIncluded.map((participant) => participant.effectiveBalance))
+    ? activeIncluded.reduce((minimum, participant) => Math.min(minimum, participant.effectiveBalance), Infinity)
     : 0;
   const eligibleIds = activeIncluded
     .filter((participant) => participant.effectiveBalance === minimumEffectiveBalance)
@@ -488,9 +493,11 @@ function getBalance(epoch: FairnessEpochProjection | undefined, participantId: s
 }
 
 function activeMinimum(projection: FairnessProjection, epoch: FairnessEpochProjection | undefined): number {
-  const activeIncluded = projection.participants.filter((participant) => participant.active && !participant.excluded);
-  if (activeIncluded.length === 0) return 0;
-  return Math.min(...activeIncluded.map((participant) => getBalance(epoch, participant.id)));
+  let minimum = Infinity;
+  for (const participant of projection.participants) {
+    if (participant.active && !participant.excluded) minimum = Math.min(minimum, getBalance(epoch, participant.id));
+  }
+  return minimum === Infinity ? 0 : minimum;
 }
 
 function setCurrentEpochValues(projection: FairnessProjection): void {
@@ -518,7 +525,8 @@ function applyConfirmedDraw(projection: FairnessProjection, event: FairnessDrawC
   const draw = projection.draws.find((candidate) => candidate.id === event.drawId);
   if (!draw || draw.status !== 'prepared') return;
   const epoch = projection.epochs.find((candidate) => candidate.id === draw.epochId);
-  uniqueWinners(event.winners).forEach((winner) => {
+  const winners = uniqueWinners(event.winners);
+  winners.forEach((winner) => {
     const entry = draw.entries.find((candidate) => candidate.entryId === winner.entryId);
     if (!entry) return;
     const countedMembers = new Set<string>();
@@ -533,9 +541,12 @@ function applyConfirmedDraw(projection: FairnessProjection, event: FairnessDrawC
       participant.fairnessCountedWins += 1;
       epoch.balances[participantId] = getBalance(epoch, participantId) + 1;
       epoch.wins[participantId] = (epoch.wins[participantId] ?? 0) + 1;
+      if (!participant.active && epoch.id === projection.currentEpochId) {
+        participant.previousEffectiveBalance = epoch.balances[participantId];
+      }
     });
   });
-  draw.winners = copyWinnerSnapshots(uniqueWinners(event.winners));
+  draw.winners = copyWinnerSnapshots(winners);
   draw.status = 'confirmed';
   draw.confirmedAt = event.timestamp;
 }
@@ -559,6 +570,11 @@ function applyVoidedDraw(projection: FairnessProjection, event: FairnessDrawVoid
         participant.fairnessCountedWins = Math.max(0, participant.fairnessCountedWins - 1);
         epoch.balances[participantId] = Math.max(0, getBalance(epoch, participantId) - 1);
         epoch.wins[participantId] = Math.max(0, (epoch.wins[participantId] ?? 0) - 1);
+        // A later rejoin must use the corrected balance, without carrying
+        // corrections from a previous epoch into the current one.
+        if (!participant.active && epoch.id === projection.currentEpochId) {
+          participant.previousEffectiveBalance = epoch.balances[participantId];
+        }
       });
     });
   }
@@ -794,12 +810,11 @@ function applyFairnessEventToProjection(
         actualWins: 0,
         fairnessCountedWins: 0,
         currentEpochWins: 0,
-        effectiveBalance: initialBalance,
+        effectiveBalance: event.active && epoch ? initialBalance : 0,
         previousEffectiveBalance: 0,
         participationHistory: [{ timestamp: event.timestamp, active: event.active }],
       });
       if (epoch && event.active) epoch.balances[event.participantId] = initialBalance;
-      setCurrentEpochValues(projection);
       break;
     }
     case 'participantRenamed': {
@@ -898,7 +913,6 @@ export function applyFairnessEvent(
   options: FairnessEventApplyOptions = {}
 ): FairnessProjection {
   applyFairnessEventToProjection(projection, event, options);
-  setCurrentEpochValues(projection);
   return projection;
 }
 
@@ -915,27 +929,81 @@ export function getCurrentEpoch(projection: FairnessProjection): FairnessCurrent
   const participantIds = projection.participants
     .filter((participant) => participant.active)
     .map((participant) => participant.id);
-  const activeIncluded = projection.participants.filter((participant) => participant.active && !participant.excluded);
   return {
     id: epoch.id,
     startedAt: epoch.startedAt,
-    minimumEffectiveBalance: activeIncluded.length
-      ? Math.min(...activeIncluded.map((participant) => getBalance(epoch, participant.id)))
-      : 0,
+    minimumEffectiveBalance: activeMinimum(projection, epoch),
     participantIds,
+  };
+}
+
+function summarizeDraw(draw: FairnessProjectedDraw, deferDetails = false): FairnessDrawSummary {
+  // Only the prepared roster is immutable. Status, timestamps and outcomes
+  // must be captured now even if this row is opened after another draw.
+  const { rawParticipantInputs, members, entries } = draw;
+  const summary = {
+    id: draw.id,
+    epochId: draw.epochId,
+    status: draw.status,
+    seed: draw.seed,
+    mapIndex: draw.mapIndex,
+    mapTitle: draw.mapTitle,
+    winnerRange: { ...draw.winnerRange },
+    skillsEnabled: draw.skillsEnabled,
+    fairnessEnabledAtDraw: draw.fairnessEnabledAtDraw,
+    policy: { ...draw.policy },
+    winners: copyWinnerSnapshots(draw.winners),
+    entryCount: entries.length,
+    memberCount: members.length,
+    participantCount: entries.length,
+    preparedAt: draw.preparedAt,
+    confirmedAt: draw.confirmedAt,
+    voidedAt: draw.voidedAt,
+    failureReason: draw.failureReason,
+  };
+  const copyMembers = () => members.map((member) => ({ ...member }));
+  const copyEntries = () =>
+    entries.map((entry) => ({
+      ...entry,
+      memberIds: [...entry.memberIds],
+      marbleIds: [...entry.marbleIds],
+    }));
+  if (!deferDetails) {
+    return {
+      ...summary,
+      rawParticipantInputs: rawParticipantInputs.slice(),
+      members: copyMembers(),
+      entries: copyEntries(),
+    };
+  }
+  let inputsCopy: string[] | undefined;
+  let membersCopy: FairnessMemberSnapshot[] | undefined;
+  let entriesCopy: FairnessDrawEntrySnapshot[] | undefined;
+  return {
+    ...summary,
+    get rawParticipantInputs() {
+      return (inputsCopy ??= rawParticipantInputs.slice());
+    },
+    get members() {
+      return (membersCopy ??= copyMembers());
+    },
+    get entries() {
+      return (entriesCopy ??= copyEntries());
+    },
   };
 }
 
 export function createFairnessState(
   projection: FairnessProjection,
-  options: Readonly<{
-    available: boolean;
-    enabled: boolean;
-    mode: FairnessMode;
-    activeProfileId: string;
-    profiles: readonly FairnessProfile[];
-    error?: string | null;
-  }>
+  options: FairnessStateReadOptions &
+    Readonly<{
+      available: boolean;
+      enabled: boolean;
+      mode: FairnessMode;
+      activeProfileId: string;
+      profiles: readonly FairnessProfile[];
+      error?: string | null;
+    }>
 ): FairnessState {
   const draws =
     options.mode === 'complete' ? projection.draws.slice().reverse() : projection.draws.slice(-20).reverse();
@@ -958,33 +1026,7 @@ export function createFairnessState(
       effectiveBalance: participant.effectiveBalance,
       participationHistory: participant.participationHistory.map((change) => ({ ...change })),
     })),
-    recentDraws: draws.map((draw) => ({
-      id: draw.id,
-      epochId: draw.epochId,
-      status: draw.status,
-      seed: draw.seed,
-      mapIndex: draw.mapIndex,
-      mapTitle: draw.mapTitle,
-      rawParticipantInputs: draw.rawParticipantInputs.slice(),
-      winnerRange: { ...draw.winnerRange },
-      skillsEnabled: draw.skillsEnabled,
-      fairnessEnabledAtDraw: draw.fairnessEnabledAtDraw,
-      policy: { ...draw.policy },
-      members: draw.members.map((member) => ({ ...member })),
-      entries: draw.entries.map((entry) => ({
-        ...entry,
-        memberIds: [...entry.memberIds],
-        marbleIds: [...entry.marbleIds],
-      })),
-      winners: copyWinnerSnapshots(draw.winners),
-      entryCount: draw.entries.length,
-      memberCount: draw.members.length,
-      participantCount: draw.entries.length,
-      preparedAt: draw.preparedAt,
-      confirmedAt: draw.confirmedAt,
-      voidedAt: draw.voidedAt,
-      failureReason: draw.failureReason,
-    })),
+    recentDraws: draws.map((draw) => summarizeDraw(draw, options.deferDrawDetails)),
     currentEpoch: getCurrentEpoch(projection),
     policy: getPolicyDescriptor(),
     error: options.error ?? null,
@@ -1250,7 +1292,7 @@ function validateFairnessEventSequence(events: readonly FairnessEvent[]): void {
   const eventIds = new Set<string>();
   const epochs = new Set<string>();
   const participants = new Set<string>();
-  const draws = new Map<string, FairnessDrawStatus>();
+  const draws = new Map<string, FairnessDrawPreparedEvent | Exclude<FairnessDrawStatus, 'prepared'>>();
   for (const event of events) {
     if (eventIds.has(event.eventId)) invalid('eventId must be unique');
     eventIds.add(event.eventId);
@@ -1275,15 +1317,11 @@ function validateFairnessEventSequence(events: readonly FairnessEvent[]): void {
         event.members.forEach((member) => {
           if (!participants.has(member.participantId)) invalid('draw references an unknown participant');
         });
-        draws.set(event.drawId, 'prepared');
+        draws.set(event.drawId, event);
         break;
       case 'drawConfirmed': {
-        if (draws.get(event.drawId) !== 'prepared') invalid('draw confirmation references a non-prepared draw');
-        const prepared = events.find(
-          (candidate): candidate is FairnessDrawPreparedEvent =>
-            candidate.type === 'drawPrepared' && candidate.drawId === event.drawId
-        );
-        if (!prepared) invalid('draw confirmation references a missing preparation');
+        const prepared = draws.get(event.drawId);
+        if (typeof prepared !== 'object') invalid('draw confirmation references a non-prepared draw');
         event.winners.forEach((winner) => {
           const entry = prepared.entries.find((candidate) => candidate.entryId === winner.entryId);
           if (!entry) invalid('draw winner is not in the prepared entry snapshot');
@@ -1303,7 +1341,7 @@ function validateFairnessEventSequence(events: readonly FairnessEvent[]): void {
       }
       case 'drawFailed':
       case 'drawCancelled':
-        if (draws.get(event.drawId) !== 'prepared') invalid('draw terminal event references a non-prepared draw');
+        if (typeof draws.get(event.drawId) !== 'object') invalid('draw terminal event references a non-prepared draw');
         draws.set(event.drawId, event.type === 'drawFailed' ? 'failed' : 'cancelled');
         break;
       case 'drawVoided':
@@ -1319,5 +1357,5 @@ export function createFairnessExport(
   mode: FairnessMode,
   profile?: Readonly<{ name: string; createdAt?: number; updatedAt?: number }>
 ): FairnessExport {
-  return validateFairnessExport({ version: FAIRNESS_DATA_VERSION, mode, ...(profile ? { profile } : {}), events: copyJson(events) });
+  return validateFairnessExport({ version: FAIRNESS_DATA_VERSION, mode, ...(profile ? { profile } : {}), events });
 }

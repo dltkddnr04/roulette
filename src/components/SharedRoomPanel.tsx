@@ -1,7 +1,8 @@
-import QRCode from 'qrcode';
 import { useEffect, useState } from 'react';
+import { translate } from '../localization';
 import { createRoomJoinUrl, type SharedRoomClient, type SharedRoomConnectionStatus } from '../sharedRoomClient';
 import type { RoomRoundStatus, RoomSnapshot } from '../sharedRoomProtocol';
+import { connectionLabel } from './sharedRoomLabels';
 
 export type SharedRoomPanelProps = {
   client: SharedRoomClient | null;
@@ -18,24 +19,16 @@ export type SharedRoomPanelProps = {
 export type SharedRoomGuestSessionState = 'restoring' | 'joined' | 'catching-up' | 'error';
 
 function ConnectionLabel({ status }: { status: SharedRoomConnectionStatus }) {
-  switch (status) {
-    case 'connected':
-      return <span className="shared-room-status connected">Connected</span>;
-    case 'connecting':
-      return <span className="shared-room-status">Connecting…</span>;
-    case 'reconnecting':
-      return <span className="shared-room-status">Reconnecting…</span>;
-    case 'error':
-      return <span className="shared-room-status error">Connection error</span>;
-    case 'closed':
-      return <span className="shared-room-status">Closed</span>;
-    default:
-      return <span className="shared-room-status">Not connected</span>;
-  }
+  return <span className={`shared-room-status ${status}`}>{connectionLabel(status)}</span>;
 }
 
-function HostRoom({ client }: Pick<SharedRoomPanelProps, 'client'>) {
+function HostRoom({ client, roundStatus }: Pick<SharedRoomPanelProps, 'client' | 'roundStatus'>) {
   const [qrUrl, setQrUrl] = useState<string | null>(null);
+  const playing = roundStatus === 'scheduled' || roundStatus === 'running';
+  const [expanded, setExpanded] = useState(!playing);
+  useEffect(() => {
+    setExpanded(!playing);
+  }, [playing]);
   const joinUrl = client ? createRoomJoinUrl(client.roomCode) : '';
 
   useEffect(() => {
@@ -45,17 +38,20 @@ function HostRoom({ client }: Pick<SharedRoomPanelProps, 'client'>) {
     }
     let cancelled = false;
     setQrUrl(null);
-    void QRCode.toDataURL(joinUrl, {
-      errorCorrectionLevel: 'M',
-      margin: 3,
-      width: 220,
-      color: { dark: '#111111', light: '#ffffff' },
-    })
+    void import('qrcode')
+      .then(({ toDataURL }) =>
+        toDataURL(joinUrl, {
+          errorCorrectionLevel: 'M',
+          margin: 3,
+          width: 220,
+          color: { dark: '#111111', light: '#ffffff' },
+        })
+      )
       .then((dataUrl) => {
         if (!cancelled) setQrUrl(dataUrl);
       })
-      .catch(() => {
-        if (!cancelled) setQrUrl(null);
+      .catch((error) => {
+        if (!cancelled) console.warn('Could not display room QR code', error);
       });
     return () => {
       cancelled = true;
@@ -63,15 +59,30 @@ function HostRoom({ client }: Pick<SharedRoomPanelProps, 'client'>) {
   }, [joinUrl]);
 
   return (
-    <section className="shared-room-host" aria-label="Shared room join code">
-      <div className="shared-room-qr-wrap">
+    <section
+      className={`shared-room-host${expanded ? '' : ' compact'}`}
+      aria-label={translate('Shared room join code')}
+    >
+      <div className="shared-room-qr-wrap" id="shared-room-qr" hidden={!expanded}>
         {qrUrl ? (
-          <img src={qrUrl} width="220" height="220" alt="Shared room join QR code" />
+          <img src={qrUrl} width="220" height="220" alt={translate('Shared room join QR code')} />
         ) : (
           <span className="shared-room-qr-placeholder" aria-hidden="true" />
         )}
       </div>
-      <code className="shared-room-code">{client?.roomCode}</code>
+      <div className="shared-room-invite">
+        <code className="shared-room-code">{client?.roomCode}</code>
+        <button
+          type="button"
+          className="shared-room-qr-toggle"
+          aria-expanded={expanded}
+          aria-controls="shared-room-qr"
+          aria-label={translate(expanded ? 'Hide QR code' : 'Show QR code')}
+          onClick={() => setExpanded((value) => !value)}
+        >
+          QR <span aria-hidden="true">{expanded ? '▲' : '▼'}</span>
+        </button>
+      </div>
     </section>
   );
 }
@@ -93,7 +104,7 @@ export function SharedRoomPanel({
   const currentRoundStatus = roundStatus ?? snapshot?.scheduledRound?.status ?? null;
 
   if (client?.role === 'host') {
-    return <HostRoom client={client} />;
+    return <HostRoom client={client} roundStatus={currentRoundStatus} />;
   }
 
   if (isGuest) {
@@ -101,18 +112,20 @@ export function SharedRoomPanel({
       return (
         <div className="shared-room-guest shared-room-lobby">
           <div className="shared-room-header">
-            <strong data-trans>Shared room</strong>
+            <strong>{translate('Shared room')}</strong>
             {client ? <ConnectionLabel status={connectionStatus} /> : null}
           </div>
-          <p data-trans>
-            {guestSessionState === 'restoring'
-              ? 'Restoring participant session…'
-              : 'Participant session is not active.'}
+          <p>
+            {translate(
+              guestSessionState === 'restoring'
+                ? 'Restoring participant session…'
+                : 'Participant session is not active.'
+            )}
           </p>
-          {error ? <p className="shared-room-error">{error}</p> : null}
+          {error ? <p className="shared-room-error">{translate(error)}</p> : null}
           {guestRoomCode ? (
-            <button type="button" onClick={onLeave} data-trans>
-              Join this room
+            <button type="button" onClick={onLeave}>
+              {translate('Join this room')}
             </button>
           ) : null}
         </div>
@@ -124,28 +137,30 @@ export function SharedRoomPanel({
     return (
       <div className="shared-room-guest shared-room-lobby">
         <div className="shared-room-header">
-          <strong data-trans>Shared room</strong>
+          <strong>{translate('Shared room')}</strong>
           <ConnectionLabel status={connectionStatus} />
         </div>
         <p>
-          <span data-trans>Joined as</span> {client?.currentDisplayName}
-        </p>
-        <p data-trans>
-          {guestSessionState === 'catching-up'
-            ? 'Catching up…'
-            : currentRoundStatus === 'scheduled'
-              ? 'Starting…'
-              : currentRoundStatus === 'running'
-                ? "Round in progress — you'll join the next round."
-                : 'Waiting for the host to start the next round.'}
+          <span>{translate('Joined as')}</span> {client?.currentDisplayName}
         </p>
         <p>
-          <span data-trans>Participants</span>: {snapshot?.participants.length ?? 0}
+          {translate(
+            guestSessionState === 'catching-up'
+              ? 'Catching up…'
+              : currentRoundStatus === 'scheduled'
+                ? 'Starting…'
+                : currentRoundStatus === 'running'
+                  ? "Round in progress — you'll join the next round."
+                  : 'Waiting for the host to start the next round.'
+          )}
         </p>
-        <button type="button" onClick={onLeave} data-trans>
-          Leave room
+        <p>
+          <span>{translate('Participants')}</span>: {snapshot?.participants.length ?? 0}
+        </p>
+        <button type="button" onClick={onLeave}>
+          {translate('Leave room')}
         </button>
-        {error ? <p className="shared-room-error">{error}</p> : null}
+        {error ? <p className="shared-room-error">{translate(error)}</p> : null}
       </div>
     );
   }

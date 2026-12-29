@@ -4,7 +4,6 @@ import type { MarblePresentationState, MarbleRenderState } from './types/MarbleR
 import type { VectorLike } from './types/VectorLike';
 import type { Transform } from './utils/interpolation';
 import type { RandomSource } from './utils/random';
-import { Vector } from './utils/Vector';
 
 export class Marble {
   readonly name: string;
@@ -94,8 +93,10 @@ export class Marble {
     return position;
   }
 
-  update(deltaTime: number, skillsEnabled = true) {
-    if (this.isActive && Vector.lenSq(Vector.sub(this.lastPosition, this.requirePosition())) < 0.00001) {
+  update(deltaTime: number, skillsEnabled = true, position = this.requirePosition()) {
+    const dx = position.x - this.lastPosition.x;
+    const dy = position.y - this.lastPosition.y;
+    if (this.isActive && dx * dx + dy * dy < 0.00001) {
       this._stuckTime += deltaTime;
 
       if (this._stuckTime > STUCK_DELAY) {
@@ -105,8 +106,8 @@ export class Marble {
     } else {
       this._stuckTime = 0;
     }
-    const position = this.requirePosition();
-    this.lastPosition = { x: position.x, y: position.y };
+    this.lastPosition.x = position.x;
+    this.lastPosition.y = position.y;
 
     this.skill = Skills.None;
     if (this.impact) {

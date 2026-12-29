@@ -1,5 +1,7 @@
 import { type ParsedName, parseName } from './utils';
 
+export const MAX_MARBLES = 1000;
+
 export type SimulationParticipant = {
   name: string;
   weight: number;
@@ -17,6 +19,17 @@ export function getParticipantNames(value: string): string[] {
     .split(/[,\r\n]/g)
     .map((name) => name.trim())
     .filter(Boolean);
+}
+
+export function participantInputError(names: readonly string[]): string | null {
+  let total = 0;
+  for (const name of names) {
+    const parsed = parseName(name);
+    if (!parsed) return 'Invalid name or modifier. Try Alice/2*3.';
+    total += parsed.count;
+    if (total > MAX_MARBLES) return 'Up to 1,000 marbles are allowed.';
+  }
+  return null;
 }
 
 export function normalizeParticipantNames(names: string[]): string[] {
@@ -40,24 +53,22 @@ export function normalizeParticipantNames(names: string[]): string[] {
 export function getSimulationParticipantSetup(names: readonly string[]): SimulationParticipantSetup | null {
   let maxWeight = -Infinity;
   let minWeight = Infinity;
-  const participants: SimulationParticipant[] = names
-    .map((nameString) => {
-      const result = parseName(nameString);
-      if (!result) return null;
-      const { name, weight, count } = result;
-      maxWeight = Math.max(maxWeight, weight);
-      minWeight = Math.min(minWeight, weight);
-      return { name, weight, count };
-    })
-    .filter((participant): participant is SimulationParticipant => participant !== null);
+  const participants: SimulationParticipant[] = [];
+  let totalCount = 0;
+  for (const source of names) {
+    const parsed = parseName(source);
+    if (!parsed) return null;
+    totalCount += parsed.count;
+    if (totalCount > MAX_MARBLES) return null;
+    maxWeight = Math.max(maxWeight, parsed.weight);
+    minWeight = Math.min(minWeight, parsed.weight);
+    participants.push(parsed);
+  }
+  if (totalCount === 0) return null;
 
   const gap = maxWeight - minWeight;
-  let totalCount = 0;
-  participants.forEach((participant) => {
+  for (const participant of participants) {
     participant.weight = 0.1 + (gap ? (participant.weight - minWeight) / gap : 0);
-    totalCount += participant.count;
-  });
-
-  if (!Number.isSafeInteger(totalCount) || totalCount <= 0) return null;
+  }
   return { participants, totalCount };
 }

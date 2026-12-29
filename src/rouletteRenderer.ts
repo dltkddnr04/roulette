@@ -7,7 +7,7 @@ import { isRenderScale, type RenderScale, type WinnerRange } from './options';
 import type { PresentationEffectsRenderState } from './presentationEffects';
 import type { SkillEffectRenderState } from './skillEffect';
 import type { ColorTheme } from './types/ColorTheme';
-import type { MapEntityRenderState } from './types/MapEntity.type';
+import type { EntityShape, MapEntityRenderState } from './types/MapEntity.type';
 import type { MarblePresentationState, MarbleRenderState } from './types/MarbleRenderState.type';
 import type { Rect } from './types/rect.type';
 import type { VectorLike } from './types/VectorLike';
@@ -81,6 +81,45 @@ function drawResultCloseCircle(
   };
 }
 
+// Stage geometry is immutable. A circle around the local origin covers every
+// box rotation, while long static polylines benefit from tighter bounds.
+const shapeBounds = new WeakMap<EntityShape, Rect>();
+
+function getShapeBounds(shape: EntityShape): Rect {
+  const cached = shapeBounds.get(shape);
+  if (cached) return cached;
+  let bounds: Rect;
+  if (shape.type === 'polyline') {
+    let left = Infinity;
+    let right = -Infinity;
+    let top = Infinity;
+    let bottom = -Infinity;
+    for (const [x, y] of shape.points) {
+      left = Math.min(x, left);
+      right = Math.max(x, right);
+      top = Math.min(y, top);
+      bottom = Math.max(y, bottom);
+    }
+    bounds = { x: left, y: top, w: right - left, h: bottom - top };
+  } else {
+    const r = shape.type === 'circle' ? shape.radius : Math.hypot(shape.halfWidth, shape.halfHeight);
+    bounds = { x: -r, y: -r, w: 2 * r, h: 2 * r };
+  }
+  shapeBounds.set(shape, bounds);
+  return bounds;
+}
+
+const kkwak = new URL('../assets/images/kkwak.png', import.meta.url);
+const marbleSkins = new Map<string, URL>([
+  ['챔루', new URL('../assets/images/chamru.png', import.meta.url)],
+  ['쿠빈', new URL('../assets/images/kubin.png', import.meta.url)],
+  ['꽉변', kkwak],
+  ['꽉변호사', kkwak],
+  ['꽉 변호사', kkwak],
+  ['주누피', new URL('../assets/images/junyoop.png', import.meta.url)],
+  ['왈도쿤', new URL('../assets/images/waldokun.png', import.meta.url)],
+]);
+
 export class RouletteRenderer {
   protected _canvas!: HTMLCanvasElement;
   protected ctx!: CanvasRenderingContext2D;
@@ -95,7 +134,7 @@ export class RouletteRenderer {
   };
   public sizeFactor = 1;
 
-  protected _images: { [key: string]: HTMLImageElement } = {};
+  private readonly _images = new Map<URL, HTMLImageElement | null>();
   protected _theme: ColorTheme = Themes.dark;
   private _resultCloseRect: Rect | null = null;
   private _resultPopupClosed = false;
@@ -146,8 +185,8 @@ export class RouletteRenderer {
     this._logicalToPhysicalScale = physicalWidth / logicalWidth;
     this.sizeFactor = logicalWidth / realSize.width;
 
-    this._canvas.width = physicalWidth;
-    this._canvas.height = physicalHeight;
+    if (this._canvas.width !== physicalWidth) this._canvas.width = physicalWidth;
+    if (this._canvas.height !== physicalHeight) this._canvas.height = physicalHeight;
   }
 
   private watchDevicePixelRatio(): void {
@@ -175,13 +214,10 @@ export class RouletteRenderer {
   }
 
   async init() {
-    await this._load();
-
     this._canvas = document.createElement('canvas');
-    this.ctx = this._canvas.getContext('2d', {
-      alpha: false,
-    }) as CanvasRenderingContext2D;
-
+    const context = this._canvas.getContext('2d', { alpha: false });
+    if (!context) throw new Error('Canvas rendering is unavailable');
+    this.ctx = context;
     document.body.appendChild(this._canvas);
 
     const resizeObserver = new ResizeObserver((entries) => this.resize(entries));
@@ -192,43 +228,19 @@ export class RouletteRenderer {
     this.resize();
   }
 
-  private async _loadImage(url: string): Promise<HTMLImageElement> {
-    return new Promise((resolve, reject) => {
-      const img = new Image();
-      img.addEventListener('load', () => {
-        resolve(img);
-      });
-      img.addEventListener('error', () => {
-        reject(new Error(`Failed to load image: ${url}`));
-      });
-      img.src = url;
-    });
-  }
-
-  private async _load(): Promise<void> {
-    const loadPromises = [
-      { name: '챔루', imgUrl: new URL('../assets/images/chamru.png', import.meta.url) },
-      { name: '쿠빈', imgUrl: new URL('../assets/images/kubin.png', import.meta.url) },
-      { name: '꽉변', imgUrl: new URL('../assets/images/kkwak.png', import.meta.url) },
-      { name: '꽉변호사', imgUrl: new URL('../assets/images/kkwak.png', import.meta.url) },
-      { name: '꽉 변호사', imgUrl: new URL('../assets/images/kkwak.png', import.meta.url) },
-      { name: '주누피', imgUrl: new URL('../assets/images/junyoop.png', import.meta.url) },
-      { name: '왈도쿤', imgUrl: new URL('../assets/images/waldokun.png', import.meta.url) },
-    ].map(({ name, imgUrl }) => {
-      return (async () => {
-        try {
-          this._images[name] = await this._loadImage(imgUrl.toString());
-        } catch (e) {
-          console.warn(`Marble skin unavailable: ${name}`, e);
-        }
-      })();
-    });
-
-    await Promise.all(loadPromises);
-  }
-
   private getMarbleImage(name: string): CanvasImageSource | undefined {
-    return this._images[name] ?? undefined;
+    const url = marbleSkins.get(name);
+    if (!url) return undefined;
+    const cached = this._images.get(url);
+    if (cached !== undefined) return cached ?? undefined;
+
+    // Pending and failed requests both use the ordinary marble on subsequent frames.
+    this._images.set(url, null);
+    const image = new Image();
+    image.onload = () => this._images.set(url, image);
+    image.onerror = () => console.warn('Marble skin unavailable', name);
+    image.src = url.href;
+    return undefined;
   }
 
   protected onBeforeEntities(): void {}
@@ -255,7 +267,7 @@ export class RouletteRenderer {
       () => {
         this.renderSponsorBoards(renderParameters.stage, renderParameters.sponsorImage);
         this.onBeforeEntities();
-        this.renderEntities(renderParameters.entities);
+        this.renderEntities(renderParameters);
         this.renderEffects(renderParameters);
         this.renderMarbles(renderParameters);
       },
@@ -294,51 +306,64 @@ export class RouletteRenderer {
     this.ctx.restore();
   }
 
-  private renderEntities(entities: MapEntityRenderState[]) {
-    this.ctx.save();
-    try {
-      entities.forEach((entity) => {
-        const transform = this.ctx.getTransform();
-        try {
-          this.ctx.translate(entity.x, entity.y);
-          this.ctx.rotate(entity.angle);
-          this.ctx.fillStyle = entity.shape.color ?? this._theme.entity[entity.shape.type].fill;
-          this.ctx.strokeStyle = entity.shape.color ?? this._theme.entity[entity.shape.type].outline;
-          this.ctx.shadowBlur = this._theme.entity[entity.shape.type].bloomRadius;
-          this.ctx.shadowColor =
-            entity.shape.bloomColor ?? entity.shape.color ?? this._theme.entity[entity.shape.type].bloom;
-          const shape = entity.shape;
-          switch (shape.type) {
-            case 'polyline':
-              if (shape.points.length > 0) {
-                this.ctx.beginPath();
-                this.ctx.moveTo(shape.points[0][0], shape.points[0][1]);
-                for (let i = 1; i < shape.points.length; i++) {
-                  this.ctx.lineTo(shape.points[i][0], shape.points[i][1]);
-                }
-                this.ctx.stroke();
-              }
-              break;
-            case 'box': {
-              const w = shape.halfWidth * 2;
-              const h = shape.halfHeight * 2;
-              this.ctx.rotate(shape.rotation);
-              this.ctx.fillRect(-w / 2, -h / 2, w, h);
-              this.ctx.strokeRect(-w / 2, -h / 2, w, h);
-              break;
-            }
-            case 'circle':
+  private renderEntities({ entities, camera, size }: RenderParameters) {
+    const zoom = camera.zoom * initialZoom;
+    const halfWidth = size.x / (2 * zoom);
+    const halfHeight = size.y / (2 * zoom);
+    const pixelSize = 1 / (zoom * this._logicalToPhysicalScale);
+    for (const entity of entities) {
+      const shape = entity.shape;
+      const style = this._theme.entity[shape.type];
+      if (shape.type !== 'polyline' || entity.angle === 0) {
+        const bounds = getShapeBounds(shape);
+        // Shadows are measured in backing pixels, strokes in world units.
+        const margin = (3 * style.bloomRadius + 2) * pixelSize + 5 * this.ctx.lineWidth;
+        const x = entity.x + bounds.x - camera.x;
+        const y = entity.y + bounds.y - camera.y;
+        if (
+          x > halfWidth + margin ||
+          x + bounds.w < -halfWidth - margin ||
+          y > halfHeight + margin ||
+          y + bounds.h < -halfHeight - margin
+        )
+          continue;
+      }
+      this.ctx.save();
+      try {
+        this.ctx.translate(entity.x, entity.y);
+        this.ctx.rotate(entity.angle);
+        this.ctx.fillStyle = shape.color ?? style.fill;
+        this.ctx.strokeStyle = shape.color ?? style.outline;
+        this.ctx.shadowBlur = style.bloomRadius;
+        this.ctx.shadowColor = shape.bloomColor ?? shape.color ?? style.bloom;
+        switch (shape.type) {
+          case 'polyline':
+            if (shape.points.length > 0) {
               this.ctx.beginPath();
-              this.ctx.arc(0, 0, shape.radius, 0, Math.PI * 2, false);
+              this.ctx.moveTo(shape.points[0][0], shape.points[0][1]);
+              for (let i = 1; i < shape.points.length; i++) {
+                this.ctx.lineTo(shape.points[i][0], shape.points[i][1]);
+              }
               this.ctx.stroke();
-              break;
+            }
+            break;
+          case 'box': {
+            const w = shape.halfWidth * 2;
+            const h = shape.halfHeight * 2;
+            this.ctx.rotate(shape.rotation);
+            this.ctx.fillRect(-w / 2, -h / 2, w, h);
+            this.ctx.strokeRect(-w / 2, -h / 2, w, h);
+            break;
           }
-        } finally {
-          this.ctx.setTransform(transform);
+          case 'circle':
+            this.ctx.beginPath();
+            this.ctx.arc(0, 0, shape.radius, 0, Math.PI * 2, false);
+            this.ctx.stroke();
+            break;
         }
-      });
-    } finally {
-      this.ctx.restore();
+      } finally {
+        this.ctx.restore();
+      }
     }
   }
 

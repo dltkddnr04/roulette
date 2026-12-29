@@ -7,6 +7,9 @@ export type SponsorAsset = {
 
 export type SponsorAssetInfo = Pick<SponsorAsset, 'id' | 'name' | 'createdAt'>;
 
+// Some WebKit storage contexts support ArrayBuffer but reject Blob/File writes.
+type StoredSponsorAsset = SponsorAsset | (SponsorAssetInfo & { bytes: ArrayBuffer; mimeType: string });
+
 export type SponsorSettings = {
   enabled: boolean;
   selectedAssetId: string | null;
@@ -41,7 +44,16 @@ class SponsorStorage {
           request.result.createObjectStore(ASSET_STORE_NAME, { keyPath: 'id' });
         }
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const database = request.result;
+        const reset = () => {
+          database.close();
+          if (this.databasePromise === databasePromise) this.databasePromise = null;
+        };
+        database.onversionchange = reset;
+        database.onclose = reset;
+        resolve(database);
+      };
       request.onerror = () => reject(request.error ?? new Error('Failed to open sponsor storage'));
     }).catch((error) => {
       this.databasePromise = null;
@@ -77,12 +89,29 @@ class SponsorStorage {
     });
   }
 
-  listAssets(): Promise<SponsorAsset[]> {
-    return this.request('readonly', (store) => store.getAll());
+  async listAssets(): Promise<SponsorAssetInfo[]> {
+    const assets = await this.request<StoredSponsorAsset[]>('readonly', (store) => store.getAll());
+    return assets.map(({ id, name, createdAt }) => ({ id, name, createdAt }));
   }
 
-  putAsset(asset: SponsorAsset): Promise<IDBValidKey> {
-    return this.request('readwrite', (store) => store.put(asset));
+  async getAsset(id: string): Promise<SponsorAsset | undefined> {
+    const asset = await this.request<StoredSponsorAsset | undefined>('readonly', (store) => store.get(id));
+    if (!asset || 'blob' in asset) return asset;
+    const { bytes, mimeType, ...info } = asset;
+    return { ...info, blob: new Blob([bytes], { type: mimeType }) };
+  }
+
+  async putAsset(asset: SponsorAsset): Promise<IDBValidKey> {
+    try {
+      return await this.request('readwrite', (store) => store.put(asset));
+    } catch (error) {
+      if (!(error instanceof DOMException) || (error.name !== 'UnknownError' && error.name !== 'DataCloneError')) {
+        throw error;
+      }
+      const { blob, ...info } = asset;
+      const fallback: StoredSponsorAsset = { ...info, bytes: await blob.arrayBuffer(), mimeType: blob.type };
+      return this.request('readwrite', (store) => store.put(fallback));
+    }
   }
 
   deleteAsset(id: string): Promise<undefined> {
@@ -93,14 +122,16 @@ class SponsorStorage {
 export class SponsorManager {
   private readonly storage = new SponsorStorage();
   private readonly readyPromise: Promise<void>;
-  private settings: SponsorSettings = { enabled: false, selectedAssetId: null };
-  private assets: SponsorAsset[] = [];
+  private settings: SponsorSettings;
+  private assetListPromise: Promise<void> | null = null;
+  private assets: SponsorAssetInfo[] = [];
   private image: HTMLImageElement | null = null;
   private imageObjectUrl: string | null = null;
   private imageLoadVersion = 0;
 
   constructor() {
-    this.readyPromise = this.initialize();
+    this.settings = this.loadSettings();
+    this.readyPromise = this.loadSelectedImage();
   }
 
   get renderImage(): HTMLImageElement | null {
@@ -108,7 +139,7 @@ export class SponsorManager {
   }
 
   async getState(): Promise<SponsorState> {
-    await this.readyPromise;
+    await this.ensureAssets();
     return {
       ...this.settings,
       assets: this.assets.map(({ id, name, createdAt }) => ({ id, name, createdAt })),
@@ -116,7 +147,7 @@ export class SponsorManager {
   }
 
   async addAsset(file: File): Promise<SponsorAssetInfo> {
-    await this.readyPromise;
+    await this.ensureAssets();
     if (!file || file.size <= 0) throw new Error('Sponsor image is empty');
 
     const asset: SponsorAsset = {
@@ -126,28 +157,29 @@ export class SponsorManager {
       createdAt: Date.now(),
     };
     await this.storage.putAsset(asset);
-    this.assets.push(asset);
+    this.assets.push({ id: asset.id, name: asset.name, createdAt: asset.createdAt });
     this.sortAssets();
 
     if (!this.settings.selectedAssetId) {
       this.settings.selectedAssetId = asset.id;
       this.saveSettings();
-      await this.loadSelectedImage();
+      await this.loadSelectedImage(asset);
     }
 
     return { id: asset.id, name: asset.name, createdAt: asset.createdAt };
   }
 
   async selectAsset(assetId: string | null): Promise<void> {
-    await this.readyPromise;
+    await this.ensureAssets();
     const asset = assetId ? this.assets.find((candidate) => candidate.id === assetId) : undefined;
+    if (this.settings.selectedAssetId === assetId && this.image) return;
     this.settings.selectedAssetId = asset?.id ?? null;
     this.saveSettings();
     await this.loadSelectedImage();
   }
 
   async deleteAsset(assetId: string): Promise<void> {
-    await this.readyPromise;
+    await this.ensureAssets();
     const asset = this.assets.find((candidate) => candidate.id === assetId);
     if (!asset) return;
 
@@ -162,49 +194,59 @@ export class SponsorManager {
 
   async setEnabled(enabled: boolean): Promise<void> {
     await this.readyPromise;
+    if (this.settings.enabled === enabled && (!enabled || this.image)) return;
     this.settings.enabled = enabled === true;
     this.saveSettings();
+    await this.loadSelectedImage();
   }
 
-  private async initialize(): Promise<void> {
-    this.settings = this.loadSettings();
+  private async ensureAssets(): Promise<void> {
+    await this.readyPromise;
+    this.assetListPromise ??= this.loadAssets();
+    return this.assetListPromise;
+  }
 
+  private async loadAssets(): Promise<void> {
     try {
       this.assets = await this.storage.listAssets();
       this.sortAssets();
     } catch (error) {
       console.warn('Sponsor storage unavailable', error);
-      this.assets = [];
+      this.assetListPromise = null;
+      // A temporary storage failure must not erase the saved selection.
+      return;
     }
 
     if (this.settings.selectedAssetId && !this.assets.some((asset) => asset.id === this.settings.selectedAssetId)) {
       this.settings.selectedAssetId = null;
       this.saveSettings();
+      this.clearImage();
     }
-
-    await this.loadSelectedImage();
   }
 
-  private async loadSelectedImage(): Promise<void> {
+  private async loadSelectedImage(uploaded?: SponsorAsset): Promise<void> {
     const loadVersion = ++this.imageLoadVersion;
     this.clearImage();
+    const { enabled, selectedAssetId } = this.settings;
+    if (!enabled || !selectedAssetId) return;
 
-    const selectedAsset = this.assets.find((asset) => asset.id === this.settings.selectedAssetId);
-    if (!selectedAsset) return;
-
-    let objectUrl: string | null = null;
     try {
-      objectUrl = URL.createObjectURL(selectedAsset.blob);
-      const image = await this.loadImage(objectUrl);
-      if (loadVersion !== this.imageLoadVersion) {
-        URL.revokeObjectURL(objectUrl);
+      const asset = uploaded ?? (await this.storage.getAsset(selectedAssetId));
+      if (loadVersion !== this.imageLoadVersion) return;
+      if (!asset) {
+        this.assets = this.assets.filter((item) => item.id !== selectedAssetId);
+        this.settings.selectedAssetId = null;
+        this.saveSettings();
         return;
       }
-      this.image = image;
-      this.imageObjectUrl = objectUrl;
+
+      this.imageObjectUrl = URL.createObjectURL(asset.blob);
+      const image = await this.loadImage(this.imageObjectUrl);
+      if (loadVersion === this.imageLoadVersion) this.image = image;
     } catch (error) {
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      console.warn(`Sponsor image unavailable: ${selectedAsset.name}`, error);
+      if (loadVersion !== this.imageLoadVersion) return;
+      this.clearImage();
+      console.warn('Sponsor image unavailable', error);
     }
   }
 

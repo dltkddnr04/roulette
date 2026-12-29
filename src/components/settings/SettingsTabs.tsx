@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useState } from 'react';
+import { translate } from '../../localization';
 
 export type SettingsTabDefinition = {
   id: string;
@@ -10,9 +11,10 @@ export type SettingsTabsProps = {
   tabs: readonly SettingsTabDefinition[];
   id?: string;
   defaultTabId?: string;
+  onTabChange?: (id: string) => void;
 };
 
-export function SettingsTabs({ tabs, id = 'settings-tabs', defaultTabId }: SettingsTabsProps) {
+export function SettingsTabs({ tabs, id = 'settings-tabs', defaultTabId, onTabChange }: SettingsTabsProps) {
   const firstTabId = tabs[0]?.id ?? '';
   const [activeTabId, setActiveTabId] = useState(defaultTabId ?? firstTabId);
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
@@ -20,6 +22,10 @@ export function SettingsTabs({ tabs, id = 'settings-tabs', defaultTabId }: Setti
   useEffect(() => {
     if (!tabs.some((tab) => tab.id === activeTabId)) setActiveTabId(firstTabId);
   }, [activeTabId, firstTabId, tabs]);
+
+  useEffect(() => {
+    if (activeTabId) onTabChange?.(activeTabId);
+  }, [activeTabId, onTabChange]);
 
   if (!activeTab) return null;
 
@@ -59,11 +65,11 @@ export function SettingsTabs({ tabs, id = 'settings-tabs', defaultTabId }: Setti
     focusTab(nextIndex);
   };
 
-  const panelId = `${id}-panel-${activeTab.id}`;
+  const panelId = `${id}-panel`;
 
   return (
     <div className="settings-tabs" id={id}>
-      <div className="settings-tab-list" role="tablist" aria-label="Settings sections">
+      <div className="settings-tab-list" role="tablist" aria-label={translate('Settings sections')}>
         {tabs.map((tab) => {
           const selected = tab.id === activeTab.id;
           return (
@@ -74,12 +80,12 @@ export function SettingsTabs({ tabs, id = 'settings-tabs', defaultTabId }: Setti
               className={`settings-tab${selected ? ' active' : ''}`}
               role="tab"
               aria-selected={selected}
-              aria-controls={`${id}-panel-${tab.id}`}
+              aria-controls={panelId}
               tabIndex={selected ? 0 : -1}
               onClick={() => setActiveTabId(tab.id)}
               onKeyDown={handleKeyDown}
             >
-              <span data-trans>{tab.label}</span>
+              <span>{translate(tab.label)}</span>
             </button>
           );
         })}

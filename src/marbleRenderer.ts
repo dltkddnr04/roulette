@@ -85,6 +85,12 @@ export function renderMarble(
 ): void {
   const { zoom, outline, isMinimap, skin, viewPort, theme, skillsEnabled } = options;
   const position = state.position;
+  if (isMinimap) {
+    ctx.fillStyle = marbleColor(state.hue);
+    drawMarbleBody(ctx, state, true, position);
+    return;
+  }
+
   const viewPortHw = viewPort.w / viewPort.zoom / 2;
   const viewPortHh = viewPort.h / viewPort.zoom / 2;
   const viewPortLeft = viewPort.x - viewPortHw;
@@ -97,13 +103,7 @@ export function renderMarble(
     position.x - halfSize > viewPortRight ||
     position.y + halfSize < viewPortTop ||
     position.y - halfSize > viewPortBottom;
-  if (!isMinimap && isOutsideView) {
-    return;
-  }
-
-  if (isMinimap) {
-    ctx.fillStyle = marbleColor(state.hue);
-    drawMarbleBody(ctx, state, true, position);
+  if (isOutsideView) {
     return;
   }
 
@@ -121,7 +121,6 @@ export function renderMarble(
       drawMarbleBody(ctx, state, false, position);
     }
 
-    ctx.shadowColor = '';
     ctx.shadowBlur = 0;
     drawName(ctx, state, zoom, position);
 

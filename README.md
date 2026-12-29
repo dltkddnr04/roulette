@@ -38,26 +38,56 @@
 
 ### Shared Rooms
 
-호스트가 Shared room을 만들면 화면에 공개 join URL과 QR이 표시됩니다. 모바일 참가자는 QR을 스캔해 이름을 입력하고, 호스트가 준비한 라운드가 예약된 시각에 각 브라우저에서 로컬 재생됩니다. Durable Object는 room roster, 권한, revision, schedule, 결과만 관리하며 Box2D나 프레임/마블 좌표를 서버에서 실행하거나 전송하지 않습니다. 현재 라운드 중간에 참여한 클라이언트는 진행 중인 물리 상태에 합류하지 않고 다음 라운드를 기다립니다.
+호스트가 Shared room을 만들면 화면에 공개 join URL과 QR이 표시됩니다. 모바일 참가자는 QR을 스캔해 이름을 입력하고, 호스트가 준비한 라운드가 예약된 시각에 각 브라우저에서 로컬 재생됩니다. Durable Object는 room roster, 권한, revision, schedule, 결과만 관리하며 Box2D나 프레임/마블 좌표를 서버에서 실행하거나 전송하지 않습니다. 추첨 도중 입장하면 호스트의 진행 시점을 받아 같은 경기를 빠르게 재생한 뒤 관전합니다. 동기화할 수 없으면 다음 경기를 기다립니다. 새 참가자의 구슬은 다음 추첨부터 포함됩니다. 경기 중에는 입장 QR이 접히며 화면 위쪽의 QR 버튼으로 다시 펼칠 수 있습니다.
+
+## 입력과 기록
+
+- 쉼표나 줄바꿈으로 참가자를 구분합니다. `가온/2*3`은 가중치 2인 구슬 3개를 뜻합니다. 가중치와 개수는 양의 정수이며 합계는 구슬 1,000개까지입니다. 잘못된 입력은 그대로 표시하며 수정할 때까지 시작할 수 없습니다.
+- 누적 균등은 한 번에 한 순위를 지원합니다. 참가자와 추첨 기록이 40개를 넘으면 검색과 페이지 이동을 사용할 수 있습니다. 전체 기록은 상세 모드에서 확인하고 내보낼 수 있습니다.
+- 누적 균등 기록과 후원 이미지는 해당 브라우저에 저장됩니다. 브라우저 데이터를 지우기 전에 중요한 기록을 내보내 두세요. 가져온 기록은 새 프로필에 저장됩니다.
+- 자동 녹화를 켜면 추첨 종료 후 녹화 파일을 내려받습니다. 브라우저에서 녹화가 지원되지 않아도 추첨은 계속됩니다.
 
 ## 개발
 
+Node.js 22.19 이상과 `pnpm@10.34.2`를 사용합니다. 기본 화면은 Parcel 개발 서버에서 확인할 수 있습니다.
+
 ```sh
-pnpm install
+pnpm install --frozen-lockfile
 pnpm run dev
 ```
 
+공유방과 WebSocket까지 확인하려면 프로덕션 빌드 후 로컬 Wrangler 서버를 실행합니다. 프런트엔드를 수정하면 다시 빌드합니다.
+
 ```sh
-pnpm run test
-pnpm run typecheck
 pnpm run build
+pnpm exec wrangler dev --local
 ```
+
+### 검증
+
+[프로젝트 검토 보고서](docs/project-review.md)에 수정 내역과 변경 전후 성능, 재현 조건을 정리했습니다.
+
+- `pnpm run check`는 파일을 수정하지 않고 Biome 검사, TypeScript 타입 검사, Node 테스트를 차례로 실행합니다. 자동 수정은 `pnpm run lint:fix`로 분리했습니다.
+- `pnpm run benchmark`는 고정 시드로 Box2D를 400단계 실행하고 1,000명 명단을 다시 동기화합니다. 예열 후 5회 중앙값을 출력합니다. 명단 실험은 `fake-indexeddb`를 사용하며 실제 브라우저 저장 속도와 다를 수 있습니다.
+- 브라우저 검사는 프로덕션 빌드와 별도 로컬 Wrangler 서버를 사용합니다. 포트 8789와 9239를 비워 두세요. 첫 실행 전 Chromium과 WebKit 설치가 필요합니다.
 
 ```sh
-pnpm run deploy
+pnpm exec playwright install chromium webkit
+pnpm run test:browser
 ```
 
-Cloudflare 배포에는 `RoomDurableObject` SQLite migration이 포함되어 있으므로 Wrangler 설정의 Durable Object migration을 함께 관리해야 합니다.
+### 빌드와 배포
+
+`pnpm run build`는 `dist/`에 소스맵 없이 빌드하고 `dist/.assetsignore`를 생성합니다. 기존 로컬 파일은 유지하며 Wrangler에는 이번 빌드의 파일만 포함합니다. 생성한 목록은 다시 빌드할 때 덮어씁니다. 다른 정적 서버에서 제공할 때는 `pnpm run build --dist-dir <빈 디렉터리>`로 새 폴더에 빌드하세요.
+
+배포 전에 로컬에서 [Wrangler의 빌드 및 패키징 검사](https://developers.cloudflare.com/workers/wrangler/commands/workers/)를 실행합니다.
+
+```sh
+pnpm run build
+pnpm exec wrangler deploy --dry-run
+```
+
+`pnpm run deploy`는 새로 빌드한 뒤 Cloudflare에 실제 배포합니다. `RoomDurableObject`의 SQLite 마이그레이션은 `wrangler.jsonc`에서 함께 관리합니다.
 
 ### Public simulation API
 

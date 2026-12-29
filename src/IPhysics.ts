@@ -30,7 +30,8 @@ export interface IPhysics {
 
   getMarblePosition(id: number): Transform | undefined;
 
-  getEntityRenderStates(): MapEntityRenderState[];
+  /** A transform snapshot that remains valid after later physics steps. */
+  getEntityRenderStates(): readonly Readonly<MapEntityRenderState>[];
 
   impact(id: number): void;
 

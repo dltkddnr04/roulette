@@ -56,10 +56,9 @@ export function validateReplayDescriptor(value: unknown, mapCount: number): Repl
 
   let totalCount = 0;
   const participants = descriptor.participants.map((participant) => {
-    if (typeof participant !== 'string' || !parseName(participant)) {
-      invalid('participants must contain valid participant strings');
-    }
-    totalCount += parseName(participant)?.count ?? 0;
+    const parsed = typeof participant === 'string' ? parseName(participant) : null;
+    if (!parsed) invalid('participants must contain valid participant strings');
+    totalCount += parsed.count;
     return participant;
   });
   if (!Number.isSafeInteger(totalCount) || totalCount <= 0 || totalCount > MAX_MARBLES) {
@@ -82,7 +81,7 @@ export function validateReplayDescriptor(value: unknown, mapCount: number): Repl
     version: 1,
     seed: descriptor.seed,
     mapIndex,
-    participants: participants.slice(),
+    participants,
     winnerRange: { start: range.start, end: range.end },
     skillsEnabled: descriptor.skillsEnabled,
   };

@@ -9,6 +9,22 @@
   box-sizing: border-box;
 }
 
+body {
+  margin: 0;
+}
+
+.bootstrap-status {
+  position: fixed;
+  z-index: 1001;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: #222;
+  color: white;
+  text-align: center;
+}
+
 .sr-only {
   position: absolute;
   width: 1px;
@@ -103,7 +119,35 @@ div.copyright a {
   width: 280px;
 }
 
-.shared-room-qr-wrap {
+.shared-room-host.compact {
+  right: 50%;
+  transform: translateX(50%);
+  width: auto;
+  padding: 5px 8px;
+
+  .shared-room-code {
+    font-size: 15px;
+  }
+}
+
+.shared-room-invite {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.shared-room-qr-toggle {
+  background: #222;
+  color: white;
+  border: 0;
+  border-radius: 5px;
+  padding: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.shared-room-qr-wrap:not([hidden]) {
   display: flex;
   justify-content: center;
   margin: 0 0 6px;
@@ -114,8 +158,9 @@ div.copyright a {
 .shared-room-qr-wrap img,
 .shared-room-qr-placeholder {
   display: block;
-  width: 220px;
-  height: 220px;
+  width: min(220px, 100%, 50vh);
+  height: auto;
+  aspect-ratio: 1;
 }
 
 .shared-room-qr-placeholder {
@@ -124,8 +169,8 @@ div.copyright a {
 
 .shared-room-code {
   display: block;
-  margin: 4px 0 0;
-  font-size: 20px;
+  margin: 0;
+  font-size: 18px;
   font-weight: 700;
   letter-spacing: 0.14em;
   font-family: monospace;
@@ -354,6 +399,24 @@ div.copyright a {
     border: none;
     background: #999;
     font-size: 14pt;
+    color: #111;
+
+    &::placeholder {
+      color: #282828;
+    }
+  }
+
+  :focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 1px;
+  }
+
+  .participant-error {
+    margin: 0 0 4px;
+    color: #fff;
+    font-size: 0.875rem;
+    max-width: 24em;
+    overflow-wrap: anywhere;
   }
 
   button, .btn {
@@ -364,6 +427,11 @@ div.copyright a {
     padding: 5px 10px;
     position: relative;
     display: inline-block;
+
+    &:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+    }
 
     &:active:after {
       content: '';
@@ -433,8 +501,8 @@ div.copyright a {
       height: 25px;
       white-space: nowrap;
       border-radius: 0;
-      background: #999;
-      color: #fefefe;
+      background: #aaa;
+      color: #171717;
 
       &:first-child {
         border-radius: 10px 0 0 10px;
@@ -445,12 +513,21 @@ div.copyright a {
       }
 
       &.active {
+        color: #fff;
         background: #333;
       }
     }
 
     .settings-tab-panel {
       min-width: 0;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+
+      @media (min-width: 751px) {
+        max-height: min(560px, calc(100vh - 2rem - 45px));
+        max-height: min(560px, calc(100dvh - 2rem - 45px));
+      }
     }
 
     .settings-general,
@@ -684,7 +761,6 @@ div.copyright a {
       }
     }
 
-    .settings-fairness-import,
     .settings-fairness-excluded {
       width: auto;
       display: inline-flex;
@@ -694,14 +770,31 @@ div.copyright a {
       white-space: nowrap;
     }
 
-    .settings-fairness-import input[type=file] {
-      display: none;
+    .settings-fairness-pages {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      margin: 6px 0;
+      color: white;
+      font-size: 12px;
+      white-space: nowrap;
+
+      .fairness-search {
+        flex: 1 1 auto;
+        width: 0;
+        min-width: 0;
+      }
+
+      button {
+        flex: none;
+      }
     }
 
     .settings-table-wrapper {
       width: 100%;
       min-width: 0;
-      overflow-x: auto;
+      max-height: max(220px, 36vh);
+      overflow: auto;
     }
 
     .settings-table {
@@ -724,13 +817,20 @@ div.copyright a {
         font-weight: normal;
         color: #fefefe;
       }
+
+      thead th {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+        background: #555;
+      }
     }
 
     .settings-fairness-participants {
       margin-top: 4px;
 
       .settings-fairness-participant-table {
-        min-width: 430px;
+        min-width: 320px;
       }
     }
 
@@ -746,8 +846,13 @@ div.copyright a {
       opacity: .55;
     }
 
-    .fairness-participant-name-cell {
-      min-width: 120px;
+    .settings-table .fairness-participant-name-cell {
+      position: sticky;
+      left: 0;
+      z-index: 1;
+      background: #666;
+      min-width: 110px;
+      max-width: 145px;
       white-space: normal;
     }
 
@@ -766,8 +871,9 @@ div.copyright a {
 
     .fairness-participant-id,
     .fairness-status {
-      color: #ddd;
-      white-space: nowrap;
+      color: #eee;
+      white-space: normal;
+      overflow-wrap: anywhere;
     }
 
     .fairness-draw-time {
@@ -1000,9 +1106,6 @@ div.copyright a {
     .settings-tab-panel {
       flex: 1 1 auto;
       min-height: 0;
-      overflow-x: hidden;
-      overflow-y: auto;
-      overscroll-behavior: contain;
     }
 
     .left {
@@ -1066,18 +1169,10 @@ div.copyright a {
         }
       }
 
-      &.settings-row-theme {
-        display: none;
-      }
-
       &.settings-row-range.active {
         display: flex;
         padding-left: 0;
       }
-    }
-
-    .settings-general-group-theme {
-      display: none;
     }
 
     .settings-sponsor-actions {
@@ -1104,7 +1199,7 @@ div.copyright a {
 
 }
 
-div.toast {
+.toast {
   position: fixed;
   transform: translate(-50%, 0);
   padding: 8px;

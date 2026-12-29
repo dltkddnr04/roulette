@@ -1,0 +1,199 @@
+const { statSync } = require('node:fs');
+const path = require('node:path');
+const { test, expect } = require('@playwright/test');
+
+async function openSettings(page) {
+  await expect(page.locator('#in_names')).toBeVisible();
+  const toggle = page.locator('.btn-toggle-settings');
+  if ((await toggle.isVisible()) && (await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+}
+
+async function setNames(page, text) {
+  const field = page.locator('#in_names');
+  await field.fill(text);
+  await field.blur();
+}
+
+async function trackResults(page) {
+  await page.waitForFunction(() => window.roulette?.isReady);
+  await page.evaluate(() => {
+    window.winningNames = [];
+    window.roulette.addEventListener('goal', (e) => window.winningNames.push(e.detail.winners));
+  });
+}
+
+test('startup defers physics on the join page and unused storage and recording on the game page', async ({ page }) => {
+  const wasmRequests = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.endsWith('.wasm')) wasmRequests.push(request.url());
+  });
+  await page.addInitScript(() => {
+    window.startup = { databases: [], streams: 0 };
+    const open = IDBFactory.prototype.open;
+    IDBFactory.prototype.open = function (...args) {
+      window.startup.databases.push(args[0]);
+      return open.apply(this, args);
+    };
+    const capture = HTMLCanvasElement.prototype.captureStream;
+    if (capture) {
+      HTMLCanvasElement.prototype.captureStream = function (...args) {
+        window.startup.streams++;
+        return capture.apply(this, args);
+      };
+    }
+  });
+  await page.goto('/join?room=1234567890');
+  await expect(page.locator('#participant-display-name')).toBeVisible();
+  expect(wasmRequests).toHaveLength(0);
+  expect(await page.evaluate(() => window.startup)).toEqual({ databases: [], streams: 0 });
+
+  await page.goto('/');
+  await openSettings(page);
+  await expect(page.locator('#btnStart')).toBeEnabled();
+  expect(wasmRequests.length).toBeGreaterThan(0);
+  expect(await page.evaluate(() => window.startup)).toEqual({ databases: [], streams: 0 });
+  await page.locator('#settings-tabs-tab-branding').click();
+  await expect.poll(() => page.evaluate(() => window.startup.databases)).toContain('marble-roulette-sponsors');
+});
+
+test('input validation, keyboard tabs and local sponsor persistence', async ({ page }) => {
+  await page.goto('/');
+  await openSettings(page);
+  await expect(page.getByRole('tab', { name: '일반' })).toHaveAttribute('aria-selected', 'true');
+  for (const invalid of ['가온,나리*0', '가온*1001']) {
+    await setNames(page, invalid);
+    await expect(page.locator('#btnStart')).toBeDisabled();
+    await expect(page.locator('#in_names')).toHaveValue(invalid);
+  }
+  await setNames(page, 'constructor,__proto__,꽉변,꽉 변호사');
+  await expect(page.locator('#btnStart')).toBeEnabled();
+  await page.waitForFunction(() => window.roulette.getCount() === 4);
+  await page.locator('#settings-tabs-tab-general').press('End');
+  await expect(page.locator('#settings-tabs-tab-branding')).toBeFocused();
+  await page.locator('#inSponsorFiles').setInputFiles(path.resolve(__dirname, '../../assets/images/chamru.png'));
+  await expect(page.locator('#sltSponsor option')).toHaveCount(2);
+  await page.locator('#chkSponsorsEnabled').click();
+  await expect(page.locator('#chkSponsorsEnabled')).toBeChecked();
+  await page.reload();
+  await openSettings(page);
+  await page.locator('#settings-tabs-tab-branding').click();
+  await expect(page.locator('#chkSponsorsEnabled')).toBeChecked();
+  await expect(page.locator('#sltSponsor option:checked')).toHaveText('chamru.png');
+  await page.locator('#btnDeleteSponsor').click();
+  await expect(page.locator('#sltSponsor option')).toHaveCount(1);
+});
+
+test('large participant lists can be searched, edited and paged', async ({ page }) => {
+  await page.goto('/');
+  await openSettings(page);
+  await setNames(page, Array.from({ length: 1000 }, (_, i) => `Name${i + 1}`).join(','));
+  await page.locator('#settings-tabs-tab-fairness').click();
+  await page.locator('#chkFairness').click();
+  await expect(page.locator('#chkFairness')).toBeChecked();
+  await page.locator('#sltFairnessMode').selectOption('complete');
+  const rows = page.locator('.fairness-participant');
+  await expect(rows).toHaveCount(40);
+  const search = page.getByRole('searchbox', { name: '참가자 검색' });
+  await search.fill('Name1000');
+  await expect(rows).toHaveCount(1);
+  const excluded = rows.locator('input[id^=exclude-]');
+  await excluded.click();
+  await expect(excluded).toBeChecked();
+  await search.clear();
+  await page.getByRole('button', { name: '다음', exact: true }).click();
+  await expect(rows.first().locator('.fairness-participant-name')).toHaveText('Name41');
+});
+
+test('the saved draw agrees with a replay and updates in other tabs', async ({ page, context, browserName }) => {
+  await page.goto('/');
+  await openSettings(page);
+  await setNames(page, '하나,둘,셋,넷');
+  if (browserName === 'chromium') await page.locator('#chkAutoRecording').check();
+  await page.locator('#settings-tabs-tab-fairness').click();
+  await page.locator('#chkFairness').click();
+  await expect(page.locator('#chkFairness')).toBeChecked();
+  await page.locator('#sltFairnessMode').selectOption('complete');
+  await trackResults(page);
+  const download = browserName === 'chromium' ? page.waitForEvent('download') : null;
+  await page.locator('#btnStart').click();
+  await page.waitForFunction(() => window.roulette.roundState === 'running');
+  const predicted = await page.evaluate(async () => {
+    const game = window.roulette;
+    game.setSpeed(6);
+    return (await game.simulation.preview(game.exportReplay())).winners.map((w) => w.name);
+  });
+  await page.waitForFunction(() => window.winningNames.length > 0);
+  expect(await page.evaluate(() => window.winningNames[0])).toEqual(predicted);
+  if (download) expect(statSync(await (await download).path()).size).toBeGreaterThan(0);
+  await expect(page.locator('.fairness-draw')).toHaveCount(1);
+  await expect(page.locator('.fairness-draw')).toContainText(predicted[0]);
+  await page.locator('.fairness-draw summary').click();
+  await expect(page.locator('.fairness-draw-details-content')).toContainText('하나');
+  const peer = await context.newPage();
+  await peer.goto('/');
+  await peer.waitForFunction(() => window.roulette?.getCount() === 4);
+  const snapshot = await peer.evaluate(() => window.roulette.getFairnessState());
+  expect(snapshot.recentDraws[0].status).toBe('confirmed');
+  expect(snapshot.recentDraws[0].winners[0].entryDisplayName).toBe(predicted[0]);
+  const id = snapshot.participants[0].id;
+  await peer.evaluate((id) => window.roulette.setFairnessParticipantExcluded(id, true), id);
+  await expect(page.locator(`#exclude-${id}`)).toBeChecked();
+});
+
+test('failed WASM initialization shows an actionable error', async ({ page }) => {
+  await page.route('**/*.wasm*', (route) => route.abort());
+  await page.goto('/');
+  await expect(page.getByRole('alert')).toContainText('새로고침');
+});
+
+test('late guests follow the running race and enter the next round', async ({ page: host, context }) => {
+  await host.goto('/');
+  await openSettings(host);
+  await setNames(host, 'Local A,Local B');
+  await host.locator('.btn-last-winner').click();
+  await host.locator('#settings-tabs-tab-sharing').click();
+  await host.locator('#chkSharedRoom').click();
+  const qr = host.locator('.shared-room-qr-wrap img');
+  await expect(qr).toHaveJSProperty('naturalWidth', 220);
+  const code = await host.locator('.shared-room-code').innerText();
+  await expect(host.locator('#btnStart')).toBeDisabled();
+  const join = async (name) => {
+    const guest = await context.newPage();
+    await guest.goto(`/join?room=${code}`);
+    await guest.locator('#participant-display-name').fill(name);
+    await guest.locator('button[type=submit]').click();
+    await trackResults(guest);
+    return guest;
+  };
+  const running = (page) =>
+    page.waitForFunction(() => window.roulette.roundState === 'running', undefined, { timeout: 15000 });
+  await trackResults(host);
+  const guests = await Promise.all(['One', 'Two'].map(join));
+  await host.waitForFunction(() => window.roulette.getCount() === 2);
+  await host.locator('#btnStart').click();
+  await Promise.all([host, ...guests].map(running));
+  await expect(qr).toBeHidden();
+  const late = await join('Late');
+  await running(late);
+  const clients = [host, ...guests, late];
+  for (const count of [2, 3]) {
+    if (count === 3) {
+      await host.locator('#btnStart').click();
+      await Promise.all(clients.map(running));
+    }
+    const state = await host.evaluate(() => window.roulette.getState());
+    expect(state.count).toBe(count);
+    expect(state.winnerRange).toEqual({ start: count - 1, end: count - 1 });
+    await host.evaluate(() => window.roulette.setSpeed(5));
+    await Promise.all(clients.map((p) => p.waitForFunction((n) => window.winningNames.length === n, count - 1)));
+    const results = await Promise.all(clients.map((p) => p.evaluate(() => window.winningNames.at(-1))));
+    expect(results[0]).toHaveLength(1);
+    for (const winners of results) expect(winners).toEqual(results[0]);
+    await expect(host.locator('#btnStart')).toBeVisible();
+    await expect(host.locator('#btnStart')).toBeEnabled();
+  }
+  await host.locator('#chkSharedRoom').click();
+  await expect(host.locator('.shared-room-host')).toHaveCount(0);
+  await expect(host.locator('#in_names')).toHaveValue(/Local A[,\n]Local B/);
+  expect(await host.evaluate(() => localStorage.getItem('mbr_names'))).toBe('Local A,Local B');
+});

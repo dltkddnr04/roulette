@@ -104,27 +104,20 @@ export class RankRenderer implements UIObject {
       ctx.lineWidth = 2;
       ctx.strokeStyle = theme.rankStroke;
     }
-    winners.forEach((marble: { hue: number; name: string }, rank: number) => {
-      const y = rank * this.fontHeight;
-      if (y >= startY && y <= startY + height) {
-        ctx.fillStyle = `hsl(${marble.hue} 100% ${theme.marbleLightness}%)`;
-        if (theme.rankStroke) {
-          ctx.strokeText(`${this.isWinningRank(rank) ? '☆' : '\u2714'} ${marble.name} #${rank + 1}`, startX, 20 + y);
-        }
-        ctx.fillText(`${this.isWinningRank(rank) ? '☆' : '\u2714'} ${marble.name} #${rank + 1}`, startX, 20 + y);
-      }
-    });
-    ctx.font = '10pt sans-serif';
-    marbles.forEach((marble: { hue: number; name: string }, rank: number) => {
-      const y = (rank + winners.length) * this.fontHeight;
-      if (y >= startY && y <= startY + height) {
-        ctx.fillStyle = `hsl(${marble.hue} 100% ${theme.marbleLightness}%)`;
-        if (theme.rankStroke) {
-          ctx.strokeText(`${marble.name} #${rank + 1 + winners.length}`, startX, 20 + y);
-        }
-        ctx.fillText(`${marble.name} #${rank + 1 + winners.length}`, startX, 20 + y);
-      }
-    });
+    const firstVisible = Math.max(0, Math.ceil(startY / this.fontHeight));
+    const lastVisible = Math.min(winners.length + marbles.length - 1, Math.floor((startY + height) / this.fontHeight));
+    if (firstVisible >= winners.length) ctx.font = '10pt sans-serif';
+    for (let rank = firstVisible; rank <= lastVisible; rank++) {
+      const finished = rank < winners.length;
+      if (rank === winners.length) ctx.font = '10pt sans-serif';
+      const marble = finished ? winners[rank] : marbles[rank - winners.length];
+      const prefix = finished ? (this.isWinningRank(rank) ? '☆ ' : '✔ ') : '';
+      const label = `${prefix}${marble.name} #${rank + 1}`;
+      const y = rank * this.fontHeight + 20;
+      ctx.fillStyle = `hsl(${marble.hue} 100% ${theme.marbleLightness}%)`;
+      if (theme.rankStroke) ctx.strokeText(label, startX, y);
+      ctx.fillText(label, startX, y);
+    }
     ctx.restore();
   }
 

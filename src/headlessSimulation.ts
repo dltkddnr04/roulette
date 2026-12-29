@@ -1,5 +1,5 @@
 import type { StageDef } from './data/maps';
-import { type MarbleParticipant, RaceSimulation } from './raceSimulation';
+import { type MarbleParticipant, RaceSimulation, type SimulationStepCallbacks } from './raceSimulation';
 import type { VectorLike } from './types/VectorLike';
 import type { Seed } from './utils/random';
 import { createSeededRandom } from './utils/random';
@@ -67,7 +67,7 @@ export async function simulateHeadlessRace(
     throwIfAborted(signal);
     simulation.setSkillsEnabled(request.skillsEnabled);
     throwIfAborted(signal);
-    simulation.replaceMarbles(request.participants, request.totalCount, [...request.spawnPositions]);
+    simulation.replaceMarbles(request.participants, request.totalCount, request.spawnPositions);
     throwIfAborted(signal);
     simulation.start();
     throwIfAborted(signal);
@@ -75,25 +75,25 @@ export async function simulateHeadlessRace(
     const finishedMarbleIds: number[] = [];
     let steps = 0;
     let advances = 0;
+    const callbacks: SimulationStepCallbacks = {
+      onImpact() {},
+      onFinish(marble) {
+        finishedMarbleIds.push(marble.id);
+      },
+      afterStep: () => 1,
+      onStepComplete() {
+        steps++;
+      },
+      captureRenderState: false,
+    };
     while (finishedMarbleIds.length <= request.targetRank && advances < stepLimit) {
-      throwIfAborted(signal);
-      simulation.advance(80, 1, 1, {
-        onImpact() {},
-        onFinish(marble) {
-          finishedMarbleIds.push(marble.id);
-        },
-        afterStep() {
-          return 1;
-        },
-        onStepComplete() {
-          steps++;
-        },
-        captureRenderState: false,
-      });
+      simulation.advance(80, 1, 1, callbacks);
       throwIfAborted(signal);
       advances++;
-      if (advances % 16 === 0) await yieldToHost();
-      if (advances % 16 === 0) throwIfAborted(signal);
+      if (advances % 16 === 0) {
+        await yieldToHost();
+        throwIfAborted(signal);
+      }
     }
 
     if (finishedMarbleIds.length <= request.targetRank) {
@@ -128,7 +128,9 @@ let hostYieldChannel: MessageChannel | null = null;
 const hostYieldWaiters: Array<() => void> = [];
 
 function getHostYieldChannel(): MessageChannel | null {
-  if (typeof MessageChannel !== 'function') return null;
+  // Browser windows and workers can reuse a channel. In Node, a listening
+  // MessagePort keeps the process alive and may starve timer-based aborts.
+  if (typeof MessageChannel !== 'function' || typeof globalThis.addEventListener !== 'function') return null;
   if (hostYieldChannel) return hostYieldChannel;
 
   const channel = new MessageChannel();

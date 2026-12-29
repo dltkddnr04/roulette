@@ -1,4 +1,5 @@
 import { Trophy } from 'lucide-react';
+import { translate } from '../../localization';
 import { SegmentedControl } from './SegmentedControl';
 import { SettingsRow } from './SettingsRow';
 
@@ -32,7 +33,7 @@ export function WinnerSettings({
     <>
       <SettingsRow
         className="settings-row-winner"
-        label={<span data-trans>The winner is</span>}
+        label={<span>{translate('The winner is')}</span>}
         htmlFor="in_winningRank"
         icon={Trophy}
       >
@@ -40,20 +41,20 @@ export function WinnerSettings({
           <button
             type="button"
             className={`btn-winner btn-first-winner${winnerType === 'first' ? ' active' : ''}`}
-            data-trans
             disabled={disabled}
+            aria-pressed={winnerType === 'first'}
             onClick={() => onSelect('first')}
           >
-            First
+            {translate('First')}
           </button>
           <button
             type="button"
             className={`btn-winner btn-last-winner${winnerType === 'last' ? ' active' : ''}`}
-            data-trans
             disabled={disabled}
+            aria-pressed={winnerType === 'last'}
             onClick={() => onSelect('last')}
           >
-            Last
+            {translate('Last')}
           </button>
           <input
             type="number"
@@ -61,7 +62,7 @@ export function WinnerSettings({
             className={winnerType === 'custom' ? 'active' : ''}
             value={rank}
             min="1"
-            aria-label="Custom winner rank"
+            aria-label={translate('Custom winner rank')}
             disabled={disabled}
             onChange={(event) => onRankChange(event.currentTarget.value)}
             onBlur={() => onSelect('custom')}
@@ -69,17 +70,17 @@ export function WinnerSettings({
           <button
             type="button"
             className={`btn-winner btn-multi-winner${winnerType === 'multi' ? ' active' : ''}`}
-            data-trans
             disabled={disabled}
+            aria-pressed={winnerType === 'multi'}
             onClick={() => onSelect('multi')}
           >
-            Multiple
+            {translate('Multiple')}
           </button>
         </SegmentedControl>
       </SettingsRow>
       <SettingsRow
         className={`settings-row-range${winnerType === 'multi' ? ' active' : ''}`}
-        label={<span className="sr-only">Range</span>}
+        label={<span className="sr-only">{translate('Range')}</span>}
         htmlFor="in_rangeStart"
       >
         <SegmentedControl className="settings-range-control">
@@ -88,7 +89,7 @@ export function WinnerSettings({
             id="in_rangeStart"
             value={rangeStart}
             min="1"
-            aria-label="Range start"
+            aria-label={translate('Range start')}
             disabled={disabled}
             onChange={(event) => onRangeChange('start', event.currentTarget.value)}
             onBlur={() => onRangeBlur('start')}
@@ -99,7 +100,7 @@ export function WinnerSettings({
             id="in_rangeEnd"
             value={rangeEnd}
             min="1"
-            aria-label="Range end"
+            aria-label={translate('Range end')}
             disabled={disabled}
             onChange={(event) => onRangeChange('end', event.currentTarget.value)}
             onBlur={() => onRangeBlur('end')}

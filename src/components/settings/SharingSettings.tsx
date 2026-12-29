@@ -1,6 +1,8 @@
 import { Share2 } from 'lucide-react';
-import { useEffect, useState, type FormEvent } from 'react';
+import { type FormEvent, useState } from 'react';
+import { translate } from '../../localization';
 import { createRoomJoinUrl, type SharedRoomConnectionStatus } from '../../sharedRoomClient';
+import { connectionLabel } from '../sharedRoomLabels';
 import { SettingsRow } from './SettingsRow';
 import { SettingsToggle } from './SettingsToggle';
 
@@ -16,23 +18,6 @@ export type SharingSettingsProps = {
   onJoinRoom: (roomCode: string) => void;
 };
 
-function connectionLabel(status: SharedRoomConnectionStatus): string {
-  switch (status) {
-    case 'connected':
-      return 'Connected';
-    case 'connecting':
-      return 'Connecting…';
-    case 'reconnecting':
-      return 'Reconnecting…';
-    case 'error':
-      return 'Connection error';
-    case 'closed':
-      return 'Closed';
-    default:
-      return 'Not connected';
-  }
-}
-
 export function SharingSettings({
   disabled = false,
   active,
@@ -45,12 +30,8 @@ export function SharingSettings({
   onJoinRoom,
 }: SharingSettingsProps) {
   const [joinRoomCode, setJoinRoomCode] = useState('');
-  const [shareLinkCopied, setShareLinkCopied] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const shareUrl = hostRoomCode ? createRoomJoinUrl(hostRoomCode) : null;
-
-  useEffect(() => {
-    setShareLinkCopied(false);
-  }, [hostRoomCode]);
 
   const handleJoin = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -64,18 +45,23 @@ export function SharingSettings({
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(shareUrl);
-      setShareLinkCopied(true);
+      setCopiedUrl(shareUrl);
     } catch {
-      window.prompt('Copy this share link', shareUrl);
+      window.prompt(translate('Copy this share link'), shareUrl);
     }
   };
 
   return (
     <div className="settings-sharing">
-      <SettingsRow className="settings-row-sharing" label={<span data-trans>Shared room</span>} icon={Share2}>
+      <SettingsRow
+        className="settings-row-sharing"
+        htmlFor="chkSharedRoom"
+        label={<span>{translate('Shared room')}</span>}
+        icon={Share2}
+      >
         <SettingsToggle
           id="chkSharedRoom"
-          label={<span data-trans>Enabled</span>}
+          label={<span>{translate('Enabled')}</span>}
           checked={active}
           disabled={disabled || creating}
           onChange={onEnabled}
@@ -83,44 +69,34 @@ export function SharingSettings({
         />
       </SettingsRow>
       {creating ? (
-        <p className="settings-sharing-help" data-trans>
-          Creating room…
-        </p>
+        <p className="settings-sharing-help">{translate('Creating room…')}</p>
       ) : active ? (
         <div className="settings-sharing-status">
           <div>
-            <span data-trans>Status</span>: {connectionLabel(connectionStatus)}
+            <span>{translate('Status')}</span>: {connectionLabel(connectionStatus)}
           </div>
           <div>
-            <span data-trans>Participants</span>: {participantCount}
+            <span>{translate('Participants')}</span>: {participantCount}
           </div>
           {shareUrl ? (
             <div className="settings-sharing-actions">
-              <a href={shareUrl} target="_blank" rel="noopener noreferrer" data-trans>
-                Open participant page
+              <a href={shareUrl} target="_blank" rel="noopener noreferrer">
+                {translate('Open participant page')}
               </a>
-              <button
-                type="button"
-                onClick={() => void handleCopyShareLink()}
-                data-trans
-              >
-                {shareLinkCopied ? 'Copied' : 'Copy share link'}
+              <button type="button" onClick={() => void handleCopyShareLink()}>
+                {translate(copiedUrl === shareUrl ? 'Copied' : 'Copy share link')}
               </button>
             </div>
           ) : null}
-          <p className="settings-sharing-help" data-trans>
-            The QR code and entry code are shown in the top-right corner.
+          <p className="settings-sharing-help">
+            {translate('The QR code and entry code are shown in the top-right corner.')}
           </p>
         </div>
       ) : (
         <>
-          <p className="settings-sharing-help" data-trans>
-            Host a shared roulette with a QR code or entry code.
-          </p>
+          <p className="settings-sharing-help">{translate('Host a shared roulette with a QR code or entry code.')}</p>
           <form className="settings-sharing-join" onSubmit={handleJoin}>
-            <label htmlFor="inSharedRoomCode" data-trans>
-              Join a room
-            </label>
+            <label htmlFor="inSharedRoomCode">{translate('Join a room')}</label>
             <div className="settings-sharing-join-controls">
               <input
                 id="inSharedRoomCode"
@@ -128,18 +104,18 @@ export function SharingSettings({
                 maxLength={16}
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="Entry code"
+                placeholder={translate('Entry code')}
                 disabled={disabled || creating}
                 onChange={(event) => setJoinRoomCode(event.currentTarget.value)}
               />
-              <button type="submit" disabled={disabled || creating || !joinRoomCode.trim()} data-trans>
-                Join
+              <button type="submit" disabled={disabled || creating || !joinRoomCode.trim()}>
+                {translate('Join')}
               </button>
             </div>
           </form>
         </>
       )}
-      {error ? <p className="shared-room-error settings-sharing-error">{error}</p> : null}
+      {error ? <p className="shared-room-error settings-sharing-error">{translate(error)}</p> : null}
     </div>
   );
 }

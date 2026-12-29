@@ -1,27 +1,19 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { translateTree } from '../localization';
+import { type FormEvent, useState } from 'react';
+import { translate } from '../localization';
 import {
   createRoomPlaybackUrl,
   getRoomCodeFromLocation,
+  getStoredGuestSession,
   normalizeRoomCode,
   SharedRoomClient,
 } from '../sharedRoomClient';
-import {
-  isValidRoomCode,
-  isValidRoomDisplayName,
-  normalizeRoomDisplayName,
-} from '../sharedRoomProtocol';
+import { isValidRoomCode, isValidRoomDisplayName, normalizeRoomDisplayName } from '../sharedRoomProtocol';
 
 export function ParticipantStartPage() {
-  const rootRef = useRef<HTMLDivElement>(null);
   const [roomCode, setRoomCode] = useState(() => getRoomCodeFromLocation() ?? '');
   const [displayName, setDisplayName] = useState('');
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (rootRef.current) translateTree(rootRef.current);
-  });
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -44,6 +36,10 @@ export function ParticipantStartPage() {
     const client = SharedRoomClient.forGuest(normalizedRoomCode);
     try {
       await client.join(normalizedName);
+      if (getStoredGuestSession(normalizedRoomCode)?.participantId !== client.currentParticipantId) {
+        client.leave();
+        throw new Error('Enable session storage to join a room.');
+      }
       // Guest disconnect intentionally preserves the room-local resume session;
       // the playback page creates a fresh client from that session.
       client.disconnect();
@@ -56,16 +52,12 @@ export function ParticipantStartPage() {
   };
 
   return (
-    <main ref={rootRef} className="participant-start-page">
+    <main className="participant-start-page">
       <section className="participant-start-card" aria-labelledby="participant-start-title">
         <h1 id="participant-start-title">Marble Roulette</h1>
-        <p className="participant-start-description" data-trans>
-          Join the shared roulette
-        </p>
+        <p className="participant-start-description">{translate('Join the shared roulette')}</p>
         <form onSubmit={(event) => void handleSubmit(event)}>
-          <label htmlFor="participant-room-code" data-trans>
-            Entry code
-          </label>
+          <label htmlFor="participant-room-code">{translate('Entry code')}</label>
           <input
             id="participant-room-code"
             value={roomCode}
@@ -76,12 +68,9 @@ export function ParticipantStartPage() {
             inputMode="text"
             onChange={(event) => setRoomCode(event.currentTarget.value)}
             disabled={joining}
-            autoFocus={!roomCode}
           />
 
-          <label htmlFor="participant-display-name" data-trans>
-            Your name
-          </label>
+          <label htmlFor="participant-display-name">{translate('Your name')}</label>
           <input
             id="participant-display-name"
             value={displayName}
@@ -89,16 +78,15 @@ export function ParticipantStartPage() {
             autoComplete="name"
             onChange={(event) => setDisplayName(event.currentTarget.value)}
             disabled={joining}
-            autoFocus={Boolean(roomCode)}
           />
 
-          <button type="submit" disabled={joining} data-trans>
-            {joining ? 'Joining…' : 'Join'}
+          <button type="submit" disabled={joining}>
+            {translate(joining ? 'Joining…' : 'Join')}
           </button>
         </form>
         {error ? (
           <p className="participant-start-error" role="alert">
-            {error}
+            {translate(error)}
           </p>
         ) : null}
       </section>
