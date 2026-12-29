@@ -8,8 +8,10 @@ import {
   SharedRoomClient,
 } from '../sharedRoomClient';
 import { isValidRoomCode, isValidRoomDisplayName, normalizeRoomDisplayName } from '../sharedRoomProtocol';
+import { LanguagePicker, useLocale } from './LanguagePicker';
 
 export function ParticipantStartPage() {
+  useLocale();
   const [roomCode, setRoomCode] = useState(() => getRoomCodeFromLocation() ?? '');
   const [displayName, setDisplayName] = useState('');
   const [joining, setJoining] = useState(false);
@@ -89,6 +91,9 @@ export function ParticipantStartPage() {
             {translate(error)}
           </p>
         ) : null}
+        <div className="participant-start-language">
+          <LanguagePicker />
+        </div>
       </section>
     </main>
   );

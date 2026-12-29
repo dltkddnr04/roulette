@@ -366,7 +366,7 @@ div.copyright a {
 
 #settings {
   position: fixed;
-  bottom: 1rem;
+  bottom: 2rem;
   left: 1rem;
   background: #666;
   border-radius: 10px;
@@ -1244,4 +1244,30 @@ div.copyright a {
   margin-bottom: 1em;
   text-decoration: none;
   text-shadow: -2px 0px black, 0px 2px black, 2px 0px black, 0px -2px black;
+}
+
+.language-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  white-space: nowrap;
+
+  select {
+    color: #fff;
+    background: #444;
+    border: 1px solid #999;
+    border-radius: 4px;
+    padding: 2px 4px;
+    font: inherit;
+    cursor: pointer;
+  }
+}
+
+.copyright .language-picker {
+  margin-right: 0.75rem;
+}
+
+.participant-start-language {
+  margin-top: 1rem;
+  text-align: center;
 }

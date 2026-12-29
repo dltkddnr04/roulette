@@ -1,5 +1,6 @@
 import type { ChangeEvent } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { LanguagePicker, useLocale } from './components/LanguagePicker';
 import { type SharedRoomGuestSessionState, SharedRoomPanel } from './components/SharedRoomPanel';
 import { ParticipantInput } from './components/settings/ParticipantInput';
 import { SettingsPanel } from './components/settings/SettingsPanel';
@@ -50,6 +51,7 @@ function Toast({ message }: { message: string }) {
 }
 
 export function App({ roulette }: { roulette: Roulette }) {
+  useLocale();
   const ready = roulette.isReady;
   const initialRoomCode = getRoomCodeFromLocation();
   const [roomRouteActive, setRoomRouteActive] = useState(initialRoomCode !== null);
@@ -1222,7 +1224,7 @@ export function App({ roulette }: { roulette: Roulette }) {
 
   return (
     <div>
-      <h1 className="sr-only">Marble Roulette - 랜덤 추첨기</h1>
+      <h1 className="sr-only">Marble Roulette - {translate('Random draw')}</h1>
       {!guestMode ? (
         <div id="settings" className={`settings${settingsHidden ? ' hide' : ''}`}>
           <SettingsPanel
@@ -1364,6 +1366,7 @@ export function App({ roulette }: { roulette: Roulette }) {
         />
       ) : null}
       <div className="copyright">
+        <LanguagePicker />
         <span className="copyright-owner">
           &copy; 2026 <a href="https://github.com/dltkddnr04">dltkddnr04</a>
         </span>
