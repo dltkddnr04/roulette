@@ -531,7 +531,41 @@ test('cancelled stage preparation and repeated impacts release Box2D native obje
   });
 });
 
-test('fixed seed reproduces pre-optimization finish ticks and marble IDs on all bundled maps', async () => {
+test('breakable obstacles consider all contacts, regardless of broad-phase contact order', async () => {
+  await withNodeBox2d(async () => {
+    const hit = [5, 4.8];
+    const nearMiss = [6.3, 3.7];
+    const stage = {
+      entities: [
+        {
+          type: 'kinematic',
+          position: { x: 5, y: 5 },
+          shape: { type: 'box', halfWidth: 2.2, halfHeight: 0.1, rotation: Math.PI / 4 },
+          props: { angularVelocity: 1, restitution: 1.3, destroyOnContact: true },
+        },
+      ],
+    };
+    const physics = new Box2dPhysics(createSeededRandom(88));
+    await physics.init();
+    try {
+      for (const points of [[nearMiss], [hit, nearMiss], [nearMiss, hit]]) {
+        physics.loadStage(stage);
+        points.forEach(([x, y], id) => physics.createMarble(id, x, y));
+        physics.start();
+        physics.step(0.01);
+        const remaining = points.includes(hit) ? 0 : 1;
+        assert.equal(physics.getEntityRenderStates().length, remaining);
+        physics.step(0.01);
+        assert.equal(physics.world.GetBodyCount(), points.length + remaining);
+        physics.clearMarbles();
+      }
+    } finally {
+      physics.dispose();
+    }
+  });
+});
+
+test('old and current rulesets reproduce the correct finish ticks and marble IDs on all bundled maps', async () => {
   await withNodeBox2d(async () => {
     const { stages } = loadTypeScriptModule('src/data/maps.ts');
     const { getMarbleSpawnLayout } = loadTypeScriptModule('src/utils/marbleSpawn.ts');
@@ -577,38 +611,92 @@ test('fixed seed reproduces pre-optimization finish ticks and marble IDs on all 
         [6727, 0],
       ],
     ];
-    for (const [index, stage] of stages.entries()) {
-      const sim = new RaceSimulation(undefined, 'match-29');
-      await sim.init();
-      try {
-        sim.loadStage(stage);
-        sim.setSkillsEnabled(true);
-        sim.replaceMarbles(
-          [
-            { name: 'A', count: 4, weight: 0.1 },
-            { name: 'B', count: 4, weight: 1.1 },
-          ],
-          8,
-          getMarbleSpawnLayout(8, stage.spawn).positions
-        );
-        sim.start();
-        const finished = [];
-        const callbacks = {
-          onImpact() {},
-          onFinish(marble) {
-            finished.push([sim.getPhysicsTick(), marble.id]);
-          },
-          afterStep() {
-            return 1;
-          },
-          onStepComplete() {},
-        };
-        for (let frame = 0; frame < 1000 && sim.getCount() > 0; frame++) sim.advance(80, 1, 1, callbacks);
-        assert.deepEqual(finished, expected[index], stage.title);
-      } finally {
-        sim.dispose();
+    const withFixedContacts = [
+      expected[0],
+      [
+        [1870, 3],
+        [1982, 5],
+        [2060, 7],
+        [2084, 1],
+        [2098, 6],
+        [2151, 4],
+        [2225, 2],
+        [2289, 0],
+      ],
+      expected[2],
+      [
+        [2333, 7],
+        [2677, 1],
+        [3317, 0],
+        [3594, 5],
+        [3602, 3],
+        [4120, 2],
+        [4327, 6],
+        [5056, 4],
+      ],
+    ];
+    for (const ruleset of [1, 2]) {
+      for (const [index, stage] of stages.entries()) {
+        const sim = new RaceSimulation(undefined, 'match-29');
+        await sim.init();
+        try {
+          sim.loadStage(stage);
+          sim.setSkillsEnabled(true);
+          sim.replaceMarbles(
+            [
+              { name: 'A', count: 4, weight: 0.1 },
+              { name: 'B', count: 4, weight: 1.1 },
+            ],
+            8,
+            getMarbleSpawnLayout(8, stage.spawn).positions
+          );
+          sim.start(ruleset);
+          const finished = [];
+          const callbacks = {
+            onImpact() {},
+            onFinish(marble) {
+              finished.push([sim.getPhysicsTick(), marble.id]);
+            },
+            afterStep() {
+              return 1;
+            },
+            onStepComplete() {},
+          };
+          for (let frame = 0; frame < 1000 && sim.getCount() > 0; frame++) sim.advance(80, 1, 1, callbacks);
+          assert.deepEqual(finished, (ruleset === 1 ? expected : withFixedContacts)[index], stage.title);
+        } finally {
+          sim.dispose();
+        }
       }
     }
+  });
+});
+
+test('unversioned replays keep their original winners while current previews use all contacts', async () => {
+  await withNodeBox2d(async () => {
+    const { SimulationClient } = loadTypeScriptModule('src/simulationClient.ts');
+    const client = new SimulationClient();
+    const replay = {
+      version: 1,
+      seed: 'match-29',
+      mapIndex: 1,
+      participants: ['A*4', 'B/2*4'],
+      skillsEnabled: true,
+      winnerRange: { start: 0, end: 7 },
+    };
+    const original = await client.preview(replay);
+    const updated = await client.preview({ ...replay, rulesetVersion: 2 });
+    assert.deepEqual(original.replay, replay);
+    assert.equal(updated.replay.rulesetVersion, 2);
+    assert.deepEqual(
+      original.winners.map((m) => m.marbleId),
+      [6, 4, 1, 0, 7, 3, 5, 2]
+    );
+    assert.deepEqual(
+      updated.winners.map((m) => m.marbleId),
+      [3, 5, 7, 1, 6, 4, 2, 0]
+    );
+    assert.deepEqual((await client.preview({ ...replay, rulesetVersion: 1 })).winners, original.winners);
   });
 });
 

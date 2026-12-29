@@ -34,6 +34,7 @@ function initialNames(): string {
 function sameReplayIdentity(left: ReplayDescriptor, right: ReplayDescriptor): boolean {
   return (
     left.version === right.version &&
+    (left.rulesetVersion ?? 1) === (right.rulesetVersion ?? 1) &&
     left.seed === right.seed &&
     left.mapIndex === right.mapIndex &&
     left.skillsEnabled === right.skillsEnabled &&

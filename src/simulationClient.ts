@@ -36,12 +36,9 @@ export type SimulationVerificationResult = Readonly<{
 
 function cloneReplay(replay: ReplayDescriptorV1): ReplayDescriptorV1 {
   return {
-    version: 1,
-    seed: replay.seed,
-    mapIndex: replay.mapIndex,
+    ...replay,
     participants: replay.participants.slice(),
     winnerRange: { ...replay.winnerRange },
-    skillsEnabled: replay.skillsEnabled,
   };
 }
 
@@ -126,6 +123,7 @@ export class SimulationClient {
     const headless = await simulateHeadlessRace(
       {
         seed: replay.seed,
+        rulesetVersion: replay.rulesetVersion ?? 1,
         stage,
         participants: setup.participants,
         totalCount: setup.totalCount,

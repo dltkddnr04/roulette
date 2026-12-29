@@ -5,6 +5,8 @@
  * is safe to bundle in both a browser and a Cloudflare Worker.
  */
 
+import { isSimulationRuleset, type SimulationRuleset } from './simulationRules';
+
 export const SHARED_ROOM_PROTOCOL_VERSION = 2 as const;
 export const SHARED_ROOM_LEGACY_PROTOCOL_VERSION = 1 as const;
 export const SHARED_ROOM_REPLAY_VERSION = 1 as const;
@@ -45,6 +47,7 @@ export type SharedPlaybackPatch = Readonly<Partial<SharedPlaybackState>>;
 
 export type ReplayDescriptor = Readonly<{
   version: SharedRoomReplayVersion;
+  rulesetVersion?: SimulationRuleset;
   seed: number | string;
   mapIndex: number;
   participants: readonly string[];
@@ -323,15 +326,12 @@ function isBoundedString(value: unknown, maximum: number, allowEmpty = false): v
 
 function copyReplay(replay: ReplayDescriptor): ReplayDescriptor {
   return {
-    version: SHARED_ROOM_REPLAY_VERSION,
-    seed: replay.seed,
-    mapIndex: replay.mapIndex,
+    ...replay,
     participants: replay.participants.slice(),
     winnerRange: {
       start: replay.winnerRange.start,
       end: replay.winnerRange.end,
     },
-    skillsEnabled: replay.skillsEnabled,
   };
 }
 
@@ -398,6 +398,7 @@ function parseReplayParticipant(value: unknown): { value: string; count: number 
 /** Validate and copy a replay so no caller-owned nested object is retained. */
 export function validateRoomReplay(value: unknown): ReplayDescriptor | null {
   if (!isRecord(value) || value.version !== SHARED_ROOM_REPLAY_VERSION) return null;
+  if (value.rulesetVersion !== undefined && !isSimulationRuleset(value.rulesetVersion)) return null;
 
   const seed = value.seed;
   if (
@@ -433,6 +434,7 @@ export function validateRoomReplay(value: unknown): ReplayDescriptor | null {
 
   return {
     version: SHARED_ROOM_REPLAY_VERSION,
+    ...(value.rulesetVersion !== undefined && { rulesetVersion: value.rulesetVersion }),
     seed,
     mapIndex: value.mapIndex,
     participants,

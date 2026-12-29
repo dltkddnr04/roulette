@@ -140,6 +140,43 @@ test('the saved draw agrees with a replay and updates in other tabs', async ({ p
   await expect(page.locator(`#exclude-${id}`)).toBeChecked();
 });
 
+test('legacy and current contact rules agree with their own replays', async ({ page }) => {
+  await page.goto('/');
+  await trackResults(page);
+  const results = [];
+  for (const ruleset of [1, 2]) {
+    const expected = await page.evaluate(async (version) => {
+      const game = window.roulette;
+      const replay = {
+        version: 1,
+        ...(version === 2 && { rulesetVersion: 2 }),
+        seed: 'match-29',
+        mapIndex: 1,
+        participants: ['A', 'B', 'C', 'D', 'E/2', 'F/2', 'G/2', 'H/2'],
+        winnerRange: { start: 0, end: 0 },
+        skillsEnabled: true,
+      };
+      const prediction = await game.simulation.preview(replay);
+      game.loadReplay(replay);
+      game.setSpeed(8);
+      await game.start();
+      return { winner: prediction.winners[0], exported: game.exportReplay() };
+    }, ruleset);
+    expect(expected.winner.marbleId).toBe(ruleset === 1 ? 6 : 3);
+    expect(expected.exported.rulesetVersion).toBe(ruleset);
+    await page.waitForFunction((count) => window.winningNames.length === count, ruleset);
+    const result = await page.evaluate(() => window.winningNames.at(-1));
+    expect(result).toEqual([expected.winner.name]);
+    results.push(result);
+  }
+  expect(results[0]).not.toEqual(results[1]);
+  await page.evaluate(() => {
+    window.roulette.reset();
+    window.roulette.setMarbles(['A', 'B']);
+  });
+  expect(await page.evaluate(() => window.roulette.exportReplay().rulesetVersion)).toBe(2);
+});
+
 test('failed WASM initialization shows an actionable error', async ({ page }) => {
   await page.route('**/*.wasm*', (route) => route.abort());
   await page.goto('/');
@@ -183,6 +220,9 @@ test('late guests follow the running race and enter the next round', async ({ pa
     }
     const state = await host.evaluate(() => window.roulette.getState());
     expect(state.count).toBe(count);
+    for (const page of clients) {
+      expect(await page.evaluate(() => window.roulette.exportReplay().rulesetVersion)).toBe(2);
+    }
     expect(state.winnerRange).toEqual({ start: count - 1, end: count - 1 });
     await host.evaluate(() => window.roulette.setSpeed(5));
     await Promise.all(clients.map((p) => p.waitForFunction((n) => window.winningNames.length === n, count - 1)));

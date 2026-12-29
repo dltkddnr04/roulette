@@ -1,10 +1,13 @@
 import type { RenderScale, WinnerRange } from './options';
 import { MAX_MARBLES, type RoundState } from './roundSession';
+import { isSimulationRuleset, type SimulationRuleset } from './simulationRules';
 import type { Seed } from './utils/random';
 import { parseName } from './utils/utils';
 
 export type ReplayDescriptorV1 = Readonly<{
   version: 1;
+  /** Absent on replays recorded with the original physics. */
+  rulesetVersion?: SimulationRuleset;
   seed: Seed;
   mapIndex: number;
   participants: readonly string[];
@@ -40,6 +43,9 @@ export function validateReplayDescriptor(value: unknown, mapCount: number): Repl
 
   const descriptor = value as Partial<ReplayDescriptorV1>;
   if (descriptor.version !== 1) invalid('unsupported version');
+  if (descriptor.rulesetVersion !== undefined && !isSimulationRuleset(descriptor.rulesetVersion)) {
+    invalid('unsupported ruleset version');
+  }
   if (
     (typeof descriptor.seed !== 'string' && typeof descriptor.seed !== 'number') ||
     (typeof descriptor.seed === 'number' && !Number.isFinite(descriptor.seed))
@@ -79,6 +85,7 @@ export function validateReplayDescriptor(value: unknown, mapCount: number): Repl
 
   return {
     version: 1,
+    ...(descriptor.rulesetVersion !== undefined && { rulesetVersion: descriptor.rulesetVersion }),
     seed: descriptor.seed,
     mapIndex,
     participants,

@@ -229,12 +229,9 @@ function refreshRoomExpiry(state: PersistedRoomState, now: number): boolean {
 
 function cloneReplay(replay: ReplayDescriptor): ReplayDescriptor {
   return {
-    version: replay.version,
-    seed: replay.seed,
-    mapIndex: replay.mapIndex,
+    ...replay,
     participants: replay.participants.slice(),
     winnerRange: { ...replay.winnerRange },
-    skillsEnabled: replay.skillsEnabled,
   };
 }
 

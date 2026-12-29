@@ -6,7 +6,7 @@ export const LEGACY_FAIRNESS_DATA_VERSION = 1 as const;
  * Increment when deterministic production simulation semantics relevant to
  * Fairness candidate verification change.
  */
-export const FAIRNESS_SIMULATION_RULESET_VERSION = 1 as const;
+export { CURRENT_SIMULATION_RULESET as FAIRNESS_SIMULATION_RULESET_VERSION } from './simulationRules';
 export const STRICT_BALANCE_POLICY_ID = 'strict-balance-v1' as const;
 export const STRICT_BALANCE_POLICY_VERSION = 1 as const;
 const FAIRNESS_SEARCH_SUCCESS_TARGET = 0.95;

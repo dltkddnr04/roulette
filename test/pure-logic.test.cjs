@@ -61,6 +61,9 @@ test('replay descriptor validates simulation inputs and returns defensive copies
   assert.notEqual(descriptor.winnerRange, input.winnerRange);
   assert.deepEqual(validateReplayDescriptor(JSON.parse(JSON.stringify(descriptor)), 4), descriptor);
   assert.throws(() => validateReplayDescriptor({ ...input, version: 2 }, 4), /unsupported version/);
+  for (const rulesetVersion of [0, 3, '2', null]) {
+    assert.throws(() => validateReplayDescriptor({ ...input, rulesetVersion }, 4), /unsupported ruleset/);
+  }
   assert.throws(() => validateReplayDescriptor({ ...input, participants: ['Alice/1.5'] }, 4), /participants/);
   assert.throws(() => validateReplayDescriptor({ ...input, seed: Number.NaN }, 4), /seed/);
   assert.throws(() => validateReplayDescriptor({ ...input, winnerRange: { start: 2, end: 1 } }, 4), /winnerRange/);
@@ -111,6 +114,14 @@ test('physics-tick sync protocol validates one-shot requests and catch-up sample
     playbackSequence: 3,
   };
   assert.equal(parseRoomServerMessage(catchup)?.type, 'round.catchup');
+  const withRules = (rulesetVersion) => ({
+    ...catchup,
+    round: { ...catchup.round, replay: { ...catchup.round.replay, rulesetVersion } },
+  });
+  for (const version of [1, 2]) {
+    assert.equal(parseRoomServerMessage(withRules(version))?.round.replay.rulesetVersion, version);
+  }
+  assert.equal(parseRoomServerMessage(withRules(3)), null);
   assert.equal(parseRoomServerMessage({ ...catchup, physicsTick: Number.MAX_SAFE_INTEGER + 1 }), null);
   assert.equal(
     parseRoomServerMessage({
@@ -2853,6 +2864,28 @@ test('durable fairness reservation survives coordinator reload without a new sea
   assert.equal(reloadedCalls, 0);
   assert.equal(prepared.seed, 'reloadable-reservation-seed');
   await reloaded.cancelDraw(prepared.drawId);
+  assert.equal((await store.loadReservations()).length, 0);
+});
+
+test('a ready reservation verified with the old contact rules cannot start a new draw', async () => {
+  const runner = async ({ seed }) => [marbleForEntry(seed, ['entry-0', 'entry-1'])];
+  const { coordinator, store, stage } = await createUnbalancedSearchCoordinator(runner, () => 'old-contact-rules');
+  const request = searchTestRequest(stage, ['A', 'B'], 'unused');
+  await coordinator.precompute(request);
+  const [ready] = await store.loadReservations();
+  assert.equal(ready.rulesetVersion, 2);
+  assert.equal(ready.state, 'ready');
+  await store.reserve({ ...ready, rulesetVersion: 1 });
+  const reload = new FairnessCoordinator({
+    store,
+    headlessRunner: runner,
+    createCandidateSeed: () => 'fixed-contact-rules',
+  });
+  reload.setCurrentParticipantInputs(['A', 'B']);
+  await reload.setEnabled(true);
+  const next = await reload.prepareDraw(request, reload.beginStart());
+  assert.equal(next.seed, 'fixed-contact-rules');
+  await reload.cancelDraw(next.drawId);
   assert.equal((await store.loadReservations()).length, 0);
 });
 

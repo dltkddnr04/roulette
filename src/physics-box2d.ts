@@ -2,6 +2,7 @@ import Box2DFactory from 'box2d-wasm';
 import { MARBLE_PHYSICS_RADIUS } from './data/constants';
 import type { StageDef } from './data/maps';
 import type { IPhysics } from './IPhysics';
+import { CURRENT_SIMULATION_RULESET, type SimulationRuleset } from './simulationRules';
 import type { MapEntity, MapEntityRenderState } from './types/MapEntity.type';
 import type { Transform } from './utils/interpolation';
 import type { RandomSource } from './utils/random';
@@ -39,6 +40,7 @@ export class Box2dPhysics implements IPhysics {
   private Box2D!: Box2DModule;
   private world!: Box2D.b2World;
   private worldDestroyed = false;
+  private ruleset: SimulationRuleset = CURRENT_SIMULATION_RULESET;
 
   // Objects created with new own WASM memory. Objects returned by a world
   // belong to Box2D, but their JS wrappers also need releasing on teardown.
@@ -357,12 +359,24 @@ export class Box2dPhysics implements IPhysics {
     }
   }
 
-  start(): void {
+  start(ruleset: SimulationRuleset = CURRENT_SIMULATION_RULESET): void {
+    this.ruleset = ruleset;
     for (const key in this.marbleMap) {
       const { body } = this.marbleMap[key];
       body.SetAwake(true);
       body.SetEnabled(true);
     }
+  }
+
+  private isTouchingAny(body: Box2D.b2Body): boolean {
+    // New broad-phase contacts are inserted at the front. Overlapping bounds
+    // alone do not mean the fixtures touched, especially for a rotating bar.
+    for (let edge = body.GetContactList(); this.Box2D.getPointer(edge) !== 0; edge = edge.next) {
+      this.borrowed.recordLeak(edge);
+      if (this.borrowed.recordLeak(edge.contact).IsTouching()) return true;
+      if (this.ruleset === 1) break; // Reproduce the first-contact behavior of older replays.
+    }
+    return false;
   }
 
   step(deltaSeconds: number): void {
@@ -375,15 +389,9 @@ export class Box2dPhysics implements IPhysics {
 
     for (let i = this.entities.length - 1; i >= 0; i--) {
       const entity = this.entities[i];
-      if (entity.destroyOnContact) {
-        const edge = entity.body.GetContactList();
-        if (!this.Box2D.getPointer(edge)) continue;
-        this.borrowed.recordLeak(edge);
-        const contact = this.borrowed.recordLeak(edge.contact);
-        if (contact.IsTouching()) {
-          this.deleteCandidates.push(entity.body);
-          this.entities.splice(i, 1);
-        }
+      if (entity.destroyOnContact && this.isTouchingAny(entity.body)) {
+        this.deleteCandidates.push(entity.body);
+        this.entities.splice(i, 1);
       }
     }
   }

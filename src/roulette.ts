@@ -26,6 +26,7 @@ import { RouletteRenderer } from './rouletteRenderer';
 import { RoundSession, type RoundState, type RoundStepCallbacks } from './roundSession';
 import { type SharedPlaybackPatch, type SharedPlaybackState, validateSharedPlaybackState } from './sharedRoomProtocol';
 import { SimulationClient } from './simulationClient';
+import type { SimulationRuleset } from './simulationRules';
 import { type SponsorAssetInfo, SponsorManager, type SponsorState } from './sponsorStore';
 import type { ColorTheme } from './types/ColorTheme';
 import type { MouseEventHandlerName, MouseEventName } from './types/mouseEvents.type';
@@ -125,7 +126,7 @@ export class Roulette extends EventTarget {
   private _fairnessBatchDepth = 0;
   private _fairnessBatchInvalidated = false;
   private _fairnessBatchPrecomputeDelay: number | null = null;
-  private _replayPending = false;
+  private _pendingReplayRuleset: SimulationRuleset | null = null;
   private _applyingReplay = false;
   private _sharedPreparedRound: (SharedPreparedRound & { activate: () => void }) | null = null;
 
@@ -838,7 +839,7 @@ export class Roulette extends EventTarget {
     if (!this._roundSession.isInitialized) return;
     if (this._sharedPreparedRound) return;
 
-    this._replayPending = false;
+    this._pendingReplayRuleset = null;
     this._cancelActiveFairnessDraw('Fairness draw was cancelled because the participants changed');
     this._invalidateRecording();
     this._presentationEffects.clear();
@@ -859,8 +860,7 @@ export class Roulette extends EventTarget {
   }
 
   public start(): void | Promise<void> {
-    if (this._replayPending) {
-      this._replayPending = false;
+    if (this._pendingReplayRuleset !== null) {
       return this._startWithoutFairness(false);
     }
 
@@ -910,7 +910,7 @@ export class Roulette extends EventTarget {
     };
     this._invalidateRecording();
     this._presentationEffects.clear();
-    this._replayPending = false;
+    this._pendingReplayRuleset = null;
     let goalDetail: { winner: string; winners: string[] } | null = null;
     const callbacks = this._createStepCallbacks((detail) => {
       goalDetail = detail;
@@ -925,7 +925,7 @@ export class Roulette extends EventTarget {
       this._camera.initializePosition();
       this.applySharedPlaybackState(validatedPlayback);
 
-      const generation = this._roundSession.prepareStart();
+      const generation = this._roundSession.prepareStart(descriptor.rulesetVersion ?? 1);
       if (generation === null || !this._roundSession.activate(generation)) {
         throw new Error('Shared replay could not start');
       }
@@ -995,8 +995,7 @@ export class Roulette extends EventTarget {
     }
     if (this._sharedPreparedRound) return this._sharedPreparedRound;
 
-    if (this._replayPending) {
-      this._replayPending = false;
+    if (this._pendingReplayRuleset !== null) {
       this._startWithoutFairness(false, true);
     } else if (this._fairnessCoordinator.getFairnessEnabled()) {
       await this._startWithFairness(true);
@@ -1049,8 +1048,9 @@ export class Roulette extends EventTarget {
 
   private _startWithoutFairness(recordHistory = true, deferActivation = false) {
     this._fairnessCoordinator.invalidatePrecompute();
-    const roundGeneration = this._roundSession.prepareStart();
+    const roundGeneration = this._roundSession.prepareStart(this._pendingReplayRuleset ?? undefined);
     if (roundGeneration === null) return;
+    this._pendingReplayRuleset = null;
 
     if (recordHistory) {
       const stage = this._roundSession.currentStage;
@@ -1553,7 +1553,7 @@ export class Roulette extends EventTarget {
 
     const participantsChanged = !sameStrings(this._roundSession.getParticipantInputs(), names);
     if (!this._applyingReplay) {
-      this._replayPending = false;
+      this._pendingReplayRuleset = null;
       if (participantsChanged) {
         this._cancelActiveFairnessDraw('Fairness draw was cancelled because the participants changed');
       }
@@ -1585,7 +1585,7 @@ export class Roulette extends EventTarget {
     if (!this._roundSession.isInitialized) return;
     if (this._sharedPreparedRound) return;
 
-    this._replayPending = false;
+    this._pendingReplayRuleset = null;
     this._cancelActiveFairnessDraw('Fairness draw was cancelled because the round reset');
     this._invalidateRecording();
     this._presentationEffects.clear();
@@ -1628,6 +1628,7 @@ export class Roulette extends EventTarget {
     return validateReplayDescriptor(
       {
         version: 1,
+        rulesetVersion: this._pendingReplayRuleset ?? this._roundSession.ruleset,
         seed: this.getSeed(),
         mapIndex: map.index,
         participants: participants.slice(),
@@ -1645,7 +1646,7 @@ export class Roulette extends EventTarget {
 
     this._cancelActiveFairnessDraw('Fairness draw was cancelled because a replay was loaded');
     this._applyingReplay = true;
-    this._replayPending = true;
+    this._pendingReplayRuleset = replay.rulesetVersion ?? 1;
     try {
       // Apply the explicit seed before any rebuild so map/participant changes
       // do not consume an auto-generated seed or alter the replay stream.
@@ -1655,7 +1656,7 @@ export class Roulette extends EventTarget {
       this.setMarbles(replay.participants.slice());
       this.setWinnerRange(replay.winnerRange.start, replay.winnerRange.end);
     } catch (error) {
-      this._replayPending = false;
+      this._pendingReplayRuleset = null;
       throw error;
     } finally {
       this._applyingReplay = false;
@@ -1690,7 +1691,7 @@ export class Roulette extends EventTarget {
     if (this._roundSession.currentStage === stages[index]) return;
     this._allowPersistedFairnessReservationSeed = false;
     if (!this._applyingReplay) {
-      this._replayPending = false;
+      this._pendingReplayRuleset = null;
       this._cancelActiveFairnessDraw('Fairness draw was cancelled because the map changed');
     }
     this._invalidateRecording();

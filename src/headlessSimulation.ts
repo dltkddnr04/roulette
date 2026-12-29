@@ -1,5 +1,6 @@
 import type { StageDef } from './data/maps';
 import { type MarbleParticipant, RaceSimulation, type SimulationStepCallbacks } from './raceSimulation';
+import type { SimulationRuleset } from './simulationRules';
 import type { VectorLike } from './types/VectorLike';
 import type { Seed } from './utils/random';
 import { createSeededRandom } from './utils/random';
@@ -8,6 +9,7 @@ import { shuffle } from './utils/utils';
 export const DEFAULT_HEADLESS_STEP_LIMIT = 30000;
 
 export type HeadlessSimulationRequest = Readonly<{
+  rulesetVersion?: SimulationRuleset;
   seed: Seed;
   stage: StageDef;
   participants: readonly MarbleParticipant[];
@@ -69,7 +71,7 @@ export async function simulateHeadlessRace(
     throwIfAborted(signal);
     simulation.replaceMarbles(request.participants, request.totalCount, request.spawnPositions);
     throwIfAborted(signal);
-    simulation.start();
+    simulation.start(request.rulesetVersion);
     throwIfAborted(signal);
 
     const finishedMarbleIds: number[] = [];

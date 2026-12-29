@@ -1,4 +1,5 @@
 import type { StageDef } from './data/maps';
+import type { SimulationRuleset } from './simulationRules';
 import type { MapEntityRenderState } from './types/MapEntity.type';
 import type { Transform } from './utils/interpolation';
 
@@ -35,7 +36,7 @@ export interface IPhysics {
 
   impact(id: number): void;
 
-  start(): void;
+  start(ruleset?: SimulationRuleset): void;
 
   step(deltaSeconds: number): void;
 

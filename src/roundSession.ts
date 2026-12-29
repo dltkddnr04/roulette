@@ -5,6 +5,7 @@ import {
   RaceSimulation,
   type SimulationStepCallbacks,
 } from './raceSimulation';
+import { CURRENT_SIMULATION_RULESET, type SimulationRuleset } from './simulationRules';
 import type { MarblePresentationState, MarbleRenderState } from './types/MarbleRenderState.type';
 import { getMarbleSpawnLayout, type MarbleSpawnLayout } from './utils/marbleSpawn';
 import { getSimulationParticipantSetup, MAX_MARBLES } from './utils/participants';
@@ -64,6 +65,7 @@ export class RoundSession {
   private resultFinalized = false;
   private winnerRange = { start: 0, end: 0 };
   private roundId = 0;
+  private activeRuleset: SimulationRuleset = CURRENT_SIMULATION_RULESET;
   private configuredCount = 0;
   private previewMarbles: MarbleRenderState[] = [];
   private reservedNextRoundSeed: Seed | null = null;
@@ -94,6 +96,10 @@ export class RoundSession {
 
   get currentStage(): StageDef | null {
     return this.stage;
+  }
+
+  get ruleset(): SimulationRuleset {
+    return this.state === 'running' || this.state === 'finished' ? this.activeRuleset : CURRENT_SIMULATION_RULESET;
   }
 
   get generation(): number {
@@ -443,7 +449,7 @@ export class RoundSession {
     this.simulationActive = false;
   }
 
-  prepareStart(): number | null {
+  prepareStart(ruleset: SimulationRuleset = CURRENT_SIMULATION_RULESET): number | null {
     if (this.state === 'finished') {
       if (!this.rebuildParticipants()) return null;
     }
@@ -459,6 +465,7 @@ export class RoundSession {
     this.reservedNextRoundSeed = null;
     this.simulation.resetPhysicsTick();
     this.simulation.resetInterpolationSnapshots();
+    this.activeRuleset = ruleset;
     this.state = 'running';
     this.simulationActive = false;
     this.roundId++;
@@ -485,7 +492,7 @@ export class RoundSession {
   activate(generation: number): boolean {
     if (this.state !== 'running' || this.roundId !== generation) return false;
 
-    this.simulation.start();
+    this.simulation.start(this.activeRuleset);
     this.simulationActive = true;
     return true;
   }

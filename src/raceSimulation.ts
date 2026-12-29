@@ -3,6 +3,7 @@ import type { StageDef } from './data/maps';
 import type { IPhysics } from './IPhysics';
 import { Marble } from './marble';
 import { Box2dPhysics } from './physics-box2d';
+import type { SimulationRuleset } from './simulationRules';
 import type { MapEntityRenderState } from './types/MapEntity.type';
 import type { MarblePresentationState, MarbleRenderState } from './types/MarbleRenderState.type';
 import type { VectorLike } from './types/VectorLike';
@@ -334,8 +335,8 @@ export class RaceSimulation {
     this.captureCurrentMarbleTransforms();
   }
 
-  start(): void {
-    this.physics.start();
+  start(ruleset?: SimulationRuleset): void {
+    this.physics.start(ruleset);
     this.marbles.forEach((marble) => (marble.isActive = true));
   }
 
