@@ -1,7 +1,8 @@
-const { existsSync, writeFileSync } = require('node:fs');
+const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const { join, relative, resolve, sep } = require('node:path');
 const { parseArgs } = require('node:util');
 const { Parcel } = require('@parcel/core');
+const { assetHeaders, findStaleReference } = require('./asset-manifest.cjs');
 
 const { values } = parseArgs({
   options: { 'dist-dir': { type: 'string', default: 'dist' }, 'no-cache': { type: 'boolean' } },
@@ -32,15 +33,19 @@ async function build(shouldDisableCache = false) {
     if (parts[0] === '..') throw new Error('Unexpected bundle outside the output directory');
     for (let i = 1; i <= parts.length; i++) paths.add(parts.slice(0, i).join('/'));
   }
+  // Parcel may skip writing an unchanged entry after a separate --no-cache
+  // build. A stale script can exist on disk but be excluded from the upload.
+  for (const file of files) {
+    if (!file.endsWith('.html') && !file.endsWith('.webmanifest')) continue;
+    const stale = findStaleReference(readFileSync(file, 'utf8'), paths);
+    if (!stale) continue;
+    if (shouldDisableCache) throw new Error(`Unpublished asset /${stale} referenced by ${file}`);
+    console.warn(`Stale asset reference /${stale}. Rebuilding without the Parcel cache.`);
+    return build(true);
+  }
   const includes = [...paths].sort().map((name) => `!/${name.replace(/[?*[\]]/g, '\\$&')}`);
   writeFileSync(join(distDir, '.assetsignore'), ['*', ...includes, ''].join('\n'));
-  // Match only the current, content-hashed files. A wildcard could also
-  // cache SPA fallbacks, stale chunk URLs or the unversioned entry page.
-  const headers = [...paths]
-    .filter((name) => /^[a-zA-Z0-9_./-]+\.[a-f0-9]{8}\.(js|css|wasm|svg|png)$/.test(name))
-    .sort()
-    .map((name) => `/${name}\n  Cache-Control: public, max-age=31536000, immutable\n`);
-  writeFileSync(join(distDir, '_headers'), headers.join('\n'));
+  writeFileSync(join(distDir, '_headers'), assetHeaders(paths));
   console.log('Built', files.length, 'files in', buildTime, 'ms at', distDir);
 }
 

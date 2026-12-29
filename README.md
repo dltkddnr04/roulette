@@ -84,7 +84,9 @@ pnpm run test:browser
 
 ### 빌드와 배포
 
-`pnpm run build`는 `dist/`에 소스맵 없이 빌드하고 `dist/.assetsignore`와 `dist/_headers`를 생성합니다. 파일명에 콘텐츠 해시가 있는 스크립트, 스타일, WASM, 이미지에만 1년 브라우저 캐시를 설정합니다. 기존 로컬 파일은 유지하며 Wrangler에는 이번 빌드의 파일만 포함합니다. 생성한 목록은 다시 빌드할 때 덮어씁니다. 다른 정적 서버에서 제공할 때는 `pnpm run build --dist-dir <빈 디렉터리>`로 새 폴더에 빌드하세요.
+`pnpm run build`는 `dist/`에 소스맵 없이 빌드하고 `dist/.assetsignore`와 `dist/_headers`를 생성합니다. 파일명에 콘텐츠 해시가 있는 스크립트, 스타일, WASM, 이미지에만 1년 브라우저 캐시를 설정합니다. 기존 로컬 파일은 유지하며 Wrangler에는 이번 빌드의 파일만 포함합니다.
+
+HTML이나 웹 매니페스트가 업로드 목록에서 빠진 해시 파일을 참조하면 Parcel 캐시 없이 한 번 다시 빌드합니다. 재시도 후에도 불일치가 남으면 배포를 중단합니다. 다른 정적 서버에서 제공할 때는 `pnpm run build --dist-dir <빈 디렉터리>`로 새 폴더에 빌드하세요.
 
 배포 전에 로컬에서 [Wrangler의 빌드 및 패키징 검사](https://developers.cloudflare.com/workers/wrangler/commands/workers/)를 실행합니다.
 
