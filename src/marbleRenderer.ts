@@ -15,7 +15,6 @@ export type MarbleViewport = {
 export type MarbleRenderOptions = {
   zoom: number;
   outline: boolean;
-  isMinimap: boolean;
   skin?: CanvasImageSource;
   viewPort: MarbleViewport;
   theme: ColorTheme;
@@ -26,14 +25,9 @@ function marbleColor(hue: number): string {
   return `hsl(${hue} 100% 70%)`;
 }
 
-function drawMarbleBody(
-  ctx: CanvasRenderingContext2D,
-  state: MarbleRenderState,
-  isMinimap: boolean,
-  position: Transform
-) {
+function drawMarbleBody(ctx: CanvasRenderingContext2D, state: MarbleRenderState, position: Transform) {
   ctx.beginPath();
-  ctx.arc(position.x, position.y, isMinimap ? state.size : state.size / 2, 0, Math.PI * 2);
+  ctx.arc(position.x, position.y, state.size / 2, 0, Math.PI * 2);
   ctx.fill();
 }
 
@@ -83,13 +77,8 @@ export function renderMarble(
   state: MarbleRenderState,
   options: MarbleRenderOptions
 ): void {
-  const { zoom, outline, isMinimap, skin, viewPort, theme, skillsEnabled } = options;
+  const { zoom, outline, skin, viewPort, theme, skillsEnabled } = options;
   const position = state.position;
-  if (isMinimap) {
-    ctx.fillStyle = marbleColor(state.hue);
-    drawMarbleBody(ctx, state, true, position);
-    return;
-  }
 
   const viewPortHw = viewPort.w / viewPort.zoom / 2;
   const viewPortHh = viewPort.h / viewPort.zoom / 2;
@@ -118,7 +107,7 @@ export function renderMarble(
         ctx.drawImage(skin, -halfSize, -halfSize, state.size, state.size);
       });
     } else {
-      drawMarbleBody(ctx, state, false, position);
+      drawMarbleBody(ctx, state, position);
     }
 
     ctx.shadowBlur = 0;

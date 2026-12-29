@@ -1,8 +1,9 @@
 import { initialZoom } from './data/constants';
-import { renderMarble } from './marbleRenderer';
+import type { StageDef } from './data/maps';
 import type { RenderParameters } from './rouletteRenderer';
 import type { ColorTheme } from './types/ColorTheme';
 import type { MapEntityRenderState } from './types/MapEntity.type';
+import type { MarbleRenderState } from './types/MarbleRenderState.type';
 import type { Rect } from './types/rect.type';
 import type { VectorLike } from './types/VectorLike';
 import type { UIObject } from './UIObject';
@@ -10,17 +11,22 @@ import { bound } from './utils/bound.decorator';
 
 export const MINIMAP_SCALE = 4;
 const MINIMAP_UNITS = 26;
+const MARBLE_COLOR_GROUPS = 36;
+const HUE_STEP = 360 / MARBLE_COLOR_GROUPS;
+const GROUP_COLORS = Array.from({ length: MARBLE_COLOR_GROUPS }, (_, i) => `hsl(${(i + 0.5) * HUE_STEP} 100% 70%)`);
 /** 미니맵은 좌측에 세로로 긴 스트립이다. 다른 HUD가 피해가려면 이 값이 필요하다 */
 export const MINIMAP_INSET = 10;
 export const MINIMAP_WIDTH = MINIMAP_UNITS * MINIMAP_SCALE;
 
 export class Minimap implements UIObject {
   private ctx!: CanvasRenderingContext2D;
-  private lastParams: RenderParameters | null = null;
+  private scale = 0;
+  private rangeStage: StageDef | null = null;
+  private range = { minX: 0, maxX: MINIMAP_UNITS };
+  private readonly groups: MarbleRenderState[][] = Array.from({ length: MARBLE_COLOR_GROUPS }, () => []);
 
   private _onViewportChangeHandler: ((pos?: VectorLike) => void) | null = null;
   private boundingBox: Rect;
-  private mousePosition: { x: number; y: number } | null = null;
 
   constructor() {
     this.boundingBox = {
@@ -46,39 +52,85 @@ export class Minimap implements UIObject {
   @bound
   onMouseMove(e?: { x: number; y: number }) {
     if (!e) {
-      this.mousePosition = null;
-      if (this._onViewportChangeHandler) {
-        this._onViewportChangeHandler();
-      }
+      this._onViewportChangeHandler?.();
       return;
     }
-    if (!this.lastParams) return;
-    this.mousePosition = {
-      x: e.x,
-      y: e.y,
-    };
-    if (this._onViewportChangeHandler) {
-      this._onViewportChangeHandler({
-        x: this.mousePosition.x / MINIMAP_SCALE,
-        y: this.mousePosition.y / MINIMAP_SCALE,
-      });
-    }
+    if (this.scale <= 0) return;
+    this._onViewportChangeHandler?.({
+      x: e.x / this.scale + this.range.minX,
+      y: e.y / this.scale,
+    });
   }
 
-  render(ctx: CanvasRenderingContext2D, params: RenderParameters) {
+  private updateRange(stage: StageDef) {
+    if (stage === this.rangeStage) return;
+    this.rangeStage = stage;
+    let minX = 0;
+    let maxX = MINIMAP_UNITS;
+    const include = (x: number) => {
+      if (!Number.isFinite(x)) return;
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+    };
+    for (const entity of stage.entities ?? []) {
+      const { x } = entity.position;
+      const { shape } = entity;
+      const rotating = entity.type === 'kinematic' && Boolean(entity.props.angularVelocity);
+      switch (shape.type) {
+        case 'box': {
+          // 고정 상자는 실제 가로 폭, 회전 상자는 모서리의 회전 반경을 사용한다.
+          const reach = rotating
+            ? Math.hypot(shape.halfWidth, shape.halfHeight)
+            : Math.abs(shape.halfWidth * Math.cos(shape.rotation)) +
+              Math.abs(shape.halfHeight * Math.sin(shape.rotation));
+          include(x - reach);
+          include(x + reach);
+          break;
+        }
+        case 'circle':
+          include(x - shape.radius);
+          include(x + shape.radius);
+          break;
+        case 'polyline':
+          for (const [px, py] of shape.points) {
+            if (rotating) {
+              const reach = Math.hypot(px, py);
+              include(x - reach);
+              include(x + reach);
+            } else {
+              include(x + px);
+            }
+          }
+          break;
+      }
+    }
+    this.range = { minX: Math.floor(minX), maxX: Math.ceil(maxX) };
+  }
+
+  render(ctx: CanvasRenderingContext2D, params: RenderParameters, width: number, height: number) {
     if (!ctx) return;
     const { stage } = params;
     if (!stage) return;
-    this.boundingBox.h = stage.finish.y * MINIMAP_SCALE;
-
-    this.lastParams = params;
+    this.updateRange(stage);
+    const units = this.range.maxX - this.range.minX;
+    const goalY = stage.finish.y;
+    const maxHeight = Math.max(0, height - MINIMAP_INSET * 2);
+    const maxWidth = Math.max(0, Math.min(MINIMAP_WIDTH, width - MINIMAP_INSET * 2));
+    this.scale = Number.isFinite(goalY) && goalY > 0 ? Math.min(MINIMAP_SCALE, maxHeight / goalY, maxWidth / units) : 0;
+    this.boundingBox.w = units * this.scale;
+    this.boundingBox.h = this.scale > 0 ? goalY * this.scale : 0;
+    if (this.scale <= 0) return;
 
     this.ctx = ctx;
     ctx.save();
     ctx.fillStyle = params.theme.minimapBackground;
     ctx.translate(MINIMAP_INSET, MINIMAP_INSET);
-    ctx.scale(MINIMAP_SCALE, MINIMAP_SCALE);
-    ctx.fillRect(0, 0, MINIMAP_UNITS, stage.finish.y);
+    ctx.scale(this.scale, this.scale);
+    ctx.translate(-this.range.minX, 0);
+    ctx.fillRect(this.range.minX, 0, units, goalY);
+    ctx.beginPath();
+    ctx.rect(this.range.minX, 0, units, goalY);
+    ctx.clip();
 
     this.ctx.lineWidth = 3 / (params.camera.zoom + initialZoom);
     this.drawEntities(params.entities, params.theme);
@@ -142,24 +194,33 @@ export class Minimap implements UIObject {
     });
   }
 
-  private drawMarbles(params: RenderParameters) {
-    const { marbles } = params;
-    const viewPort = {
-      x: params.camera.x,
-      y: params.camera.y,
-      w: params.size.x,
-      h: params.size.y,
-      zoom: params.camera.zoom * initialZoom,
-    };
-    marbles.forEach((marble) => {
-      renderMarble(this.ctx, marble, {
-        zoom: 1,
-        outline: false,
-        isMinimap: true,
-        viewPort,
-        theme: params.theme,
-        skillsEnabled: false,
-      });
+  private drawMarbles({ marbles, stage }: RenderParameters) {
+    const groups = this.groups;
+    for (const marble of marbles) {
+      const { x, y } = marble.position;
+      const radius = marble.size;
+      if (
+        !Number.isFinite(marble.hue) ||
+        x + radius < this.range.minX ||
+        x - radius > this.range.maxX ||
+        y + radius < 0 ||
+        y - radius > stage.finish.y
+      )
+        continue;
+      const hue = ((marble.hue % 360) + 360) % 360;
+      groups[Math.floor(hue / HUE_STEP)].push(marble);
+    }
+    groups.forEach((group, i) => {
+      if (group.length === 0) return;
+      this.ctx.fillStyle = GROUP_COLORS[i];
+      this.ctx.beginPath();
+      for (const marble of group) {
+        const { x, y } = marble.position;
+        this.ctx.moveTo(x + marble.size, y);
+        this.ctx.arc(x, y, marble.size, 0, Math.PI * 2);
+      }
+      this.ctx.fill();
+      group.length = 0;
     });
   }
 }
