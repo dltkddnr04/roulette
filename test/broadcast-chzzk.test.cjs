@@ -1,0 +1,214 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { loadTypeScriptModule } = require('./load-typescript.cjs');
+
+const { connectChzzk } = loadTypeScriptModule('src/broadcast/chzzk.ts');
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
+
+function setup(t, config = {}) {
+  const previous = global.WebSocket;
+  const sockets = [];
+  const requests = [];
+  const events = [];
+  const errors = [];
+  let ready = 0;
+  class Socket {
+    constructor(url) {
+      this.url = url;
+      this.sent = [];
+      this.closed = false;
+      sockets.push(this);
+    }
+    send(value) {
+      this.sent.push(value);
+    }
+    close() {
+      this.closed = true;
+    }
+    frame(data) {
+      this.onmessage?.({ data });
+    }
+    event(name, data, stringify = true) {
+      this.frame(`42${JSON.stringify([name, stringify ? JSON.stringify(data) : data])}`);
+    }
+    start(sessionKey = 'session-key') {
+      this.frame('0{"sid":"engine-id","pingInterval":25000,"pingTimeout":5000}');
+      this.frame('40');
+      this.event('SYSTEM', { type: 'connected', data: { sessionKey } });
+    }
+  }
+  global.WebSocket = Socket;
+  const controller = new AbortController();
+  t.after(() => {
+    controller.abort();
+    global.WebSocket = previous;
+  });
+  const api = async (action, data, signal) => {
+    requests.push({ action, data, signal });
+    if (config.api) return config.api(action, data, signal);
+    return action === 'session'
+      ? response({ url: 'https://ssio08.nchat.naver.com:443?auth=token' })
+      : response({}, 204);
+  };
+  connectChzzk(
+    {
+      accessToken: 'secret',
+      clientId: 'client',
+      chat: true,
+      donation: true,
+      signal: controller.signal,
+      onEvent: (event) => events.push(event),
+      onReady: () => ready++,
+      onError: (error) => errors.push(error),
+      ...config.options,
+    },
+    api
+  );
+  return { sockets, requests, events, errors, controller, ready: () => ready };
+}
+
+test('opens the authorized websocket, subscribes and forwards identified events', async (t) => {
+  const h = setup(t);
+  await flush();
+  const socket = h.sockets[0];
+  const url = new URL(socket.url);
+  assert.equal(url.protocol, 'wss:');
+  assert.equal(url.hostname, 'ssio08.nchat.naver.com');
+  assert.equal(url.pathname, '/socket.io/');
+  assert.equal(url.searchParams.get('auth'), 'token');
+  assert.equal(url.searchParams.get('EIO'), '3');
+  assert.equal(url.searchParams.get('transport'), 'websocket');
+  socket.start();
+  await flush();
+  assert.deepEqual(
+    h.requests.slice(1).map(({ data }) => data),
+    [
+      { accessToken: 'secret', sessionKey: 'session-key', event: 'chat' },
+      { accessToken: 'secret', sessionKey: 'session-key', event: 'donation' },
+    ]
+  );
+  assert.equal(h.ready(), 0);
+  socket.event('SYSTEM', { type: 'subscribed', data: { eventType: 'CHAT', channelId: 'channel' } });
+  socket.event('SYSTEM', { type: 'subscribed', data: { eventType: 'DONATION', channelId: 'channel' } }, false);
+  assert.equal(h.ready(), 1);
+  const chat = {
+    channelId: 'channel',
+    senderChannelId: 'viewer',
+    profile: { nickname: 'Viewer' },
+    content: '!join',
+    messageTime: 123,
+  };
+  socket.event('CHAT', chat);
+  socket.event('CHAT', chat);
+  socket.event('CHAT', { ...chat, channelId: 'other' });
+  socket.event('DONATION', {
+    channelId: 'channel',
+    donatorChannelId: 'viewer',
+    donatorNickname: 'Viewer',
+    payAmount: '1000',
+  });
+  socket.event('DONATION', { channelId: 'channel', donatorNickname: 'Anonymous', payAmount: '1000' });
+  socket.event('DONATION', {
+    channelId: 'channel',
+    donatorChannelId: 'viewer',
+    donatorNickname: 'Viewer',
+    payAmount: '-1',
+  });
+  assert.equal(h.events.length, 2);
+  assert.equal(h.events[0].text, '!join');
+  assert.equal(h.events[1].amount, 1000);
+  assert.notEqual(h.events[0].eventId, h.events[1].eventId);
+  h.controller.abort();
+  assert.equal(socket.closed, true);
+  assert.equal(h.requests[0].signal.aborted, true);
+  assert.deepEqual(h.errors, []);
+});
+
+test('opaque session keys survive subscription, while unknown or anonymous gifts are ignored', async (t) => {
+  const h = setup(t, { options: { chat: false } });
+  await flush();
+  const socket = h.sockets[0];
+  socket.start('key+value/a==');
+  await flush();
+  assert.equal(h.requests.at(-1).data.sessionKey, 'key+value/a==');
+  socket.event('SYSTEM', { type: 'subscribed', data: { eventType: 'DONATION', channelId: 'owner' } });
+  const event = {
+    channelId: 'owner',
+    donationType: 'VIDEO',
+    donatorChannelId: 'viewer',
+    donatorNickname: 'Viewer',
+    payAmount: 2300,
+  };
+  socket.event('DONATION', event);
+  for (const invalid of [
+    { donationType: 'UNKNOWN' },
+    { donatorChannelId: 'anonymous' },
+    { payAmount: 2.5 },
+    { payAmount: '1e3' },
+  ])
+    socket.event('DONATION', { ...event, ...invalid });
+  assert.deepEqual(
+    h.events.map((item) => item.amount),
+    [2300]
+  );
+});
+
+test('rejects unsafe session URLs', async (t) => {
+  const h = setup(t, { api: async () => response({ url: 'https://nchat.naver.com.evil.test?auth=token' }) });
+  await flush();
+  assert.equal(h.sockets.length, 0);
+  assert.deepEqual(h.errors, ['unavailable']);
+});
+
+test('reports authorization failures and revocation', async (t) => {
+  const h = setup(t, {
+    api: async (action) =>
+      action === 'session' ? response({ url: 'https://ssio08.nchat.naver.com?auth=token' }) : response({}, 401),
+  });
+  await flush();
+  h.sockets[0].start();
+  await flush();
+  assert.deepEqual(h.errors, ['auth']);
+  assert.equal(h.sockets[0].closed, true);
+});
+
+test('revoked subscriptions fail and close the socket', async (t) => {
+  const h = setup(t, { options: { donation: false } });
+  await flush();
+  h.sockets[0].start();
+  await flush();
+  h.sockets[0].event('SYSTEM', { type: 'subscribed', data: { eventType: 'CHAT', channelId: 'channel' } });
+  assert.equal(h.ready(), 1);
+  h.sockets[0].event('SYSTEM', { type: 'revoked', data: { eventType: 'CHAT', channelId: 'channel' } });
+  assert.deepEqual(h.errors, ['permission']);
+  assert.equal(h.sockets[0].closed, true);
+});
+
+test('sends Engine.IO 3 pings and reports missing pongs', async (t) => {
+  const h = setup(t);
+  await flush();
+  const socket = h.sockets[0];
+  socket.frame('0{"sid":"engine-id","pingInterval":100,"pingTimeout":100}');
+  await new Promise((resolve) => setTimeout(resolve, 130));
+  assert.deepEqual(socket.sent, ['2']);
+  socket.frame('3');
+  await new Promise((resolve) => setTimeout(resolve, 230));
+  assert.deepEqual(socket.sent, ['2', '2']);
+  assert.deepEqual(h.errors, ['network']);
+});
+
+test('aborting an outstanding session prevents opening the socket', async (t) => {
+  let resolve;
+  const h = setup(t, {
+    api: () =>
+      new Promise((r) => {
+        resolve = r;
+      }),
+  });
+  h.controller.abort();
+  resolve(response({ url: 'https://ssio08.nchat.naver.com?auth=token' }));
+  await flush();
+  assert.equal(h.sockets.length, 0);
+  assert.deepEqual(h.errors, []);
+});

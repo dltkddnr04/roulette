@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { translate } from '../localization';
 import { createRoomJoinUrl, type SharedRoomClient, type SharedRoomConnectionStatus } from '../sharedRoomClient';
-import type { RoomRoundStatus, RoomSnapshot } from '../sharedRoomProtocol';
+import { entriesPaused, type RoomRoundStatus, type RoomSnapshot } from '../sharedRoomProtocol';
 import { connectionLabel } from './sharedRoomLabels';
 
 export type SharedRoomPanelProps = {
@@ -25,9 +25,15 @@ function ConnectionLabel({ status }: { status: SharedRoomConnectionStatus }) {
 function HostRoom({ client, roundStatus }: Pick<SharedRoomPanelProps, 'client' | 'roundStatus'>) {
   const [qrUrl, setQrUrl] = useState<string | null>(null);
   const playing = roundStatus === 'scheduled' || roundStatus === 'running';
-  const [expanded, setExpanded] = useState(!playing);
+  const [expanded, setExpanded] = useState(false);
   useEffect(() => {
-    setExpanded(!playing);
+    const compact = window.matchMedia(
+      '(max-width: 750px) and (max-height: 825px), (max-width: 980px) and (max-height: 650px)'
+    );
+    const update = () => setExpanded(!playing && !compact.matches);
+    update();
+    compact.addEventListener('change', update);
+    return () => compact.removeEventListener('change', update);
   }, [playing]);
   const joinUrl = client ? createRoomJoinUrl(client.roomCode) : '';
 
@@ -104,6 +110,13 @@ export function SharedRoomPanel({
   const currentRoundStatus = roundStatus ?? snapshot?.scheduledRound?.status ?? null;
 
   if (client?.role === 'host') {
+    if (snapshot && (!snapshot.joinsOpen || entriesPaused(snapshot))) {
+      return (
+        <output className="shared-room-host compact shared-room-paused">
+          {translate(entriesPaused(snapshot) ? 'Entries paused' : 'QR entries are closed.')}
+        </output>
+      );
+    }
     return <HostRoom client={client} roundStatus={currentRoundStatus} />;
   }
 

@@ -1,5 +1,6 @@
 import type { ChangeEvent } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BroadcastHost } from './broadcast/host';
 import { LanguagePicker, useLocale } from './components/LanguagePicker';
 import { type SharedRoomGuestSessionState, SharedRoomPanel } from './components/SharedRoomPanel';
 import { ParticipantInput } from './components/settings/ParticipantInput';
@@ -16,7 +17,13 @@ import {
   type SharedRoomClientEvent,
   type SharedRoomConnectionStatus,
 } from './sharedRoomClient';
-import type { ReplayDescriptor, RoomSnapshot, ScheduledRound, SharedPlaybackPatch } from './sharedRoomProtocol';
+import {
+  type ReplayDescriptor,
+  type RoomSnapshot,
+  roomRoster,
+  type ScheduledRound,
+  type SharedPlaybackPatch,
+} from './sharedRoomProtocol';
 import type { SponsorState } from './sponsorStore';
 import { getParticipantNames, normalizeParticipantNames, participantInputError } from './utils/participants';
 import { readLocalStorage, writeLocalStorage } from './utils/storage';
@@ -67,6 +74,14 @@ export function App({ roulette }: { roulette: Roulette }) {
   const [sharedConnectionStatus, setSharedConnectionStatus] = useState<SharedRoomConnectionStatus>(
     sharedClient?.status ?? 'idle'
   );
+  const broadcast = useMemo(
+    () => (sharedClient?.role === 'host' ? new BroadcastHost(sharedClient) : null),
+    [sharedClient]
+  );
+  useEffect(() => () => broadcast?.dispose(), [broadcast]);
+  useEffect(() => {
+    if (sharedConnectionStatus === 'closed') broadcast?.dispose();
+  }, [broadcast, sharedConnectionStatus]);
   const [sharedError, setSharedError] = useState<string | null>(null);
   const [sharedCreating, setSharedCreating] = useState(false);
   const [sharedRound, setSharedRound] = useState<ScheduledRound | null>(null);
@@ -281,13 +296,14 @@ export function App({ roulette }: { roulette: Roulette }) {
       // latest room roster only while the local session is actually ready;
       // handleSharedStart applies the pending roster immediately before the
       // next preparation.
-      const participantNames = snapshot.participants.map((participant) => participant.displayName);
+      if (sharedStartInFlightRef.current && !force) return;
+      const participantNames = roomRoster(snapshot.participants);
       if (roulette.roundState !== 'ready' && !force) {
         if (roulette.roundState === 'finished') setNames(participantNames.join('\n'));
         return;
       }
       const rosterKey = snapshot.participants
-        .map((participant) => `${participant.participantId}:${participant.order}:${participant.displayName}`)
+        .map((participant, index) => `${participant.participantId}:${participant.order}:${participantNames[index]}`)
         .join('\u0000');
       if (appliedSharedRosterKeyRef.current === rosterKey) return;
       appliedSharedRosterKeyRef.current = rosterKey;
@@ -598,6 +614,7 @@ export function App({ roulette }: { roulette: Roulette }) {
         }
         case 'result':
           setSharedSnapshot(detail.snapshot);
+          if (sharedClient.role === 'host') setNames(roomRoster(detail.snapshot.participants).join('\n'));
           setSharedRound(detail.snapshot.scheduledRound ?? null);
           if (sharedClient.role === 'guest' && detail.result) {
             const localResult = guestResultRef.current;
@@ -1082,11 +1099,17 @@ export function App({ roulette }: { roulette: Roulette }) {
     sharedStartRequestRef.current = requestId;
     sharedStartInFlightRef.current = true;
     setSettingsHidden(true);
-    const snapshot = sharedClient.currentSnapshot;
-    if (snapshot) applySharedRoster(snapshot, true);
     setSharedPreparing(true);
     let preparedToken: string | null = null;
+    let preparationId: string | undefined;
     try {
+      await broadcast?.flush();
+      if (sharedStartRequestRef.current !== requestId || !sharedStartInFlightRef.current) return;
+      const snapshot = await sharedClient.prepareRoster();
+      preparationId = snapshot.preparation?.id;
+      if (sharedStartRequestRef.current !== requestId || !sharedStartInFlightRef.current) return;
+      if (!preparationId || !snapshot.participants.length) throw new Error('The shared round could not be prepared');
+      applySharedRoster(snapshot, true);
       const prepared = await roulette.prepareRoundForSharedStart();
       if (!prepared) throw new Error('The shared round could not be prepared');
       preparedToken = prepared.token;
@@ -1096,7 +1119,8 @@ export function App({ roulette }: { roulette: Roulette }) {
         return;
       }
       sharedPreparedTokenRef.current = prepared.token;
-      const round = await sharedClient.scheduleRound(prepared.replay, roulette.getPlaybackState());
+      const round = await sharedClient.scheduleRound(prepared.replay, roulette.getPlaybackState(), preparationId);
+      preparationId = undefined;
       if (sharedStartRequestRef.current !== requestId || !sharedStartInFlightRef.current) {
         sharedClient.cancelRound(round.roundId);
         await roulette.cancelPreparedRound(prepared.token, 'Shared room stopped');
@@ -1116,6 +1140,8 @@ export function App({ roulette }: { roulette: Roulette }) {
       setSharedPreparing(false);
       setSettingsHidden(false);
       setSharedError(error instanceof Error ? error.message : 'Shared round could not be scheduled');
+    } finally {
+      if (preparationId) sharedClient.releaseRoster(preparationId);
     }
   };
 
@@ -1307,7 +1333,10 @@ export function App({ roulette }: { roulette: Roulette }) {
               creating: sharedCreating,
               roomCode: sharedClient?.role === 'host' ? sharedClient.roomCode : null,
               connectionStatus: sharedConnectionStatus,
-              participantCount: sharedSnapshot?.participants.length ?? 0,
+              snapshot: sharedSnapshot,
+              broadcast,
+              locked: sharedControlsLocked || sharedConnectionStatus !== 'connected',
+              onRosterAction: (action) => sharedClient?.changeRoster(action),
               error: sharedError,
               onEnabled: (enabled) => {
                 if (enabled) void handleCreateSharedRoom();

@@ -39,6 +39,7 @@
     "benchmark:browser": "node scripts/benchmark-render.cjs",
     "benchmark:refresh": "node scripts/benchmark-refresh.cjs",
     "test": "node --test test/*.test.cjs",
+    "test:worker": "node --test test/worker/*.test.cjs",
     "test:browser": "playwright test --config test/playwright.config.cjs",
     "typecheck": "tsc --noEmit",
     "deploy": "pnpm run build && wrangler deploy"

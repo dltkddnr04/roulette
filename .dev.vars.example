@@ -1,0 +1,8 @@
+# Copy to .dev.vars for local Wrangler only. See docs/broadcast.md.
+# Leave unset for unused platforms. Public Twitch clients omit the secret.
+TWITCH_CLIENT_ID=
+TWITCH_CLIENT_SECRET=
+CHZZK_CLIENT_ID=
+CHZZK_CLIENT_SECRET=
+SOOP_CLIENT_ID=
+SOOP_CLIENT_SECRET=

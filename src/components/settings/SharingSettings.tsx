@@ -1,8 +1,11 @@
 import { Share2 } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
+import type { BroadcastHost } from '../../broadcast/host';
 import { translate } from '../../localization';
 import { createRoomJoinUrl, type SharedRoomConnectionStatus } from '../../sharedRoomClient';
+import { type RoomRosterAction, type RoomSnapshot, roomMarbles } from '../../sharedRoomProtocol';
 import { connectionLabel } from '../sharedRoomLabels';
+import { BroadcastSettings } from './BroadcastSettings';
 import { SettingsRow } from './SettingsRow';
 import { SettingsToggle } from './SettingsToggle';
 
@@ -12,7 +15,10 @@ export type SharingSettingsProps = {
   creating: boolean;
   roomCode: string | null;
   connectionStatus: SharedRoomConnectionStatus;
-  participantCount: number;
+  snapshot: RoomSnapshot | null;
+  broadcast: BroadcastHost | null;
+  locked: boolean;
+  onRosterAction: (action: RoomRosterAction) => void;
   error: string | null;
   onEnabled: (enabled: boolean) => void;
   onJoinRoom: (roomCode: string) => void;
@@ -24,7 +30,10 @@ export function SharingSettings({
   creating,
   roomCode: hostRoomCode,
   connectionStatus,
-  participantCount,
+  snapshot,
+  broadcast,
+  locked,
+  onRosterAction,
   error,
   onEnabled,
   onJoinRoom,
@@ -72,13 +81,50 @@ export function SharingSettings({
         <p className="settings-sharing-help">{translate('Creating room…')}</p>
       ) : active ? (
         <div className="settings-sharing-status">
-          <div>
-            <span>{translate('Status')}</span>: {connectionLabel(connectionStatus)}
+          <div className="sharing-counts">
+            <span>{connectionLabel(connectionStatus)}</span>
+            <span>
+              {translate('People {people} · Marbles {count}', {
+                people: snapshot?.participants.length ?? 0,
+                count: roomMarbles(snapshot?.participants ?? []),
+              })}
+            </span>
           </div>
-          <div>
-            <span>{translate('Participants')}</span>: {participantCount}
-          </div>
-          {shareUrl ? (
+          {snapshot && broadcast ? (
+            <>
+              <label className="sharing-qr-option">
+                <input
+                  type="checkbox"
+                  id="qr-entries"
+                  checked={snapshot.joinsOpen}
+                  disabled={locked}
+                  onChange={(e) => onRosterAction(e.currentTarget.checked ? 'open-qr' : 'close-qr')}
+                />
+                {translate('QR and code entries')}
+              </label>
+              <label className="sharing-policy">
+                {translate('During a round')}
+                <select
+                  id="round-entry-policy"
+                  value={snapshot.roundEntryPolicy}
+                  disabled={locked}
+                  onChange={(e) => onRosterAction(e.currentTarget.value === 'pause' ? 'pause' : 'next')}
+                >
+                  <option value="next">{translate('Enter the next round')}</option>
+                  <option value="pause">{translate('Pause entries')}</option>
+                </select>
+              </label>
+              <p className="settings-sharing-help">
+                {translate(
+                  snapshot.roundEntryPolicy === 'pause'
+                    ? 'Entries pause until the round ends or is cancelled. Donations can still be made, but earn no marbles.'
+                    : 'New entries and bonus marbles apply from the next round.'
+                )}
+              </p>
+              <BroadcastSettings host={broadcast} snapshot={snapshot} locked={locked} />
+            </>
+          ) : null}
+          {shareUrl && snapshot?.joinsOpen ? (
             <div className="settings-sharing-actions">
               <a href={shareUrl} target="_blank" rel="noopener noreferrer">
                 {translate('Open participant page')}
@@ -88,13 +134,12 @@ export function SharingSettings({
               </button>
             </div>
           ) : null}
-          <p className="settings-sharing-help">
-            {translate('The QR code and entry code are shown in the top-right corner.')}
-          </p>
         </div>
       ) : (
         <>
-          <p className="settings-sharing-help">{translate('Host a shared roulette with a QR code or entry code.')}</p>
+          <p className="settings-sharing-help">
+            {translate('Create a multiplayer room for QR, chat and donation entries.')}
+          </p>
           <form className="settings-sharing-join" onSubmit={handleJoin}>
             <label htmlFor="inSharedRoomCode">{translate('Join a room')}</label>
             <div className="settings-sharing-join-controls">

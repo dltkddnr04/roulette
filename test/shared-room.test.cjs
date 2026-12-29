@@ -512,8 +512,14 @@ test('broadcasts reach only authenticated sockets and skip disconnected peers', 
   await fixture.hello(first, { role: 'guest', displayName: 'Alice' });
   await fixture.hello(fixture.socket(), { role: 'guest', displayName: 'Bob' });
   assert.equal(unknown.messages.length, 0);
-  assert.equal(host.messages.at(-1).snapshot.participants.length, 3);
-  assert.equal(first.messages.at(-1).snapshot.participants.length, 3);
+  for (const peer of [host, first]) {
+    assert.equal(peer.messages.at(-1).type, 'roster.update');
+    assert.equal(peer.messages.at(-1).people, 3);
+    assert.deepEqual(
+      peer.messages.at(-1).members.map((item) => item.displayName),
+      ['Bob']
+    );
+  }
   await fixture.room.webSocketClose(first, 4000);
   assert.ok(first.closed);
 });
@@ -624,4 +630,437 @@ test('a newer guest on an older Worker gets a reload instruction and stops retry
   await assert.rejects(connected, { message: ROOM_VERSION_ERROR });
   assert.equal(client.status, 'closed');
   assert.equal(sockets.length, 1);
+});
+
+function digest(number) {
+  return number.toString(16).padStart(64, '0');
+}
+
+function entry(identity, eventId, kind = 'chat', count = 1, cap = 3, displayName = 'Alice', source = 'twitch') {
+  return { source, identity: digest(identity), eventId: digest(eventId), displayName, kind, count, cap };
+}
+
+async function sendRoom(fixture, socket, message) {
+  await fixture.room.webSocketMessage(socket, JSON.stringify(message));
+}
+
+async function entries(fixture, host, values, requestId = 'batch') {
+  await sendRoom(fixture, host, { type: 'host.entries', requestId, entries: values });
+  return host.messages.findLast((message) => message.type === 'entries.applied' && message.requestId === requestId);
+}
+
+async function roster(fixture, host, action) {
+  await sendRoom(fixture, host, { type: 'host.roster', action });
+}
+
+test('QR and stream entries share names and capacity, persist counts and hide account credentials', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'Alice' });
+  const chat = entry(1, 11);
+  const gift = entry(1, 12, 'donation', 2);
+  assert.deepEqual(await entries(fixture, host, [chat, gift, chat, gift]), {
+    type: 'entries.applied',
+    requestId: 'batch',
+    added: 3,
+    skipped: 2,
+    limited: 0,
+  });
+  let state = fixture.state();
+  assert.equal(state.participants.length, 2);
+  assert.equal(state.participants[1].marbles, 3);
+  assert.notEqual(state.participants[1].displayName.toLowerCase(), 'alice');
+  assert.equal(state.participants[1].chatJoined, true);
+  assert.deepEqual(state.donationIds, [gift.eventId]);
+  const snapshotMessages = [...host.messages, ...guest.messages].filter(
+    (m) => m.snapshot || m.type === 'roster.update'
+  );
+  for (const message of snapshotMessages) {
+    const serialized = JSON.stringify(message);
+    for (const secret of [chat.identity, gift.eventId, 'hostTokenHash', 'resumeTokenHash', 'chatJoined'])
+      assert.equal(serialized.includes(secret), false);
+  }
+  const wake = fixture.wake();
+  await wake.webSocketMessage(
+    host,
+    JSON.stringify({
+      type: 'host.entries',
+      requestId: 'retry',
+      entries: [chat, gift],
+    })
+  );
+  assert.deepEqual(
+    host.messages.findLast((m) => m.requestId === 'retry'),
+    {
+      type: 'entries.applied',
+      requestId: 'retry',
+      added: 0,
+      skipped: 2,
+      limited: 0,
+    }
+  );
+  state = fixture.state();
+  assert.equal(state.participants[1].marbles, 3);
+});
+
+test('donation caps, global marble limit and clearing stream entries preserve QR and receipts', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'QR' });
+  const gift = entry(1, 21, 'donation', 3, 3);
+  assert.equal((await entries(fixture, host, [gift, entry(1, 22), entry(1, 23, 'donation', 1)], 'cap')).added, 4);
+  assert.equal(fixture.state().participants[1].marbles, 4);
+  const large = entry(2, 24, 'donation', 1000, 1000, 'Large');
+  const receipt = await entries(fixture, host, [large], 'fill');
+  assert.equal(receipt.added, 995);
+  assert.equal(receipt.limited, 1);
+  assert.equal(
+    fixture.state().participants.reduce((sum, p) => sum + (p.marbles ?? 1), 0),
+    1000
+  );
+  assert.equal((await entries(fixture, host, [entry(3, 25)], 'full')).added, 0);
+  await roster(fixture, host, 'clear-broadcast');
+  assert.equal(fixture.state().participants.length, 1);
+  assert.equal(fixture.state().participants[0].displayName, 'QR');
+  assert.equal((await entries(fixture, host, [gift, large], 'late')).skipped, 2);
+  assert.equal((await entries(fixture, host, [entry(1, 26)], 'new')).added, 1);
+});
+
+test('only host may submit entries or change roster; invalid roles and oversized entries are rejected', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'Guest' });
+  const unknown = fixture.socket();
+  await fixture.hello(unknown, { role: 'admin' });
+  assert.equal(unknown.messages.at(-1).code, 'invalid_message');
+  for (const socket of [guest, unknown]) {
+    await sendRoom(fixture, socket, { type: 'host.entries', requestId: 'bad', entries: [entry(1, 1)] });
+    assert.equal(socket.messages.at(-1).code, 'not_authenticated');
+    await roster(fixture, socket, 'clear-broadcast');
+    assert.equal(socket.messages.at(-1).code, 'not_authenticated');
+  }
+  const { parseRoomClientMessage } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
+  const parse = (values) => parseRoomClientMessage({ type: 'host.entries', requestId: 'x', entries: values });
+  assert.equal(parse(Array.from({ length: 65 }, (_, i) => entry(i + 1, i + 1))), null);
+  for (const bad of [
+    { ...entry(1, 1), identity: 'raw-user' },
+    { ...entry(1, 1), source: 'unknown' },
+    { ...entry(1, 1), source: 'toonation' },
+    { ...entry(1, 1), count: 2 },
+    { ...entry(1, 1), cap: 1001 },
+    { ...entry(1, 1), displayName: 'Alice*100' },
+  ])
+    assert.equal(parse([bad]), null);
+  assert.equal(fixture.state().participants.length, 1);
+});
+
+test('host authorization endpoint requires the matching live host credential', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const authorize = (token) =>
+    fixture.room.fetch(
+      new Request('https://example.test/internal/host', {
+        method: 'POST',
+        headers: token ? { authorization: `Bearer ${token}` } : {},
+      })
+    );
+  assert.equal((await authorize('host-secret')).status, 403);
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  assert.equal((await authorize()).status, 403);
+  assert.equal((await authorize('wrong')).status, 403);
+  assert.equal((await authorize('host-secret')).status, 204);
+  host.close();
+  assert.equal((await authorize('host-secret')).status, 403);
+});
+
+test('QR closure allows stream entries, existing guest resumes and scheduling', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'QR' });
+  const joinedMessage = guest.messages.find((m) => m.type === 'joined');
+  await roster(fixture, host, 'close-qr');
+  const fresh = fixture.socket();
+  await fixture.hello(fresh, { role: 'guest', displayName: 'Fresh' });
+  assert.equal(fresh.messages.at(-1).code, 'joins_paused');
+  const resumed = fixture.socket();
+  await fixture.hello(resumed, {
+    role: 'guest',
+    participantId: joinedMessage.participantId,
+    resumeToken: joinedMessage.resumeToken,
+  });
+  assert.equal(resumed.messages.at(-1).type, 'joined');
+  assert.equal((await entries(fixture, host, [entry(1, 1)], 'stream')).added, 1);
+  await sendRoom(fixture, host, { type: 'host.schedule', requestId: 'schedule', replay, playback });
+  assert.equal(fixture.state().scheduledRound.status, 'scheduled');
+});
+
+test('at 1,000 marbles one QR update stays small and the incremental host roster matches a fresh join', async (t) => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const { sockets, timers } = makeBrowser(t);
+  const client = hostClient();
+  const socket = await connectClient(client, sockets);
+  socket.receive(host.messages[0]);
+  let snapshots = 0;
+  client.addEventListener('room', (event) => {
+    if (event.detail.type === 'snapshot') snapshots++;
+  });
+  for (let start = 0; start < 998; start += 64) {
+    const members = Array.from({ length: Math.min(64, 998 - start) }, (_, i) =>
+      entry(start + i + 1, start + i + 1, 'chat', 1, 1, `시청자${start + i + 1}`)
+    );
+    await entries(fixture, host, members, `batch-${start}`);
+    const update = host.messages.at(-2);
+    assert.equal(update.type, 'roster.update');
+    assert.equal(update.members.length, members.length);
+    socket.receive(update);
+  }
+  const before = client.currentSnapshot;
+  assert.equal(before.participants.length, 998);
+  const bonus = entry(1, 1402, 'donation', 1);
+  await entries(fixture, host, [bonus, bonus], 'bonus');
+  const changed = host.messages.at(-2);
+  assert.equal(changed.members.length, 1);
+  socket.receive(changed);
+  socket.receive(changed);
+  assert.equal(before.participants[0].marbles, 1);
+  assert.equal(client.currentSnapshot.participants[0].marbles, 2);
+  const qr = fixture.socket();
+  await fixture.hello(qr, { role: 'guest', displayName: 'QR' });
+  const update = host.messages.at(-1);
+  socket.receive(update);
+  const latest = qr.messages.at(-1).snapshot;
+  assert.deepEqual(client.currentSnapshot, latest);
+  assert.equal(snapshots, 0);
+  assert.equal(timers.size, 1);
+  for (const run of timers.values()) run();
+  assert.equal(snapshots, 1);
+  const bytes = (message) => Buffer.byteLength(JSON.stringify(message));
+  const full = bytes({ type: 'snapshot', snapshot: latest });
+  const incremental = bytes(update);
+  assert.ok(incremental * 100 < full);
+  t.diagnostic(`Final QR join: ${incremental} bytes incremental, ${full} bytes for a full snapshot`);
+  assert.equal(update.marbles, 1000);
+  assert.equal(update.people, 999);
+  client.disconnect();
+});
+
+test('a missing roster event forces resync instead of displaying incomplete participants', async (t) => {
+  const { sockets } = makeBrowser(t);
+  const client = hostClient();
+  const socket = await connectClient(client, sockets);
+  socket.receive({
+    type: 'roster.update',
+    roomCode,
+    revision: 4,
+    updatedAt: 2,
+    expiresAt: 10,
+    people: 2,
+    marbles: 2,
+    members: [{ participantId: 'late', displayName: 'Late', order: 1, joinedAt: 2 }],
+  });
+  assert.equal(client.status, 'reconnecting');
+  assert.deepEqual(client.currentSnapshot.participants, []);
+  client.disconnect();
+});
+
+test('preparation freezes the authoritative roster before any asynchronous local recording setup', async () => {
+  for (const policy of ['next', 'pause']) {
+    const fixture = makeRoom();
+    await fixture.create();
+    const host = fixture.socket();
+    await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+    const first = fixture.socket();
+    await fixture.hello(first, { role: 'guest', displayName: 'Alice' });
+    await roster(fixture, host, policy);
+    const prepare = { type: 'host.prepare', requestId: 'boundary' };
+    await sendRoom(fixture, first, prepare);
+    assert.equal(fixture.state().preparation, undefined);
+    await sendRoom(fixture, host, prepare);
+    const frozen = host.messages.at(-1).snapshot;
+    assert.deepEqual(frozen.preparation, { id: 'boundary' });
+    assert.equal(frozen.participants.length, 1);
+    await roster(fixture, host, 'clear-broadcast');
+    assert.equal(host.messages.at(-1).code, 'round_active');
+    const late = fixture.socket();
+    await fixture.hello(late, { role: 'guest', displayName: 'Late' });
+    assert.equal(late.messages.at(-1).type, policy === 'next' ? 'joined' : 'error');
+    const receipt = await entries(fixture, host, [entry(1, 11), entry(1, 12, 'donation', 2)]);
+    assert.equal(receipt.added, policy === 'next' ? 3 : 0);
+    assert.equal(frozen.participants.length, 1);
+    const schedule = {
+      type: 'host.schedule',
+      requestId: 'schedule',
+      replay: { ...replay, participants: ['Alice'] },
+      playback,
+    };
+    await sendRoom(fixture, host, { ...schedule, preparationId: 'another' });
+    assert.equal(host.messages.at(-1).code, 'preparation_expired');
+    await sendRoom(fixture, host, {
+      ...schedule,
+      preparationId: 'boundary',
+      replay: { ...replay, participants: ['Alice*2'] },
+    });
+    assert.equal(host.messages.at(-1).code, 'roster_mismatch');
+    assert.equal(fixture.state().scheduledRound, undefined);
+    await sendRoom(fixture, host, { ...schedule, preparationId: 'boundary' });
+    assert.deepEqual(fixture.state().scheduledRound.replay.participants, ['Alice']);
+    assert.equal(fixture.state().preparation, undefined);
+    assert.equal(fixture.state().participants.length, policy === 'next' ? 3 : 1);
+  }
+});
+
+test('cancellation, timeout, host loss and host replacement all release a pending preparation', async () => {
+  for (const reason of ['cancel', 'timeout', 'disconnect', 'replace']) {
+    const fixture = makeRoom();
+    await fixture.create();
+    const host = fixture.socket();
+    const credentials = { role: 'host', hostToken: 'host-secret' };
+    await fixture.hello(host, credentials);
+    await roster(fixture, host, 'pause');
+    const prepare = { type: 'host.prepare', requestId: 'old' };
+    await sendRoom(fixture, host, prepare);
+    await sendRoom(fixture, host, { type: 'host.release', requestId: 'stale' });
+    assert.equal(fixture.state().preparation.id, 'old');
+    if (reason === 'cancel') await sendRoom(fixture, host, { type: 'host.release', requestId: 'old' });
+    if (reason === 'timeout') {
+      const state = fixture.state();
+      state.preparation.expiresAt = 1;
+      fixture.persist(state);
+      await fixture.room.alarm();
+    }
+    if (reason === 'disconnect') await fixture.room.webSocketClose(host);
+    if (reason === 'replace') await fixture.hello(fixture.socket(), credentials);
+    assert.equal(fixture.state().preparation, undefined);
+    const guest = fixture.socket();
+    await fixture.hello(guest, { role: 'guest', displayName: 'After' });
+    assert.equal(guest.messages.at(-1).type, 'joined');
+    if (reason === 'timeout' || reason === 'cancel') {
+      await sendRoom(fixture, host, {
+        type: 'host.schedule',
+        requestId: 'late',
+        preparationId: 'old',
+        replay,
+        playback,
+      });
+      assert.equal(host.messages.at(-1).code, 'preparation_expired');
+      assert.equal(fixture.state().scheduledRound, undefined);
+    }
+  }
+});
+
+test('next and pause policies apply to QR and stream admissions through scheduled/running and reopen on cancel or result', async () => {
+  for (const policy of ['next', 'pause']) {
+    const fixture = makeRoom();
+    await fixture.create();
+    const host = fixture.socket();
+    await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+    const guest = fixture.socket();
+    await fixture.hello(guest, { role: 'guest', displayName: 'QR' });
+    const credentials = guest.messages.find((m) => m.type === 'joined');
+    await roster(fixture, host, policy);
+    await sendRoom(fixture, host, { type: 'host.schedule', requestId: 'schedule', replay, playback });
+    for (const phase of ['scheduled', 'running']) {
+      if (phase === 'running') {
+        const state = fixture.state();
+        state.scheduledRound.startAt = 1;
+        fixture.persist(state);
+        await fixture.room.alarm();
+      }
+      assert.equal(fixture.state().scheduledRound.status, phase);
+      const qr = fixture.socket();
+      await fixture.hello(qr, { role: 'guest', displayName: `QR-${phase}` });
+      assert.equal(qr.messages.at(-1).type, policy === 'pause' ? 'error' : 'joined');
+      if (policy === 'pause') assert.equal(qr.messages.at(-1).code, 'joins_paused');
+      const receipt = await entries(
+        fixture,
+        host,
+        [
+          entry(phase === 'scheduled' ? 1 : 2, phase === 'scheduled' ? 11 : 12),
+          entry(phase === 'scheduled' ? 1 : 2, phase === 'scheduled' ? 21 : 22, 'donation', 1),
+        ],
+        phase
+      );
+      assert.equal(receipt.added, policy === 'pause' ? 0 : 2);
+      assert.equal(receipt.skipped, policy === 'pause' ? 2 : 0);
+      const resumed = fixture.socket();
+      await fixture.hello(resumed, {
+        role: 'guest',
+        participantId: credentials.participantId,
+        resumeToken: credentials.resumeToken,
+      });
+      assert.equal(resumed.messages.at(-1).type, 'joined');
+    }
+    const roundId = fixture.state().scheduledRound.roundId;
+    await sendRoom(
+      fixture,
+      host,
+      policy === 'pause' ? { type: 'host.cancel', roundId } : { type: 'host.result', roundId, winners: ['Alice'] }
+    );
+    assert.equal(fixture.state().scheduledRound.status, policy === 'pause' ? 'cancelled' : 'finished');
+    const after = fixture.socket();
+    await fixture.hello(after, { role: 'guest', displayName: 'After' });
+    assert.equal(after.messages.at(-1).type, 'joined');
+    assert.equal((await entries(fixture, host, [entry(3, 31)], 'after')).added, 1);
+  }
+});
+
+test('v3 records migrate with QR participants and old sockets cannot authenticate', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'Legacy' });
+  const old = fixture.state();
+  delete old.roundEntryPolicy;
+  delete old.donationIds;
+  old.protocolVersion = 3;
+  fixture.persist(old);
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const snapshot = host.messages.find((message) => message.type === 'snapshot').snapshot;
+  assert.equal(snapshot.protocolVersion, 4);
+  assert.equal(snapshot.roundEntryPolicy, 'next');
+  assert.equal(snapshot.participants[0].displayName, 'Legacy');
+  const legacy = fixture.socket();
+  await fixture.hello(legacy, { protocolVersion: 3, role: 'guest', displayName: 'Old' });
+  assert.equal(legacy.messages.at(-1).code, 'protocol_mismatch');
+  assert.equal((await entries(fixture, host, [entry(1, 1)], 'migrated')).added, 1);
+  assert.equal(fixture.state().protocolVersion, 4);
+});
+
+test('a dropped entry batch can be retried after host reauthentication', async (t) => {
+  const { sockets } = makeBrowser(t);
+  const client = hostClient();
+  const old = await connectClient(client, sockets);
+  const values = [entry(1, 1, 'donation', 2)];
+  const pending = client.submitEntries(values);
+  assert.equal(old.sent.at(-1).type, 'host.entries');
+  old.close(1006);
+  await assert.rejects(pending, /disconnected/);
+  const reconnected = client.connect();
+  const current = sockets.at(-1);
+  current.open();
+  current.receive({ type: 'snapshot', snapshot: snapshot(1) });
+  await reconnected;
+  const retry = client.submitEntries(values);
+  const sent = current.sent.at(-1);
+  assert.deepEqual(sent.entries, values);
+  current.receive({ type: 'entries.applied', requestId: sent.requestId, added: 0, skipped: 1, limited: 0 });
+  assert.equal((await retry).skipped, 1);
+  client.disconnect();
 });

@@ -1,9 +1,13 @@
+import { type BroadcastEntry, MAX_ENTRY_BATCH, type Platform } from './broadcast/platforms';
 import {
+  applyRosterUpdate,
   normalizeRoomDisplayName,
   parseRoomServerMessage,
   type ReplayDescriptor,
   ROOM_VERSION_ERROR,
+  type RoomEntryReceipt,
   type RoomParticipant,
+  type RoomRosterAction,
   type RoomSnapshot,
   type ScheduledRound,
   SHARED_ROOM_PROTOCOL_VERSION,
@@ -142,7 +146,18 @@ export class SharedRoomClient extends EventTarget {
   private disposed = false;
   private sawSnapshot = false;
   private snapshot: RoomSnapshot | null = null;
+  private rosterTimer: number | null = null;
   private readonly pendingSchedules = new Map<string, PendingSchedule>();
+  private pendingPreparation: {
+    id: string;
+    resolve: (value: RoomSnapshot) => void;
+    reject: (error: Error) => void;
+  } | null = null;
+  private pendingEntries: {
+    id: string;
+    resolve: (value: RoomEntryReceipt) => void;
+    reject: (error: Error) => void;
+  } | null = null;
   private pendingResult: { roundId: string; winners: string[]; sentTo: WebSocket | null } | null = null;
   private pingTimer: number | null = null;
   private offsetSamples: { roundTrip: number; offset: number }[] = [];
@@ -315,7 +330,41 @@ export class SharedRoomClient extends EventTarget {
     await this.connect();
   }
 
-  public async scheduleRound(replay: ReplayDescriptor, playback: SharedPlaybackState): Promise<ScheduledRound> {
+  public async prepareRoster(): Promise<RoomSnapshot> {
+    if (this.role !== 'host' || this.status !== 'connected' || this.pendingPreparation)
+      throw new Error('The shared round could not be prepared');
+    const id = randomId('prepare');
+    const timer = window.setTimeout(() => {
+      if (this.pendingPreparation?.id === id)
+        this.pendingPreparation.reject(new Error('The shared round could not be prepared'));
+    }, ROOM_REQUEST_TIMEOUT_MS);
+    try {
+      return await new Promise<RoomSnapshot>((resolve, reject) => {
+        this.pendingPreparation = { id, resolve, reject };
+        this.send({ type: 'host.prepare', requestId: id });
+      });
+    } catch (error) {
+      this.releaseRoster(id);
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+      this.pendingPreparation = null;
+    }
+  }
+
+  public releaseRoster(id: string): void {
+    try {
+      if (this.status === 'connected') this.send({ type: 'host.release', requestId: id });
+    } catch {
+      // A disconnect or an expired preparation also releases the server lock.
+    }
+  }
+
+  public async scheduleRound(
+    replay: ReplayDescriptor,
+    playback: SharedPlaybackState,
+    preparationId?: string
+  ): Promise<ScheduledRound> {
     await this.connect();
     const requestId = randomId('schedule');
     const timeout = window.setTimeout(() => {
@@ -330,7 +379,7 @@ export class SharedRoomClient extends EventTarget {
       this.pendingSchedules.set(requestId, { resolve, reject });
     });
     try {
-      this.send({ type: 'host.schedule', requestId, replay, playback });
+      this.send({ type: 'host.schedule', requestId, replay, playback, preparationId });
     } catch (error) {
       const pending = this.pendingSchedules.get(requestId);
       this.pendingSchedules.delete(requestId);
@@ -340,8 +389,62 @@ export class SharedRoomClient extends EventTarget {
   }
 
   private rejectPendingSchedules(error: Error): void {
+    this.pendingPreparation?.reject(error);
+    this.pendingPreparation = null;
+    this.pendingEntries?.reject(error);
+    this.pendingEntries = null;
     for (const pending of this.pendingSchedules.values()) pending.reject(error);
     this.pendingSchedules.clear();
+  }
+
+  public changeRoster(action: RoomRosterAction): void {
+    if (this.role === 'host' && this.status === 'connected') this.send({ type: 'host.roster', action });
+  }
+
+  /** Only one batch may be in flight. Its receipt follows the persisted write. */
+  public async submitEntries(entries: readonly BroadcastEntry[]): Promise<RoomEntryReceipt> {
+    if (
+      this.role !== 'host' ||
+      this.status !== 'connected' ||
+      this.pendingEntries ||
+      entries.length === 0 ||
+      entries.length > MAX_ENTRY_BATCH
+    )
+      throw new Error('Cannot send broadcast entries');
+    const id = randomId('entries');
+    const timeout = window.setTimeout(() => {
+      if (this.pendingEntries?.id !== id) return;
+      this.pendingEntries.reject(new Error('Entries timed out'));
+      this.socket?.close(4000, 'entries timeout');
+    }, ROOM_REQUEST_TIMEOUT_MS);
+    try {
+      return await new Promise<RoomEntryReceipt>((resolve, reject) => {
+        this.pendingEntries = { id, resolve, reject };
+        this.send({ type: 'host.entries', requestId: id, entries });
+      });
+    } finally {
+      window.clearTimeout(timeout);
+      this.pendingEntries = null;
+    }
+  }
+
+  /** Credentials are sent only in a header to this origin's fixed host endpoints. */
+  public async broadcastRequest(
+    platform: Platform,
+    action: string,
+    data: Record<string, unknown>,
+    signal: AbortSignal
+  ): Promise<Response> {
+    if (this.disposed || !this.hostToken || !/^[a-z]+$/.test(action)) throw new Error('Host access required');
+    return fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/broadcast/${platform}/${action}`, {
+      method: 'POST',
+      redirect: 'error',
+      mode: 'same-origin',
+      cache: 'no-store',
+      signal,
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.hostToken}` },
+      body: JSON.stringify(data),
+    });
   }
 
   public requestPlaybackControl(roundId: string, playback: SharedPlaybackPatch): boolean {
@@ -530,6 +633,27 @@ export class SharedRoomClient extends EventTarget {
     const message = parseRoomServerMessage(value);
     if (!message || ('snapshot' in message && message.snapshot.roomCode !== this.roomCode)) return;
     switch (message.type) {
+      case 'roster.update': {
+        if (!this.sawSnapshot || !this.snapshot) return;
+        const next = applyRosterUpdate(this.snapshot, message);
+        if (!next) {
+          // A missed update is recoverable. Reauthenticate for a full roster.
+          this.socket?.close(4000, 'resync roster');
+          return;
+        }
+        if (next === this.snapshot) return;
+        this.snapshot = next;
+        // Keep the authoritative view current for Start, but rebuild the
+        // pre-race physics world at most once per burst of QR admissions.
+        if (this.rosterTimer === null) {
+          this.rosterTimer = window.setTimeout(() => {
+            this.rosterTimer = null;
+            if (this.sawSnapshot && this.snapshot && !this.disposed)
+              this.emit({ type: 'snapshot', snapshot: this.snapshot });
+          }, 60);
+        }
+        break;
+      }
       case 'snapshot':
       case 'joined': {
         // A concurrent broadcast can arrive before the guest's credentials.
@@ -544,10 +668,15 @@ export class SharedRoomClient extends EventTarget {
           );
         }
         const accepted = this.acceptSnapshot(message.snapshot);
-        if (accepted) this.snapshot = message.snapshot;
+        if (accepted) {
+          this.cancelRosterTimer();
+          this.snapshot = message.snapshot;
+        }
         if (this.role === 'guest' && !this.sawSnapshot && message.type !== 'joined') return;
         const snapshot = this.snapshot;
         if (!snapshot) return;
+        if (this.pendingPreparation && snapshot.preparation?.id === this.pendingPreparation.id)
+          this.pendingPreparation.resolve(snapshot);
         this.updateOwnDisplayName(snapshot);
         this.sawSnapshot = true;
         this.setStatus('connected');
@@ -557,6 +686,9 @@ export class SharedRoomClient extends EventTarget {
         resolve();
         break;
       }
+      case 'entries.applied':
+        if (this.pendingEntries?.id === message.requestId) this.pendingEntries.resolve(message);
+        break;
       case 'round.scheduled':
         {
           const round = this.mergeRoundPlayback(message.round);
@@ -667,6 +799,8 @@ export class SharedRoomClient extends EventTarget {
         const reason = message.code === 'protocol_mismatch' ? ROOM_VERSION_ERROR : message.message;
         this.emit({ type: 'error', code: message.code, message: reason });
         if (message.requestId) {
+          if (this.pendingPreparation?.id === message.requestId) this.pendingPreparation.reject(new Error(reason));
+          if (this.pendingEntries?.id === message.requestId) this.pendingEntries.reject(new Error(reason));
           this.pendingSchedules.get(message.requestId)?.reject(new Error(reason));
           this.pendingSchedules.delete(message.requestId);
         }
@@ -752,7 +886,13 @@ export class SharedRoomClient extends EventTarget {
     this.pingTimer = window.setInterval(ping, 15_000);
   }
 
+  private cancelRosterTimer(): void {
+    if (this.rosterTimer !== null) window.clearTimeout(this.rosterTimer);
+    this.rosterTimer = null;
+  }
+
   private stopClockSync(): void {
+    this.cancelRosterTimer();
     if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
     this.pingTimer = null;
   }

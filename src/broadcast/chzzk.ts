@@ -1,0 +1,300 @@
+import type { BroadcastConnection, BroadcastEvent, BroadcastRequest } from './types';
+
+type ObjectValue = Record<string, unknown>;
+type Failure = Parameters<BroadcastConnection['onError']>[0];
+
+function object(value: unknown): ObjectValue {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as ObjectValue) : {};
+}
+
+function decode(value: unknown): ObjectValue {
+  if (typeof value !== 'string') return object(value);
+  try {
+    return object(JSON.parse(value));
+  } catch {
+    return {};
+  }
+}
+
+function identifier(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+}
+
+function socketUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value);
+    if (
+      url.protocol !== 'https:' ||
+      !url.hostname.endsWith('.nchat.naver.com') ||
+      url.username ||
+      url.password ||
+      url.port ||
+      url.hash ||
+      !url.searchParams.get('auth')
+    )
+      return null;
+    url.protocol = 'wss:';
+    url.pathname = '/socket.io/';
+    url.searchParams.set('EIO', '3');
+    url.searchParams.set('transport', 'websocket');
+    url.searchParams.delete('sid');
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+function httpFailure(status: number): Failure {
+  return status === 401 ? 'auth' : status === 403 ? 'permission' : status === 404 ? 'unavailable' : 'network';
+}
+
+/** CHZZK uses Socket.IO 1/2 over Engine.IO 3. The caller owns reconnection. */
+export function connectChzzk(options: BroadcastConnection, api: BroadcastRequest): void {
+  const { accessToken, chat, donation, signal } = options;
+  const controller = new AbortController();
+  const expected = new Set<string>([...(chat ? ['CHAT'] : []), ...(donation ? ['DONATION'] : [])]);
+  const subscribed = new Set<string>();
+  const seenChat = new Set<string>();
+  let socket: WebSocket | null = null;
+  let stopped = false;
+  let ready = false;
+  let requestsDone = false;
+  let connected = false;
+  let engineOpen = false;
+  let sessionKey = '';
+  let channelId = '';
+  let sequence = 0;
+  let pingInterval = 0;
+  let pingTimeout = 0;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let pingTimer: ReturnType<typeof setTimeout> | undefined;
+  let pongTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    controller.abort();
+    signal.removeEventListener('abort', stop);
+    if (deadline !== undefined) clearTimeout(deadline);
+    if (pingTimer !== undefined) clearTimeout(pingTimer);
+    if (pongTimer !== undefined) clearTimeout(pongTimer);
+    if (socket) {
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      try {
+        socket.close();
+      } catch {
+        /* Already closed. */
+      }
+      socket = null;
+    }
+    seenChat.clear();
+  }
+
+  function fail(reason: Failure) {
+    if (stopped) return;
+    stop();
+    options.onError(reason);
+  }
+
+  function checkReady() {
+    if (!stopped && !ready && requestsDone && subscribed.size === expected.size) {
+      ready = true;
+      if (deadline !== undefined) clearTimeout(deadline);
+      options.onReady();
+    }
+  }
+
+  function schedulePing() {
+    if (pingTimer !== undefined) clearTimeout(pingTimer);
+    pingTimer = setTimeout(() => {
+      if (stopped || !socket) return;
+      try {
+        socket.send('2');
+      } catch {
+        fail('network');
+        return;
+      }
+      pongTimer = setTimeout(() => fail('network'), pingTimeout);
+    }, pingInterval);
+  }
+
+  async function subscribe() {
+    try {
+      for (const event of expected) {
+        const response = await api(
+          'subscribe',
+          { accessToken, sessionKey, event: event.toLowerCase() },
+          controller.signal
+        );
+        if (stopped) return;
+        if (!response.ok) {
+          fail(httpFailure(response.status));
+          return;
+        }
+      }
+      requestsDone = true;
+      checkReady();
+    } catch {
+      fail('network');
+    }
+  }
+
+  function system(data: ObjectValue) {
+    const details = decode(data.data);
+    if (data.type === 'connected') {
+      if (sessionKey || typeof details.sessionKey !== 'string' || !/^[^\s\p{Cc}]{1,256}$/u.test(details.sessionKey)) {
+        fail('network');
+        return;
+      }
+      sessionKey = details.sessionKey;
+      void subscribe();
+    } else if (data.type === 'subscribed') {
+      if (!sessionKey || !expected.has(String(details.eventType)) || !identifier(details.channelId)) return;
+      if (channelId && channelId !== details.channelId) {
+        fail('permission');
+        return;
+      }
+      channelId = details.channelId;
+      subscribed.add(String(details.eventType));
+      checkReady();
+    } else if (data.type === 'revoked' || data.type === 'unsubscribed') {
+      if (expected.has(String(details.eventType))) fail(data.type === 'revoked' ? 'permission' : 'ended');
+    }
+  }
+
+  function event(name: unknown, data: ObjectValue) {
+    if (!ready || data.channelId !== channelId) return;
+    let result: BroadcastEvent;
+    if (name === 'CHAT' && chat) {
+      const profile = object(data.profile);
+      if (
+        !identifier(data.senderChannelId) ||
+        typeof profile.nickname !== 'string' ||
+        !profile.nickname.trim() ||
+        profile.nickname.length > 64 ||
+        typeof data.content !== 'string' ||
+        data.content.length > 500
+      )
+        return;
+      if (typeof data.messageTime === 'number' && Number.isSafeInteger(data.messageTime)) {
+        const key = JSON.stringify([data.senderChannelId, data.messageTime, data.content]);
+        if (seenChat.has(key)) return;
+        seenChat.add(key);
+        if (seenChat.size > 2048) seenChat.delete(seenChat.values().next().value as string);
+      }
+      result = {
+        type: 'chat',
+        eventId: `chzzk-${Date.now()}-${++sequence}`,
+        userId: data.senderChannelId,
+        displayName: profile.nickname,
+        text: data.content,
+      };
+    } else if (name === 'DONATION' && donation) {
+      if (
+        (data.donationType !== undefined && data.donationType !== 'CHAT' && data.donationType !== 'VIDEO') ||
+        !identifier(data.donatorChannelId) ||
+        /^(anonymous|null|undefined)$/i.test(data.donatorChannelId) ||
+        typeof data.donatorNickname !== 'string' ||
+        !data.donatorNickname.trim() ||
+        data.donatorNickname.length > 64 ||
+        (typeof data.payAmount !== 'number' &&
+          (typeof data.payAmount !== 'string' || !/^\d{1,10}$/.test(data.payAmount)))
+      )
+        return;
+      const amount = Number(data.payAmount);
+      if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1_000_000_000) return;
+      // CHZZK does not document a donation ID. Each delivered packet gets a local ID.
+      result = {
+        type: 'donation',
+        eventId: `chzzk-${Date.now()}-${++sequence}`,
+        userId: data.donatorChannelId,
+        displayName: data.donatorNickname,
+        amount,
+      };
+    } else return;
+    options.onEvent(result);
+  }
+
+  function receive(packet: unknown) {
+    if (typeof packet !== 'string' || packet.length > 65_536 || stopped) {
+      fail('network');
+      return;
+    }
+    if (packet.startsWith('0')) {
+      if (engineOpen) {
+        fail('network');
+        return;
+      }
+      const handshake = decode(packet.slice(1));
+      if (
+        !identifier(handshake.sid) ||
+        typeof handshake.pingInterval !== 'number' ||
+        typeof handshake.pingTimeout !== 'number' ||
+        !Number.isFinite(handshake.pingInterval) ||
+        !Number.isFinite(handshake.pingTimeout) ||
+        handshake.pingInterval < 100 ||
+        handshake.pingInterval > 120_000 ||
+        handshake.pingTimeout < 100 ||
+        handshake.pingTimeout > 120_000
+      ) {
+        fail('network');
+        return;
+      }
+      engineOpen = true;
+      pingInterval = handshake.pingInterval;
+      pingTimeout = handshake.pingTimeout;
+      schedulePing();
+    } else if (packet === '3' && engineOpen) {
+      if (pongTimer !== undefined) clearTimeout(pongTimer);
+      pongTimer = undefined;
+      schedulePing();
+    } else if (packet === '40' && engineOpen) connected = true;
+    else if (packet === '1' || packet.startsWith('41') || packet.startsWith('44')) fail('network');
+    else if (packet.startsWith('42') && connected) {
+      let args: unknown;
+      try {
+        args = JSON.parse(packet.slice(2));
+      } catch {
+        fail('network');
+        return;
+      }
+      if (!Array.isArray(args) || args.length < 2) return;
+      const data = decode(args[1]);
+      if (args[0] === 'SYSTEM') system(data);
+      else event(args[0], data);
+    }
+  }
+
+  if (signal.aborted) return;
+  signal.addEventListener('abort', stop, { once: true });
+  if (!accessToken || expected.size === 0 || typeof WebSocket === 'undefined') {
+    fail('unavailable');
+    return;
+  }
+  deadline = setTimeout(() => fail('network'), 15_000);
+  void (async () => {
+    try {
+      const response = await api('session', { accessToken }, controller.signal);
+      if (stopped) return;
+      if (!response.ok) {
+        fail(httpFailure(response.status));
+        return;
+      }
+      const url = socketUrl(object(await response.json()).url);
+      if (stopped) return;
+      if (!url) {
+        fail('unavailable');
+        return;
+      }
+      socket = new WebSocket(url);
+      socket.onmessage = (message: MessageEvent) => receive(message.data);
+      socket.onerror = () => fail('network');
+      socket.onclose = () => fail('network');
+    } catch {
+      fail('network');
+    }
+  })();
+}

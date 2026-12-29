@@ -1,3 +1,5 @@
+import type { BroadcastBindings } from './broadcast/server/authorization';
+import { broadcastRoute } from './broadcast/server/routes';
 import { isValidRoomCode, SHARED_ROOM_PROTOCOL_VERSION, SHARED_ROOM_TTL_MS } from './sharedRoomProtocol';
 
 export { RoomDurableObject } from './roomDurableObject';
@@ -14,7 +16,7 @@ export interface DurableObjectNamespaceLike {
   getByName(name: string): DurableObjectStubLike;
 }
 
-export interface Env {
+export interface Env extends BroadcastBindings {
   ASSETS: AssetFetcher;
   ROOMS: DurableObjectNamespaceLike;
 }
@@ -137,6 +139,13 @@ export async function fetch(request: Request, env: Env): Promise<Response> {
 
   const websocketMatch = /^\/api\/rooms\/([^/]+)\/ws$/.exec(url.pathname);
   if (websocketMatch) return forwardWebSocket(request, env, websocketMatch[1]);
+
+  if (
+    url.pathname.startsWith('/api/broadcast/') ||
+    (url.pathname.startsWith('/api/rooms/') && url.pathname.includes('/broadcast/'))
+  ) {
+    return broadcastRoute(request, env, url);
+  }
 
   if (url.pathname.startsWith('/api/')) {
     return jsonError('not_found', 'API route not found', 404);
