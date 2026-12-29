@@ -1,6 +1,7 @@
 export const Translations = {
   // English labels use their keys unless they require formatting or localization.
   en: {
+    sampleNames: 'Watermelon*2,Kiwi*2,Tangerine*2',
     winnerProgress: 'Winners {confirmed} / {total}',
     winnerCount: 'Winners ({count})',
     moreWinners: '+{count} more',
@@ -9,6 +10,7 @@ export const Translations = {
     'Yoru ni Kakeru': 'Into The Night (by item4)',
   },
   ko: {
+    sampleNames: '수박*2,키위*2,귤*2',
     'Random draw': '랜덤 추첨기',
     Language: '언어',
     Auto: '자동',
@@ -200,6 +202,7 @@ export const Translations = {
     'Playback diverged; the host result is authoritative.': '재생 결과가 달라 방장의 결과를 적용합니다.',
   },
   ja: {
+    sampleNames: 'スイカ*2,キウイ*2,みかん*2',
     'Random draw': 'ランダム抽選',
     Settings: '設定',
     Language: '言語',

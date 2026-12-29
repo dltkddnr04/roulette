@@ -23,13 +23,12 @@ import { readLocalStorage, writeLocalStorage } from './utils/storage';
 
 const NAMES_STORAGE_KEY = 'mbr_names';
 const RENDER_SCALE_STORAGE_KEY = 'mbr_render_scale';
-const DEFAULT_NAMES = '수박*2,키위*2,귤*2';
 
 function initialNames(): string {
   const namesFromUrl = new URLSearchParams(window.location.search).get('names');
   const savedNames = readLocalStorage(NAMES_STORAGE_KEY);
   if (namesFromUrl) return namesFromUrl.replace(/,/g, '\n');
-  return savedNames ?? DEFAULT_NAMES;
+  return savedNames ?? translate('sampleNames');
 }
 
 function sameReplayIdentity(left: ReplayDescriptor, right: ReplayDescriptor): boolean {

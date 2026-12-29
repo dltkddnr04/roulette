@@ -19,6 +19,21 @@ test('language selection preserves participant input and survives reload', async
   await expect(page.locator('html')).toHaveAttribute('lang', 'ko');
 });
 
+test('only a fresh example roster uses the preferred language', async ({ page }) => {
+  await page.goto('/join');
+  await page.locator('.language-picker select').selectOption('ja');
+  await page.goto('/');
+  const names = page.locator('#in_names');
+  await expect(names).toHaveValue('スイカ*2,キウイ*2,みかん*2');
+  await page.locator('.language-picker select').selectOption('en');
+  await expect(names).toHaveValue('スイカ*2,キウイ*2,みかん*2');
+  await page.evaluate(() => localStorage.setItem('mbr_names', 'A*3,B'));
+  await page.reload();
+  await expect(names).toHaveValue('A*3,B');
+  await page.goto('/?names=C,D');
+  await expect(names).toHaveValue('C\nD');
+});
+
 test('join page language changes preserve form values', async ({ page }) => {
   await page.goto('/join');
   await page.locator('#participant-room-code').fill('ABC123');
