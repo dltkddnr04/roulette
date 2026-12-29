@@ -4,188 +4,322 @@ const test = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
 const { fetch: workerFetch } = loadTypeScriptModule('src/worker.ts');
+const { PendingGrants } = loadTypeScriptModule('src/broadcast/server/authorization.ts');
+const { oauth } = loadTypeScriptModule('src/broadcast/server/routes.ts');
+const { chzzkSession } = loadTypeScriptModule('src/broadcast/server/chzzk.ts');
 const origin = 'https://roulette.example';
-const code = 'ABCDEFGHJK';
-const env = {
+const room = 'ABCDEFGHJK';
+const id = 'a'.repeat(32);
+const tab = 'b'.repeat(32);
+const settings = { id, chat: true, donation: true };
+const bindings = {
+  BROADCAST_ORIGIN: origin,
   TWITCH_CLIENT_ID: 'twitch-id',
   TWITCH_CLIENT_SECRET: 'twitch-secret',
   CHZZK_CLIENT_ID: 'chzzk-id',
   CHZZK_CLIENT_SECRET: 'chzzk-secret',
+};
+const legacyBindings = {
+  ...bindings,
   SOOP_CLIENT_ID: 'soop-id',
   SOOP_CLIENT_SECRET: 'soop-secret',
-  ROOMS: {
-    getByName(name) {
-      assert.equal(name, code);
-      return {
-        fetch: async (request) => {
-          assert.equal(new URL(request.url).pathname, '/internal/host');
-          return new Response(null, {
-            status: request.headers.get('authorization') === 'Bearer host-token' ? 204 : 403,
-          });
-        },
-      };
-    },
-  },
+  SOOP_BROWSER: {},
+  SOOP_BROWSER_ENABLED: 'true',
 };
 
-function post(provider, action, body, extra = {}, bindings = env) {
-  return workerFetch(
-    new Request(`${origin}/api/rooms/${code}/broadcast/${provider}/${action}`, {
-      method: 'POST',
-      headers: { origin, authorization: 'Bearer host-token', 'content-type': 'application/json', ...extra },
-      body: typeof body === 'string' ? body : JSON.stringify(body),
-    }),
-    bindings
-  );
+function fixture(t, config = bindings) {
+  const pending = new PendingGrants();
+  t.after(() => pending.clear());
+  const env = {
+    ...config,
+    ROOMS: {
+      getByName(name) {
+        return {
+          async fetch(req) {
+            if (name !== room) return new Response(null, { status: 403 });
+            const url = new URL(req.url);
+            const [, source, action] = /^\/internal\/broadcast\/(\w+)\/(\w+)$/.exec(url.pathname);
+            const data = await req.json();
+            if (action === 'authorize') {
+              if (req.headers.get('authorization') !== 'Bearer host-token' || req.headers.get('x-room-session') !== tab)
+                return new Response(null, { status: 403 });
+              assert.deepEqual(Object.keys(data).sort(), ['chat', 'donation', 'id']);
+              return pending.begin(oauth[source], env, name, url.origin, data);
+            }
+            assert.equal(action, 'callback');
+            const result = pending.receive(oauth[source], data, url.origin);
+            return Response.json(result ?? {}, { status: result ? 200 : 403 });
+          },
+        };
+      },
+    },
+  };
+  const post = (resource, body = settings, headers = {}, site = origin) =>
+    workerFetch(
+      new Request(`${site}/api/rooms/${room}/broadcast/${resource}`, {
+        method: 'POST',
+        headers: {
+          origin: site,
+          authorization: 'Bearer host-token',
+          'X-Room-Session': tab,
+          'content-type': 'application/json',
+          ...headers,
+        },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      }),
+      env
+    );
+  async function authorize(source, options = {}) {
+    const response = await post(`${source}/authorize`, { ...settings, ...options });
+    assert.equal(response.status, 200);
+    const cookie = response.headers.get('set-cookie');
+    const body = await response.json();
+    assert.deepEqual(Object.keys(body).sort(), ['state', 'url']);
+    assert.match(
+      cookie,
+      new RegExp(
+        `^mr_oauth_${source}=${room}\\.([\\w-]{43}); Path=/api/broadcast/${source}/callback; HttpOnly; SameSite=Lax; Max-Age=300; Secure$`
+      )
+    );
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.doesNotMatch(JSON.stringify(body), /secret|verifier/);
+    return { ...body, cookie: cookie.split(';')[0] };
+  }
+  async function callback(source, cookie, search) {
+    const response = await workerFetch(
+      new Request(`${origin}/api/broadcast/${source}/callback?${search}`, { headers: { cookie } }),
+      env
+    );
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(response.headers.get('content-security-policy'), /script-src 'nonce-/);
+    assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(response.headers.get('set-cookie'), /Max-Age=0/);
+    assert.doesNotMatch(html, /auth-code|secret|accessToken|refreshToken|bad-value|code_verifier/);
+    assert.match(html, /history\.replaceState/);
+    return /ticket:expected==="[\w-]{43}" \? "([\w-]{43})"/.exec(html)?.[1];
+  }
+  return { post, authorize, callback, pending };
 }
 
 function mockProvider(t, handler) {
-  const previous = global.fetch;
   const calls = [];
-  global.fetch = async (url, init) => {
+  t.mock.method(global, 'fetch', async (url, init) => {
     calls.push({ url, init });
     return handler(url, init);
-  };
-  t.after(() => {
-    global.fetch = previous;
   });
   return calls;
 }
 
-function json(body, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-}
-
-async function authorize(provider) {
-  const response = await post(provider, 'authorize', { chat: true, donation: true });
-  assert.equal(response.status, 200);
-  const cookie = response.headers.get('set-cookie');
-  const body = await response.json();
-  assert.match(cookie, new RegExp(`^mr_oauth_${provider}=`));
-  assert.match(cookie, /HttpOnly; SameSite=Lax; Max-Age=300; Secure/);
-  assert.match(cookie, new RegExp(`Path=/api/rooms/${code}/broadcast/${provider}/`));
-  return { ...body, cookie: cookie.split(';')[0] };
-}
-
-test('the app list reveals only ready providers and no secrets, and unregistered routes fail closed', async (t) => {
-  const network = mockProvider(t, () => json({}));
-  const list = async (bindings) => {
-    const response = await workerFetch(new Request(`${origin}/api/broadcast/platforms`), bindings);
+test('availability requires registered apps and the configured origin, and ignores legacy SOOP bindings', async (t) => {
+  const calls = mockProvider(t, () => Response.json({}));
+  const list = async (env, site = origin) => {
+    const response = await workerFetch(new Request(`${site}/api/broadcast/platforms`), env);
     assert.equal(response.headers.get('cache-control'), 'no-store');
     return response.json();
   };
-  const unconfigured = { ROOMS: env.ROOMS };
-  assert.deepEqual(await list(unconfigured), { available: ['toonation'] });
+  assert.deepEqual(await list({}), { available: ['toonation'] });
+  assert.deepEqual(await list(bindings, 'https://preview.example'), { available: ['toonation'] });
+  assert.deepEqual(await list(legacyBindings), { available: ['twitch', 'chzzk', 'toonation'] });
   assert.deepEqual(
-    await list({ ...unconfigured, TWITCH_CLIENT_ID: 'public', SOOP_CLIENT_ID: 'id', CHZZK_CLIENT_SECRET: 'secret' }),
+    await list({
+      ...bindings,
+      CHZZK_CLIENT_SECRET: undefined,
+      TWITCH_CLIENT_SECRET: undefined,
+    }),
     { available: ['twitch', 'toonation'] }
   );
-  assert.deepEqual(await list(env), { available: ['twitch', 'chzzk', 'soop', 'toonation'] });
-  for (const platform of ['twitch', 'chzzk', 'soop']) {
-    const response = await post(platform, 'authorize', { chat: true, donation: false }, {}, unconfigured);
+  assert.deepEqual(await list(bindings), { available: ['twitch', 'chzzk', 'toonation'] });
+  const { post } = fixture(t, { BROADCAST_ORIGIN: origin });
+  for (const provider of ['twitch', 'chzzk']) {
+    const response = await post(`${provider}/authorize`);
     assert.equal(response.status, 503);
     assert.deepEqual(await response.json(), { error: 'unconfigured' });
   }
-  assert.equal((await post('chzzk', 'session', { accessToken: 'empty' }, {}, unconfigured)).status, 503);
-  assert.equal((await post('toonation', 'listen', { url: 'https://example.org/not-allowed' })).status, 400);
-  assert.equal(
-    (
-      await post(
-        'toonation',
-        'listen',
-        { url: 'https://toon.at/widget/alertbox/sample' },
-        { authorization: 'Bearer guest' }
-      )
-    ).status,
-    403
-  );
-  assert.equal(network.length, 0);
+  assert.equal(calls.length, 0);
 });
 
-test('each account link uses the selected permissions, registered redirect convention and platform endpoint', async () => {
-  for (const [provider, options, domain, scope] of [
-    ['twitch', { chat: true, donation: false }, 'id.twitch.tv', 'user:read:chat'],
-    ['twitch', { chat: false, donation: true }, 'id.twitch.tv', 'bits:read'],
-    ['soop', { chat: true, donation: true }, 'openapi.sooplive.com', 'broad_access_chatinfo'],
-    ['chzzk', { chat: true, donation: true }, 'chzzk.naver.com', null],
-  ]) {
-    const { url, state } = await (await post(provider, 'authorize', options)).json();
-    const target = new URL(url);
-    assert.equal(target.protocol, 'https:');
-    assert.equal(target.host, domain);
-    assert.equal(target.searchParams.get('scope'), scope);
-    assert.doesNotMatch(url, /secret|verifier/);
-    if (provider === 'soop') {
-      assert.equal(target.searchParams.has('state'), false);
-    } else {
-      assert.equal(target.searchParams.get('state'), state);
-      assert.equal(
-        target.searchParams.get(provider === 'twitch' ? 'redirect_uri' : 'redirectUri'),
-        `${origin}/api/broadcast/${provider}/callback`
-      );
+test('legacy SOOP credentials cannot enable authorization or callbacks', async (t) => {
+  const calls = mockProvider(t, () => Response.json({}));
+  const { post } = fixture(t, legacyBindings);
+  assert.equal((await post('soop/authorize')).status, 404);
+  const response = await workerFetch(
+    new Request(`${origin}/api/broadcast/soop/callback?code=legacy&state=legacy`, {
+      headers: { cookie: `mr_oauth_soop=${room}.${'z'.repeat(43)}` },
+    }),
+    legacyBindings
+  );
+  assert.equal(response.status, 404);
+  assert.equal(calls.length, 0);
+});
+
+test('both OAuth providers require the matching state', async (t) => {
+  const { authorize, callback } = fixture(t);
+  for (const provider of ['twitch', 'chzzk']) {
+    for (const state of [undefined, 'wrong']) {
+      const auth = await authorize(provider);
+      const query = new URLSearchParams({ code: 'auth-code', ...(state && { state }) });
+      assert.equal(await callback(provider, auth.cookie, query), undefined);
     }
   }
 });
 
-test('requires same origin, JSON and a valid room host before contacting providers', async (t) => {
-  const calls = mockProvider(t, () => {
-    throw new Error('Unexpected provider call');
-  });
+test('public token, subscription and relay endpoints are closed even for the host', async (t) => {
+  const { post } = fixture(t);
+  const calls = mockProvider(t, () => Response.json({}));
+  for (const path of [
+    'twitch/exchange',
+    'twitch/refresh',
+    'chzzk/session',
+    'chzzk/subscribe',
+    'soop/refresh',
+    'toonation/listen',
+    'toonation/authorize',
+    'constructor/authorize',
+  ]) {
+    assert.equal(
+      (await post(path, { accessToken: 'example', url: 'https://toon.at/widget/alertbox/example' })).status,
+      404
+    );
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('authorization requires bounded JSON, valid scopes, the trusted site and the active host tab', async (t) => {
+  const { post } = fixture(t);
+  const path = 'twitch/authorize';
   for (const headers of [
-    { origin: 'https://evil.example' },
+    { origin: 'https://other.example' },
     { origin: 'null' },
     { authorization: 'Bearer visitor' },
     { authorization: 'Basic abc' },
+    { 'x-room-session': 'f'.repeat(32) },
+    { 'x-room-session': '' },
     { 'content-type': 'text/plain' },
+  ])
+    assert.equal((await post(path, settings, headers)).status, 403);
+  for (const value of [
+    '{',
+    'x'.repeat(2049),
+    { ...settings, chat: false, donation: false },
+    { ...settings, id: 'bad' },
   ]) {
-    assert.equal((await post('twitch', 'authorize', { chat: true, donation: false }, headers)).status, 403);
+    assert.equal((await post(path, value)).status, 400);
   }
-  assert.equal((await post('twitch', 'authorize', '{')).status, 400);
-  assert.equal((await post('twitch', 'authorize', 'x'.repeat(17000))).status, 400);
-  assert.equal((await post('twitch', 'authorize', { chat: false, donation: false })).status, 400);
-  assert.equal(calls.length, 0);
+  assert.equal((await post(path, settings, {}, 'https://preview.example')).status, 403);
+  assert.equal((await post(path, { ...settings, clientId: 'ignored', redirect: 'https://other.example' })).status, 200);
 });
 
-test('binds OAuth state to a separate provider cookie and ignores invalid states', async (t) => {
-  const calls = mockProvider(t, () => json({ access_token: 'access' }));
-  const twitch = await authorize('twitch');
-  const chzzk = await authorize('chzzk');
-  assert.notEqual(twitch.state, chzzk.state);
-  for (const [state, cookie] of [
-    ['wrong', twitch.cookie],
-    [twitch.state, chzzk.cookie],
-    [twitch.state, ''],
+test('OAuth links request only the selected permissions and use fixed provider and callback URLs', async (t) => {
+  const { authorize } = fixture(t);
+  for (const [provider, options, domain, scope] of [
+    ['twitch', { donation: false }, 'id.twitch.tv', 'user:read:chat'],
+    ['twitch', { chat: false }, 'id.twitch.tv', 'bits:read'],
+    ['chzzk', {}, 'chzzk.naver.com', null],
   ]) {
-    assert.equal((await post('twitch', 'exchange', { code: 'code', state }, { cookie })).status, 400);
+    const { url, state } = await authorize(provider, options);
+    const target = new URL(url);
+    assert.equal(target.protocol, 'https:');
+    assert.equal(target.host, domain);
+    assert.equal(target.searchParams.get('scope'), scope);
+    assert.equal(target.searchParams.get('state'), state);
+    assert.equal(
+      target.searchParams.get(provider === 'twitch' ? 'redirect_uri' : 'redirectUri'),
+      `${origin}/api/broadcast/${provider}/callback`
+    );
   }
-  assert.equal(calls.length, 0);
-  const target = new URL(twitch.url);
-  assert.equal(target.searchParams.get('scope'), 'user:read:chat bits:read');
-  const verifier = twitch.cookie.split('.')[1];
-  assert.equal(target.searchParams.get('code_challenge'), createHash('sha256').update(verifier).digest('base64url'));
 });
 
-test('exchanges and refreshes each OAuth provider with the expected request format', async (t) => {
+test('callback binds room, cookie, state, provider, link and scopes to a single-use server grant', async (t) => {
+  const { authorize, callback, pending } = fixture(t);
+  const { cookie, state, url } = await authorize('twitch');
+  const other = await authorize('chzzk');
+  const query = `code=auth-code&state=${state}`;
+  for (const wrong of [
+    '',
+    other.cookie,
+    cookie.replace(room, 'AAAAAAAABB'),
+    `${cookie}.extra`,
+    `${cookie.split('.')[0]}.${'z'.repeat(43)}`,
+  ]) {
+    assert.equal(await callback('twitch', wrong, query), undefined);
+  }
+  assert.equal(
+    pending.receive(oauth.twitch, { proof: cookie.split('.')[1], state, code: 'auth-code' }, 'https://other.example'),
+    null
+  );
+  const ticket = await callback('twitch', cookie, query);
+  assert.ok(ticket);
+  assert.equal(await callback('twitch', cookie, query), undefined);
+  assert.equal(pending.take('chzzk', id, ticket, true, true), null);
+  assert.equal(pending.take('twitch', tab, ticket, true, true), null);
+  assert.equal(pending.take('twitch', id, ticket, false, true), null);
+  assert.equal(pending.take('twitch', id, state, true, true), null);
+  const grant = pending.take('twitch', id, ticket, true, true);
+  assert.equal(grant.code, 'auth-code');
+  assert.equal(grant.state, state);
+  assert.ok(!cookie.includes(grant.verifier));
+  assert.equal(
+    new URL(url).searchParams.get('code_challenge'),
+    createHash('sha256').update(grant.verifier).digest('base64url')
+  );
+  assert.equal(pending.take('twitch', id, ticket, true, true), null);
+});
+
+test('invalid and duplicate callback parameters, cancellation, replacement and expiry fail closed', async (t) => {
+  const { authorize, callback, pending } = fixture(t);
+  for (const bad of [
+    'state=bad-value',
+    'state=bad-value&state=bad-value',
+    'error=access_denied',
+    'code=bad-value',
+    '',
+  ]) {
+    const { cookie, state } = await authorize('twitch');
+    const value = bad.startsWith('state=') || !bad ? bad : `state=${state}&${bad}`;
+    assert.equal(await callback('twitch', cookie, `code=auth-code&${value}`), undefined);
+    assert.equal(await callback('twitch', cookie, `code=auth-code&state=${state}`), undefined);
+  }
+  const old = await authorize('chzzk');
+  const next = await authorize('chzzk');
+  const query = (state) => `code=auth-code&state=${state}`;
+  assert.equal(await callback('chzzk', old.cookie, query(old.state)), undefined);
+  pending.cancel('chzzk', id);
+  assert.equal(await callback('chzzk', next.cookie, query(next.state)), undefined);
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const start = await authorize('chzzk');
+  now += 300001;
+  assert.equal(await callback('chzzk', start.cookie, query(start.state)), undefined);
+  const valid = await authorize('chzzk');
+  const ticket = await callback('chzzk', valid.cookie, query(valid.state));
+  assert.ok(ticket);
+  now += 30001;
+  assert.equal(pending.take('chzzk', id, ticket, true, true), null);
+});
+
+test('server exchanges and refreshes each grant without a public token response', async (t) => {
+  const { authorize, callback, pending } = fixture(t);
   const calls = mockProvider(t, (url) =>
     url.includes('chzzk')
-      ? json({ code: 200, content: { accessToken: 'access', refreshToken: 'renew', expiresIn: 3600 } })
-      : json({ access_token: 'access', refresh_token: 'renew', expires_in: 3600 })
+      ? Response.json({ code: 200, content: { accessToken: 'access', refreshToken: 'renew', expiresIn: 3600 } })
+      : Response.json({ access_token: 'access', refresh_token: 'renew', expires_in: 3600 })
   );
-  for (const provider of ['twitch', 'chzzk', 'soop']) {
+  for (const provider of ['twitch', 'chzzk']) {
     const auth = await authorize(provider);
-    const response = await post(
-      provider,
-      'exchange',
-      { code: 'auth-code', state: auth.state },
-      { cookie: auth.cookie }
-    );
-    assert.equal(response.status, 200);
-    const result = await response.json();
-    assert.equal(result.accessToken, 'access');
-    assert.equal(result.refreshToken, 'renew');
-    assert.equal(result.expiresIn, 3600);
-    assert.match(response.headers.get('set-cookie'), /Max-Age=0/);
-    assert.doesNotMatch(JSON.stringify(result), /(?:twitch|chzzk|soop)-secret/);
+    const ticket = await callback(provider, auth.cookie, `code=auth-code&state=${auth.state}`);
+    assert.ok(ticket);
+    const grant = pending.take(provider, id, ticket, true, true);
+    const signal = new AbortController().signal;
+    const result = await oauth[provider].exchange(bindings, grant, signal);
+    assert.deepEqual(result, {
+      clientId: `${provider}-id`,
+      accessToken: 'access',
+      refreshToken: 'renew',
+      expiresIn: 3600,
+    });
     const exchange = calls.at(-1);
     assert.equal(exchange.init.redirect, 'error');
     if (provider === 'chzzk') {
@@ -205,8 +339,7 @@ test('exchanges and refreshes each OAuth provider with the expected request form
       assert.equal(form.get('redirect_uri'), `${origin}/api/broadcast/${provider}/callback`);
       assert.equal(form.has('code_verifier'), provider === 'twitch');
     }
-    const refresh = await post(provider, 'refresh', { refreshToken: 'renew' });
-    assert.equal(refresh.status, 200);
+    await oauth[provider].exchange(bindings, { refreshToken: result.refreshToken }, signal);
     const renewal = calls.at(-1);
     if (provider === 'chzzk') {
       assert.equal(JSON.parse(renewal.init.body).grantType, 'refresh_token');
@@ -215,34 +348,21 @@ test('exchanges and refreshes each OAuth provider with the expected request form
       assert.equal(new URLSearchParams(renewal.init.body).get('refresh_token'), 'renew');
     }
   }
-  assert.equal(calls.length, 6);
+  assert.equal(calls.length, 4);
 });
 
-test('callback does not reflect query secrets and restricts script execution', async () => {
-  for (const provider of ['twitch', 'chzzk', 'soop']) {
-    const response = await workerFetch(
-      new Request(`${origin}/api/broadcast/${provider}/callback?code=%3Cscript%3Esecret&state=%22evil`),
-      env
-    );
-    const html = await response.text();
-    assert.equal(response.status, 200);
-    assert.doesNotMatch(html, /secret|evil/);
-    assert.match(response.headers.get('content-security-policy'), /script-src 'nonce-/);
-    assert.equal(response.headers.get('cache-control'), 'no-store');
-    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
-  }
-});
-
-test('CHZZK session and subscriptions use bearer tokens and encoded session keys', async (t) => {
+test('CHZZK server subscriptions encode session keys and reject invalid headers or events', async (t) => {
   const calls = mockProvider(t, (url) =>
     url.endsWith('/auth')
-      ? json({ url: 'https://ssio08.nchat.naver.com?auth=secret' })
+      ? Response.json({ url: 'https://ssio08.nchat.naver.com?auth=secret' })
       : new Response(null, { status: 204 })
   );
-  const session = await post('chzzk', 'session', { accessToken: 'user-token' });
+  const request = (action, data) =>
+    chzzkSession(action, { accessToken: 'user-token', ...data }, new AbortController().signal);
+  const session = await request('session');
   assert.deepEqual(await session.json(), { url: 'https://ssio08.nchat.naver.com?auth=secret' });
   for (const event of ['chat', 'donation']) {
-    const response = await post('chzzk', 'subscribe', { accessToken: 'user-token', sessionKey: 'key+value', event });
+    const response = await request('subscribe', { sessionKey: 'key+value', event });
     assert.equal(response.status, 204);
     const { url, init } = calls.at(-1);
     assert.equal(new URL(url).pathname, `/open/v1/sessions/events/subscribe/${event}`);
@@ -252,27 +372,33 @@ test('CHZZK session and subscriptions use bearer tokens and encoded session keys
   }
   assert.equal(calls[0].init.method, 'GET');
   assert.equal(
-    (await post('chzzk', 'subscribe', { accessToken: 'bad\nheader', sessionKey: 'key', event: 'chat' })).status,
+    (await request('subscribe', { accessToken: 'bad\nheader', sessionKey: 'key', event: 'chat' })).status,
     400
   );
-  assert.equal(
-    (await post('chzzk', 'subscribe', { accessToken: 'token', sessionKey: 'key', event: 'other' })).status,
-    400
-  );
+  assert.equal((await request('subscribe', { sessionKey: 'key', event: 'other' })).status, 400);
   assert.equal(calls.length, 3);
 });
 
-test('provider failures do not expose raw bodies or credentials', async (t) => {
-  let attempts = 0;
-  const calls = mockProvider(t, () => {
-    if (++attempts === 2) throw new Error('secret upstream detail');
-    return json({ error: 'secret upstream detail' }, 401);
-  });
-  const response = await post('chzzk', 'session', { accessToken: 'secret-token' });
+test('provider error responses are reduced to known error codes', async (t) => {
+  mockProvider(t, () => Response.json({ error: 'secret upstream detail' }, { status: 401 }));
+  const signal = new AbortController().signal;
+  await assert.rejects(oauth.twitch.exchange(bindings, { refreshToken: 'sensitive' }, signal), { message: 'auth' });
+  const response = await chzzkSession('session', { accessToken: 'sensitive' }, signal);
   assert.equal(response.status, 401);
   assert.deepEqual(await response.json(), { error: 'auth' });
-  const network = await post('chzzk', 'session', { accessToken: 'secret-token' });
-  assert.equal(network.status, 502);
-  assert.deepEqual(await network.json(), { error: 'network' });
-  assert.equal(calls.length, 2);
+});
+
+test('browser room creation and socket upgrades reject foreign origins before accessing a room', async () => {
+  for (const other of ['https://other.example', 'null']) {
+    for (const [pathname, method] of [
+      ['/api/rooms', 'POST'],
+      [`/api/rooms/${room}/ws`, 'GET'],
+    ]) {
+      const response = await workerFetch(
+        new Request(origin + pathname, { method, headers: { origin: other, upgrade: 'websocket' } }),
+        {}
+      );
+      assert.equal(response.status, 403);
+    }
+  }
 });

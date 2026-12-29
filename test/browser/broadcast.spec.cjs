@@ -1,4 +1,5 @@
 const { test, expect } = require('@playwright/test');
+const events = require('../worker/frames.cjs');
 
 async function createHost(page) {
   await page.goto('/');
@@ -12,74 +13,43 @@ async function createHost(page) {
 }
 
 // Real host, room WebSocket, Worker authorize route, redirect page and replay.
-// Only the external providers and code-to-token exchange are simulated.
+// Only the external consent pages are intercepted in the user browser.
 async function fakeLogins(context, baseURL) {
-  const clients = { 'id.twitch.tv': 'twitch', 'chzzk.naver.com': 'chzzk', 'openapi.sooplive.com': 'soop' };
-  const exchanges = [];
+  const clients = { 'id.twitch.tv': 'twitch', 'chzzk.naver.com': 'chzzk' };
+
   await context.route(
-    /^https:\/\/(id\.twitch\.tv\/oauth2\/authorize|chzzk\.naver\.com\/account-interlock|openapi\.sooplive\.com\/auth\/code)\?/,
+    /^https:\/\/(id\.twitch\.tv\/oauth2\/authorize|chzzk\.naver\.com\/account-interlock)\?/,
     (route) => {
       const url = new URL(route.request().url());
       const provider = clients[url.host];
       const callback = new URL(`/api/broadcast/${provider}/callback`, baseURL);
       callback.searchParams.set('code', `${provider}-code`);
-      if (provider !== 'soop') callback.searchParams.set('state', url.searchParams.get('state'));
+      callback.searchParams.set('state', url.searchParams.get('state'));
       return route.fulfill({
         contentType: 'text/html',
         body: `<script>location.replace(${JSON.stringify(callback.href)})</script>`,
       });
     }
   );
-  await context.route('**/broadcast/*/exchange', (route) => {
-    const request = route.request();
-    const provider = request.url().split('/').at(-2);
-    const { code, state } = request.postDataJSON();
-    exchanges.push([provider, code, !!state]);
-    return route.fulfill({ json: { clientId: `${provider}Example`, accessToken: `test-access-${provider}` } });
-  });
-  return exchanges;
 }
 
-async function addOverlay(page) {
-  await page.addInitScript(() => {
-    const fetch = window.fetch;
-    window.fetch = async (url, init) => {
-      if (!String(url).endsWith('/broadcast/toonation/listen')) return fetch(url, init);
-      if (!init.headers.Authorization || JSON.parse(init.body).url !== 'https://toon.at/widget/alertbox/fixture-key')
-        return new Response(null, { status: 403 });
-      return new Response(
-        new ReadableStream({
-          start(controller) {
-            const encoder = new TextEncoder();
-            window.alertFrame = (event) => controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
-            window.alertFrame({ type: 'ready' });
-          },
-          cancel() {
-            window.alertFrame = null;
-          },
-        })
-      );
-    };
-  });
+async function provider(page, source, frames) {
+  const response = await page.request.post('/api/__fixture__/events', { data: source ? { source, frames } : {} });
+  expect(response.ok()).toBe(true);
+  if (!source) return response.json();
 }
 
 async function link(page, provider) {
   const dialog = page.locator('dialog.broadcast');
   await dialog.locator(`[data-provider=${provider}]`).click();
   await dialog.locator('.broadcast-gifts input[type=checkbox]').check();
-  if (provider === 'toonation')
-    await dialog.locator('input[type=password]').fill('https://toon.at/widget/alertbox/fixture-key');
+  if (provider === 'toonation') await dialog.locator('input[type=password]').fill(events.overlay);
   await dialog.locator('.broadcast-connect').click();
   await expect(dialog.locator('output')).toHaveText('연결됨');
 }
 
 async function gift(page, id, name, amount) {
-  await page.evaluate(
-    ({ id, name, amount }) => {
-      window.alertFrame({ type: 'donation', userId: `private-${name}`, eventId: id, displayName: name, amount });
-    },
-    { id, name, amount }
-  );
+  await provider(page, 'toonation', [events.gift(id, name, amount)]);
 }
 
 async function delayPreparation(page) {
@@ -98,123 +68,96 @@ async function delayPreparation(page) {
   await page.waitForFunction(() => typeof window.continuePreparation === 'function');
 }
 
+test('the three platforms fit on one row on narrow screens in every language', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 });
+  await createHost(page);
+  for (const lang of ['ko', 'en', 'ja']) {
+    await page.locator('.language-picker select').selectOption(lang);
+    await expect(page.locator('html')).toHaveAttribute('lang', lang);
+    await page.locator('.broadcast-open').click();
+    const sources = page.locator('dialog.broadcast .broadcast-sources button');
+    await expect(sources).toHaveCount(3);
+    const layout = await sources.evaluateAll((buttons) =>
+      buttons.map((button) => {
+        const box = button.getBoundingClientRect();
+        const dot = button.querySelector('.source-dot').getBoundingClientRect();
+        return {
+          top: box.top,
+          fits: button.scrollWidth <= button.clientWidth + 1,
+          singleLine: Math.abs(dot.top + dot.height / 2 - (box.top + box.height / 2)) < 5,
+        };
+      })
+    );
+    for (const geometry of layout) expect(geometry, lang).toEqual({ top: layout[0].top, fits: true, singleLine: true });
+    await page.locator('.broadcast-x').click();
+  }
+  await page.locator('#chkSharedRoom').click();
+});
+
 test('account logins and an alert URL feed one multiplayer roster without leaking credentials', async ({
   context,
   page,
   baseURL,
 }) => {
-  const exchanges = await fakeLogins(context, baseURL);
-  await addOverlay(page);
+  await fakeLogins(context, baseURL);
   const errors = [];
+  const sockets = [];
+  const sent = [];
+  const received = [];
+  const requests = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  let twitch, chzzk;
-  await page.route('https://id.twitch.tv/oauth2/validate', (route) =>
-    route.fulfill({
-      json: {
-        client_id: 'twitchExample',
-        user_id: '230',
-        expires_in: 3600,
-        scopes: ['user:read:chat', 'bits:read'],
-      },
-    })
-  );
-  await page.route('https://api.twitch.tv/helix/eventsub/subscriptions', (route) =>
-    route.fulfill({ status: 202, json: { data: [] } })
-  );
-  await page.routeWebSocket('wss://eventsub.wss.twitch.tv/ws', (socket) => {
-    twitch = socket;
-    socket.send(
-      JSON.stringify({
-        metadata: { message_type: 'session_welcome' },
-        payload: { session: { id: 'session-1', keepalive_timeout_seconds: 120 } },
-      })
-    );
+  page.on('request', (req) => requests.push(req.url()));
+  page.on('websocket', (socket) => {
+    sockets.push(socket.url());
+    socket.on('framesent', (ev) => sent.push(ev.payload));
+    socket.on('framereceived', (ev) => received.push(ev.payload));
   });
-  await page.route('**/broadcast/chzzk/session', (route) =>
-    route.fulfill({ json: { url: 'https://ssio08.nchat.naver.com:443?auth=mock' } })
-  );
-  const packet = (name, data) => `42${JSON.stringify([name, JSON.stringify(data)])}`;
-  await page.routeWebSocket('wss://ssio08.nchat.naver.com/**', (socket) => {
-    chzzk = socket;
-    chzzk.send(`0${JSON.stringify({ sid: 's-2', pingInterval: 30000, pingTimeout: 25000 })}`);
-    chzzk.send('40');
-    chzzk.send(packet('SYSTEM', { type: 'connected', data: { sessionKey: 'example' } }));
-    chzzk.onMessage((text) => {
-      if (text === '2') chzzk.send('3');
-    });
-  });
-  await page.route('**/broadcast/chzzk/subscribe', (route) => {
-    const eventType = route.request().postDataJSON().event.toUpperCase();
-    chzzk.send(packet('SYSTEM', { type: 'subscribed', data: { eventType, channelId: 'owner' } }));
-    return route.fulfill({ status: 204 });
-  });
-  await page.route('https://static.sooplive.com/build/chat-sdk/sooplive-chat-sdk.js', (route) =>
-    route.fulfill({
-      contentType: 'application/javascript',
-      body: `window.SOOP={ChatSDK:class {
-      setAuth(token){if(token!=='test-access-soop') throw Error('bad token');}
-      handleError(){} handleChatClosed(){} handleMessageReceived(handler){this.emit=handler;}
-      connect(){this.emit('LOGIN',{});this.emit('MESSAGE',{userId:'s1',userNickname:'Sun',message:'!join'});
-        this.emit('BALLOON_GIFTED',{userId:'s1',userNickname:'Sun',count:20});}
-    }};`,
-    })
-  );
-  const frames = [];
-  page.on('websocket', (ws) => {
-    if (ws.url().includes('/api/rooms/')) ws.on('framesent', (e) => frames.push(e.payload));
-  });
-  await createHost(page);
+  const code = await createHost(page);
+  const baseline = await provider(page);
   await page.locator('.broadcast-open').click();
-  for (const id of ['twitch', 'chzzk', 'soop', 'toonation']) await link(page, id);
-  expect(exchanges).toEqual(['twitch', 'chzzk', 'soop'].map((id) => [id, `${id}-code`, true]));
+  const sources = page.locator('dialog.broadcast .broadcast-sources button');
+  expect(await sources.evaluateAll((buttons) => buttons.map((b) => b.dataset.provider))).toEqual([
+    'twitch',
+    'chzzk',
+    'toonation',
+  ]);
+  await expect(page.locator('dialog.broadcast')).not.toContainText(/SOOP|아프리카|별풍선|Browser Run/i);
+  for (const id of ['twitch', 'chzzk', 'toonation']) await link(page, id);
+  await expect(page.locator('dialog.broadcast input[type=password]')).toHaveCount(0);
+  const linked = await provider(page);
+  expect(linked.active).toEqual(['chzzk', 'toonation', 'twitch']);
+  expect(linked.exchanges - baseline.exchanges).toBe(2);
   await page.locator('.broadcast-x').click();
   await page.locator('#settings-tabs-tab-general').click();
-  function send(type, msg, event) {
-    const condition = { user_id: '230', broadcaster_user_id: '230' };
-    twitch.send(
-      JSON.stringify({
-        metadata: { message_type: 'notification', message_id: msg },
-        payload: { subscription: { type, version: '1', condition }, event: { broadcaster_user_id: '230', ...event } },
-      })
-    );
-  }
-  send('channel.chat.message', 'm1', {
-    message_id: 't-chat',
-    chatter_user_id: 'acct',
-    chatter_user_name: 'June',
-    message: { text: '!참가' },
-  });
-  send('channel.chat.message', 'm2', {
-    message_id: 't-ignore',
-    chatter_user_id: 'ignore',
-    chatter_user_name: 'Ignore',
-    message: { text: '!참가 다른사람' },
-  });
-  const cheer = { is_anonymous: false, user_id: 'acct', user_name: 'June', bits: 300 };
-  send('channel.cheer', 't-gift', cheer);
-  send('channel.cheer', 't-gift', cheer);
-  chzzk.send(
-    packet('CHAT', { channelId: 'owner', senderChannelId: 'c-id', profile: { nickname: 'June' }, content: '/join' })
-  );
-  chzzk.send(
-    packet('DONATION', { channelId: 'owner', donatorChannelId: 'c-id', donatorNickname: 'June', payAmount: '2200' })
-  );
+  await provider(page, 'twitch', events.twitch);
+  await provider(page, 'chzzk', events.chzzk);
   await gift(page, 'private-1', 'Moon', 4200);
   await gift(page, 'private-1', 'Moon', 4200);
-  await expect.poll(() => page.evaluate(() => roulette.getCount())).toBe(14);
+  await expect.poll(() => page.evaluate(() => roulette.getCount())).toBe(11);
   const names = (await page.locator('#in_names').inputValue()).split('\n');
   expect(names).toContain('Moon*4');
-  expect(names).toContain('Sun*3');
   expect(names.filter((name) => name.startsWith('June'))).toHaveLength(2);
-  expect(names).toHaveLength(4);
-  expect(frames.join('')).toContain('host.entries');
-  expect(frames.join('')).not.toMatch(/test-access|fixture-key|private-|!참가|"amount"|t-gift|Bearer/);
+  expect(names).toHaveLength(3);
+  expect(sockets).toEqual([`${baseURL.replace('http', 'ws')}/api/rooms/${code}/ws`]);
+  expect(requests.join(' ')).not.toMatch(
+    /\/broadcast\/\w+\/(exchange|refresh|listen|session|subscribe)|twitch\.tv|sooplive\.com|nchat\.naver\.com|toon\.at/
+  );
+  const controls = sent
+    .map((frame) => JSON.parse(frame))
+    .filter((m) => m.type === 'host.broadcast' && m.action === 'start');
+  expect(controls).toHaveLength(3);
+  expect(controls.filter((m) => m.overlay === events.overlay)).toHaveLength(1);
+  expect(controls.filter((m) => m.ticket?.length === 43)).toHaveLength(2);
+  expect(sent.join('')).not.toMatch(/host\.entries|test-access|test-refresh|private-|"amount"|MockSecret|[a-z]+-code"/);
+  expect(received.join('')).not.toMatch(
+    /test-access|test-refresh|fixture-key|private-|!참가|"amount"|Bearer|MockSecret|"ticket"/
+  );
   const saved = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
-  expect(saved).not.toMatch(/test-access|fixture-key|private-|!참가|"amount"|t-gift|Bearer/);
+  expect(saved).not.toMatch(/test-access|test-refresh|fixture-key|private-|!참가|"amount"|Bearer|MockSecret|"ticket"/);
   await page.locator('#settings-tabs-tab-sharing').click();
-  await expect(page.locator('.broadcast-count')).toHaveText('4');
+  await expect(page.locator('.broadcast-count')).toHaveText('3');
   await page.locator('#chkSharedRoom').click();
-  await page.waitForFunction(() => window.alertFrame === null);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
   expect(errors).toEqual([]);
 });
 
@@ -223,7 +166,6 @@ test('a blocked, mismatched or cancelled OAuth login never exchanges a code or s
   context,
   baseURL,
 }) => {
-  let accepted = 0;
   let waiting = false;
   await context.route('https://id.twitch.tv/oauth2/authorize**', (route) => {
     if (waiting) return route.fulfill({ contentType: 'text/html', body: 'Waiting for user' });
@@ -233,10 +175,7 @@ test('a blocked, mismatched or cancelled OAuth login never exchanges a code or s
       body: `<script>location.replace(${JSON.stringify(url.href)})</script>`,
     });
   });
-  await context.route('**/broadcast/twitch/exchange', (route) => {
-    accepted++;
-    return route.fulfill({ status: 403 });
-  });
+  const baseline = await provider(page);
   await createHost(page);
   await page.locator('.broadcast-open').click();
   const dialog = page.locator('dialog.broadcast');
@@ -259,16 +198,55 @@ test('a blocked, mismatched or cancelled OAuth login never exchanges a code or s
   await dialog.locator('.broadcast-stop').click();
   await expect.poll(() => login.isClosed()).toBe(true);
   await expect(dialog.locator('output')).toHaveText('연결 안 됨');
-  expect(accepted).toBe(0);
+  expect((await provider(page)).exchanges).toBe(baseline.exchanges);
   await dialog.locator('.broadcast-x').click();
   await expect(page.locator('#round-entry-policy')).toBeEnabled();
+});
+
+test('concurrent tabs cannot overwrite the same provider cookie, and cancel releases the login', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  const other = await context.newPage();
+  await createHost(page);
+  await createHost(other);
+  await page.locator('.broadcast-open').click();
+  await other.locator('.broadcast-open').click();
+  let wait = true;
+  let consents = 0;
+  await context.route('https://id.twitch.tv/oauth2/authorize**', (route) => {
+    consents++;
+    if (wait) return route.fulfill({ contentType: 'text/html', body: 'Pending consent' });
+    const target = new URL('/api/broadcast/twitch/callback', baseURL);
+    target.searchParams.set('state', new URL(route.request().url()).searchParams.get('state'));
+    target.searchParams.set('code', 'twitch-code');
+    return route.fulfill({
+      contentType: 'text/html',
+      body: `<script>location.replace(${JSON.stringify(target.href)})</script>`,
+    });
+  });
+  const popup = page.waitForEvent('popup');
+  await page.locator('.broadcast-connect').click();
+  const pending = await popup;
+  await expect(pending.locator('body')).toContainText('Pending consent');
+  await other.locator('.broadcast-connect').click();
+  await expect(other.locator('.broadcast-connection output')).toContainText('다른 탭');
+  expect(consents).toBe(1);
+  await page.locator('.broadcast-stop').click();
+  await expect.poll(() => pending.isClosed()).toBe(true);
+  wait = false;
+  await other.locator('.broadcast-connect').click();
+  await expect(other.locator('.broadcast-connection output')).toHaveText('연결됨');
+  expect(consents).toBe(2);
+  await other.locator('.broadcast-stop').click();
+  await expect.poll(async () => (await provider(other)).active.includes('twitch')).toBe(false);
 });
 
 test('pause closes QR and donation entries for this race, then automatically accepts both again', async ({
   page,
   context,
 }) => {
-  await addOverlay(page);
   const code = await createHost(page);
   await page.locator('#round-entry-policy').selectOption('pause');
   await expect(page.locator('.settings-sharing-help').first()).toContainText('종료');
@@ -307,7 +285,6 @@ test('the next-round option freezes the current replay and accepts new QR viewer
   page,
   context,
 }) => {
-  await addOverlay(page);
   const code = await createHost(page);
   await expect(page.locator('#round-entry-policy')).toHaveValue('next');
   await page.locator('.broadcast-open').click();
@@ -345,7 +322,6 @@ test('missing app keys leave the overlay usable, and clearing stream entries pre
   page,
   context,
 }) => {
-  await addOverlay(page);
   await page.route('**/api/broadcast/platforms', (route) => route.fulfill({ json: { available: ['toonation'] } }));
   const code = await createHost(page);
   const guest = await context.newPage();
@@ -355,7 +331,7 @@ test('missing app keys leave the overlay usable, and clearing stream entries pre
   await expect(page.locator('#in_names')).toHaveValue('QR');
   await page.locator('.broadcast-open').click();
   const dialog = page.locator('dialog.broadcast');
-  for (const id of ['twitch', 'chzzk', 'soop']) {
+  for (const id of ['twitch', 'chzzk']) {
     await dialog.locator(`[data-provider=${id}]`).click();
     await expect(dialog.locator('.broadcast-connect')).toBeDisabled();
     await expect(dialog.locator('output')).toHaveText('방송 앱 설정 필요');
@@ -373,13 +349,12 @@ test('missing app keys leave the overlay usable, and clearing stream entries pre
   await gift(page, 'fresh', 'After', 1900);
   await expect(page.locator('#in_names')).toHaveValue('QR\nAfter');
   await dialog.locator('.broadcast-stop').click();
-  await page.waitForFunction(() => window.alertFrame === null);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
 });
 
 test('editing a live donation unit keeps the previous rule until commit and never disconnects on Enter', async ({
   page,
 }) => {
-  await addOverlay(page);
   await createHost(page);
   await page.locator('.broadcast-open').click();
   await link(page, 'toonation');

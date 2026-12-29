@@ -1,17 +1,6 @@
-import type { BroadcastEvent } from '../types';
-import type { PlatformService } from './authorization';
-import { boundedText, field, object, reply } from './http';
-
-interface OverlaySocket extends WebSocket {
-  accept(): void;
-}
-
-export const toonation: PlatformService = {
-  registered: () => true,
-  async handle(request, _env, action, data) {
-    return action === 'listen' ? openOverlay(data.url, request.signal) : reply(404);
-  },
-};
+import { boundedText, field, object } from './http';
+import { closeSocket, listenSocket, upgradeSocket, type WorkerSocket } from './socket';
+import type { BroadcastConnection, BroadcastEvent } from './types';
 
 // Interoperability with the integrated alert box, not a public webhook API.
 // Keep both destinations fixed. A supplied URL must never become an arbitrary
@@ -63,124 +52,115 @@ export function parseAlert(frame: unknown): BroadcastEvent | null {
   return { type: 'donation', eventId, userId, displayName: name.trim(), amount };
 }
 
-/** A cancellable, single-host NDJSON response. No room snapshots or alert text. */
-export function overlayEvents(socket: OverlaySocket, signal: AbortSignal): Response {
-  const encoder = new TextEncoder();
-  let stop: () => void = () => {};
-  const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      let done = false;
-      let lastReply = Date.now();
-      const write = (event: object) => {
-        if (done) return;
-        try {
-          if ((controller.desiredSize ?? 0) < -128) {
-            stop();
-            return;
-          }
-          controller.enqueue(encoder.encode(`${JSON.stringify(event)}\n`));
-        } catch {
-          stop();
-        }
-      };
-      const send = (message: string) => {
-        try {
-          socket.send(message);
-        } catch {
-          stop();
-        }
-      };
-      const onMessage = (event: MessageEvent) => {
-        if (done) return;
-        lastReply = Date.now();
-        if (event.data === '#ping') {
-          send('#pong');
-          return;
-        }
-        if (event.data === '#pong') return;
-        if (event.data === '#block') {
-          write({ type: 'denied' });
-          stop();
-          return;
-        }
-        const alert = parseAlert(event.data);
-        if (alert) write(alert);
-      };
-      const timer = setInterval(() => {
-        if (Date.now() - lastReply > 60000) {
-          stop();
-          return;
-        }
-        send('#ping');
-        write({ type: 'heartbeat' });
-      }, 12000);
-      stop = () => {
-        if (done) return;
-        done = true;
-        clearInterval(timer);
-        signal.removeEventListener('abort', stop);
-        socket.removeEventListener('message', onMessage);
-        socket.removeEventListener('error', stop);
-        socket.removeEventListener('close', stop);
-        try {
-          socket.close(1000, 'done');
-        } catch {
-          /* peer already closed */
-        }
-        try {
-          controller.close();
-        } catch {
-          /* HTTP client cancelled */
-        }
-      };
-      socket.addEventListener('message', onMessage);
-      socket.addEventListener('error', stop);
-      socket.addEventListener('close', stop);
-      signal.addEventListener('abort', stop, { once: true });
-      try {
-        socket.accept();
-        if (signal.aborted) stop();
-        else write({ type: 'ready' });
-      } catch {
-        stop();
-      }
-    },
-    cancel() {
-      stop();
-    },
-  });
-  return new Response(body, {
-    headers: {
-      'content-type': 'application/x-ndjson; charset=utf-8',
-      'cache-control': 'no-store, no-transform',
-      'x-content-type-options': 'nosniff',
-      'referrer-policy': 'no-referrer',
-    },
-  });
-}
-
-export async function openOverlay(input: unknown, signal: AbortSignal): Promise<Response> {
-  const url = alertboxUrl(input);
-  if (!url) return reply(400, { error: 'overlay' });
-  const page = await fetch(url, {
-    redirect: 'error',
-    signal: AbortSignal.any([signal, AbortSignal.timeout(12000)]),
-    cache: 'no-store',
-  });
-  if (!page.ok) return reply(page.status >= 500 ? 502 : 400, { error: 'overlay' });
-  const endpoint = overlaySocketUrl(await boundedText(page, 2 * 1024 * 1024));
-  if (!endpoint) return reply(422, { error: 'overlay' });
-  const timeout = new AbortController();
-  const timer = setTimeout(() => timeout.abort(), 12000);
-  try {
-    const response = (await fetch(endpoint, {
-      headers: { Upgrade: 'websocket' },
-      redirect: 'manual',
-      signal: AbortSignal.any([signal, timeout.signal]),
-    })) as Response & { webSocket?: OverlaySocket };
-    if (response.status !== 101 || !response.webSocket) return reply(502, { error: 'network' });
-    return overlayEvents(response.webSocket, signal);
-  } finally {
-    clearTimeout(timer);
+/**
+ * Connect a confidential alertbox URL directly from the room server. The caller
+ * owns reconnection. No URL, raw frame, or donation message is returned to the host.
+ */
+export async function connectToonation(options: BroadcastConnection): Promise<void> {
+  const { signal } = options;
+  if (signal.aborted) return;
+  const url = alertboxUrl(options.accessToken);
+  if (!url || !options.donation) {
+    options.onError('overlay');
+    return;
   }
+
+  const controller = new AbortController();
+  let socket: WorkerSocket | undefined;
+  let detach: (() => void) | undefined;
+  let stopped = false;
+  let lastReply = Date.now();
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let complete: () => void = () => {};
+  const done = new Promise<void>((resolve) => {
+    complete = resolve;
+  });
+
+  function stop(reason?: Parameters<BroadcastConnection['onError']>[0]) {
+    if (stopped) return;
+    stopped = true;
+    controller.abort();
+    signal.removeEventListener('abort', abort);
+    if (deadline !== undefined) clearTimeout(deadline);
+    if (heartbeat !== undefined) clearInterval(heartbeat);
+    detach?.();
+    if (socket) closeSocket(socket);
+    try {
+      if (reason && !signal.aborted) options.onError(reason);
+    } finally {
+      complete();
+    }
+  }
+  function abort() {
+    stop();
+  }
+  function send(message: string) {
+    if (stopped || !socket) return;
+    try {
+      socket.send(message);
+    } catch {
+      stop('network');
+    }
+  }
+  signal.addEventListener('abort', abort, { once: true });
+  deadline = setTimeout(() => stop('network'), 15_000);
+
+  async function start() {
+    try {
+      const page = await fetch(url as string, {
+        redirect: 'error',
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      if (stopped) return;
+      if (!page.ok) {
+        stop(page.status >= 500 ? 'network' : 'overlay');
+        return;
+      }
+      const endpoint = overlaySocketUrl(await boundedText(page, 2 * 1024 * 1024));
+      if (stopped) return;
+      if (!endpoint) {
+        stop('overlay');
+        return;
+      }
+      // overlaySocketUrl fixes the host and excludes URL delimiters in payload.
+      const target = new URL(endpoint);
+      target.protocol = 'wss:';
+      const upgraded = await upgradeSocket(target.toString(), controller.signal);
+      if (stopped) {
+        closeSocket(upgraded);
+        return;
+      }
+      socket = upgraded;
+      detach = listenSocket(
+        socket,
+        (event) => {
+          if (stopped) return;
+          lastReply = Date.now();
+          if (event.data === '#ping') {
+            send('#pong');
+          } else if (event.data === '#block') {
+            stop('permission');
+          } else if (event.data !== '#pong') {
+            const alert = parseAlert(event.data);
+            if (alert) options.onEvent(alert);
+          }
+        },
+        () => stop('network')
+      );
+      socket.accept();
+      if (stopped) return;
+      if (deadline !== undefined) clearTimeout(deadline);
+      heartbeat = setInterval(() => {
+        if (Date.now() - lastReply > 60_000) stop('network');
+        else send('#ping');
+      }, 12_000);
+      options.onReady();
+    } catch {
+      stop('network');
+    }
+  }
+  void start();
+  await done;
 }

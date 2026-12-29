@@ -2,19 +2,20 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
-const { connectChzzk } = loadTypeScriptModule('src/broadcast/chzzk.ts');
+const { connectChzzk } = loadTypeScriptModule('src/broadcast/server/chzzkStream.ts');
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
 function setup(t, config = {}) {
-  const previous = global.WebSocket;
+  const previous = global.fetch;
   const sockets = [];
   const requests = [];
   const events = [];
   const errors = [];
   let ready = 0;
-  class Socket {
+  class Socket extends EventTarget {
     constructor(url) {
+      super();
       this.url = url;
       this.sent = [];
       this.closed = false;
@@ -26,8 +27,16 @@ function setup(t, config = {}) {
     close() {
       this.closed = true;
     }
+    accept() {
+      assert.equal(this.listening, true);
+      this.accepted = true;
+    }
+    addEventListener(type, listener) {
+      if (type === 'message') this.listening = true;
+      super.addEventListener(type, listener);
+    }
     frame(data) {
-      this.onmessage?.({ data });
+      this.dispatchEvent(new MessageEvent('message', { data }));
     }
     event(name, data, stringify = true) {
       this.frame(`42${JSON.stringify([name, stringify ? JSON.stringify(data) : data])}`);
@@ -38,11 +47,16 @@ function setup(t, config = {}) {
       this.event('SYSTEM', { type: 'connected', data: { sessionKey } });
     }
   }
-  global.WebSocket = Socket;
+  global.fetch = async (url, init) => {
+    assert.equal(init.headers.Upgrade, 'websocket');
+    assert.equal(init.redirect, 'manual');
+    if (config.upgrade) return config.upgrade(url, init);
+    return { status: 101, webSocket: new Socket(url) };
+  };
   const controller = new AbortController();
   t.after(() => {
     controller.abort();
-    global.WebSocket = previous;
+    global.fetch = previous;
   });
   const api = async (action, data, signal) => {
     requests.push({ action, data, signal });
@@ -73,7 +87,8 @@ test('opens the authorized websocket, subscribes and forwards identified events'
   await flush();
   const socket = h.sockets[0];
   const url = new URL(socket.url);
-  assert.equal(url.protocol, 'wss:');
+  assert.equal(url.protocol, 'https:');
+  assert.equal(socket.accepted, true);
   assert.equal(url.hostname, 'ssio08.nchat.naver.com');
   assert.equal(url.pathname, '/socket.io/');
   assert.equal(url.searchParams.get('auth'), 'token');
@@ -211,4 +226,46 @@ test('aborting an outstanding session prevents opening the socket', async (t) =>
   await flush();
   assert.equal(h.sockets.length, 0);
   assert.deepEqual(h.errors, []);
+});
+
+test('rejects redirect upgrades without following them', async (t) => {
+  const h = setup(t, { upgrade: () => ({ status: 302 }) });
+  await flush();
+  assert.deepEqual(h.errors, ['network']);
+  assert.equal(h.sockets.length, 0);
+});
+
+test('closes a late upgrade on abort before accepting it', async (t) => {
+  let finish;
+  const h = setup(t, {
+    upgrade: () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  });
+  await flush();
+  const late = {
+    accepted: false,
+    closed: false,
+    accept() {
+      this.accepted = true;
+    },
+    close() {
+      this.closed = true;
+    },
+  };
+  h.controller.abort();
+  finish({ status: 101, webSocket: late });
+  await flush();
+  assert.equal(late.closed, true);
+  assert.equal(late.accepted, false);
+  assert.deepEqual(h.errors, []);
+});
+
+test('rejects oversized socket frames', async (t) => {
+  const h = setup(t);
+  await flush();
+  h.sockets[0].frame('x'.repeat(65_537));
+  assert.deepEqual(h.errors, ['network']);
+  assert.equal(h.sockets[0].closed, true);
 });

@@ -1,11 +1,11 @@
-import { type BroadcastEntry, MAX_ENTRY_BATCH, type Platform } from './broadcast/platforms';
+import type { StreamControl, StreamNotice } from './broadcast/control';
+import type { Platform } from './broadcast/platforms';
 import {
   applyRosterUpdate,
   normalizeRoomDisplayName,
   parseRoomServerMessage,
   type ReplayDescriptor,
   ROOM_VERSION_ERROR,
-  type RoomEntryReceipt,
   type RoomParticipant,
   type RoomRosterAction,
   type RoomSnapshot,
@@ -20,6 +20,8 @@ export type SharedRoomRole = 'host' | 'guest';
 export type SharedRoomConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed' | 'error';
 
 export type SharedRoomClientEvent =
+  | StreamNotice
+  | Readonly<{ type: 'broadcast.sync'; ids: readonly string[] }>
   | Readonly<{ type: 'snapshot'; snapshot: RoomSnapshot }>
   | Readonly<{ type: 'joined'; participantId: string; snapshot: RoomSnapshot }>
   | Readonly<{ type: 'scheduled'; requestId: string; round: ScheduledRound }>
@@ -153,11 +155,8 @@ export class SharedRoomClient extends EventTarget {
     resolve: (value: RoomSnapshot) => void;
     reject: (error: Error) => void;
   } | null = null;
-  private pendingEntries: {
-    id: string;
-    resolve: (value: RoomEntryReceipt) => void;
-    reject: (error: Error) => void;
-  } | null = null;
+  // Fresh on reload or host replacement. Only this tab may resume its streams.
+  private readonly broadcastSession: string | undefined;
   private pendingResult: { roundId: string; winners: string[]; sentTo: WebSocket | null } | null = null;
   private pingTimer: number | null = null;
   private offsetSamples: { roundTrip: number; offset: number }[] = [];
@@ -168,6 +167,7 @@ export class SharedRoomClient extends EventTarget {
     this.roomCode = roomCode;
     this.role = role;
     this.hostToken = hostToken;
+    this.broadcastSession = role === 'host' ? crypto.randomUUID().replace(/-/g, '') : undefined;
     const stored = role === 'guest' ? getStoredGuestSession(roomCode) : null;
     this.participantId = stored?.participantId ?? null;
     this.resumeToken = stored?.resumeToken ?? null;
@@ -391,8 +391,6 @@ export class SharedRoomClient extends EventTarget {
   private rejectPendingSchedules(error: Error): void {
     this.pendingPreparation?.reject(error);
     this.pendingPreparation = null;
-    this.pendingEntries?.reject(error);
-    this.pendingEntries = null;
     for (const pending of this.pendingSchedules.values()) pending.reject(error);
     this.pendingSchedules.clear();
   }
@@ -401,48 +399,34 @@ export class SharedRoomClient extends EventTarget {
     if (this.role === 'host' && this.status === 'connected') this.send({ type: 'host.roster', action });
   }
 
-  /** Only one batch may be in flight. Its receipt follows the persisted write. */
-  public async submitEntries(entries: readonly BroadcastEntry[]): Promise<RoomEntryReceipt> {
-    if (
-      this.role !== 'host' ||
-      this.status !== 'connected' ||
-      this.pendingEntries ||
-      entries.length === 0 ||
-      entries.length > MAX_ENTRY_BATCH
-    )
-      throw new Error('Cannot send broadcast entries');
-    const id = randomId('entries');
-    const timeout = window.setTimeout(() => {
-      if (this.pendingEntries?.id !== id) return;
-      this.pendingEntries.reject(new Error('Entries timed out'));
-      this.socket?.close(4000, 'entries timeout');
-    }, ROOM_REQUEST_TIMEOUT_MS);
+  public controlStream(message: StreamControl): boolean {
+    if (this.disposed || this.role !== 'host' || this.status !== 'connected') return false;
     try {
-      return await new Promise<RoomEntryReceipt>((resolve, reject) => {
-        this.pendingEntries = { id, resolve, reject };
-        this.send({ type: 'host.entries', requestId: id, entries });
-      });
-    } finally {
-      window.clearTimeout(timeout);
-      this.pendingEntries = null;
+      this.send(message);
+      return true;
+    } catch {
+      return false;
     }
   }
 
-  /** Credentials are sent only in a header to this origin's fixed host endpoints. */
-  public async broadcastRequest(
+  public async authorizeStream(
     platform: Platform,
-    action: string,
     data: Record<string, unknown>,
     signal: AbortSignal
   ): Promise<Response> {
-    if (this.disposed || !this.hostToken || !/^[a-z]+$/.test(action)) throw new Error('Host access required');
-    return fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/broadcast/${platform}/${action}`, {
+    if (this.disposed || !this.hostToken || !this.broadcastSession || this.status !== 'connected')
+      throw new Error('Host access required');
+    return fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/broadcast/${platform}/authorize`, {
       method: 'POST',
       redirect: 'error',
       mode: 'same-origin',
       cache: 'no-store',
       signal,
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${this.hostToken}` },
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.hostToken}`,
+        'X-Room-Session': this.broadcastSession,
+      },
       body: JSON.stringify(data),
     });
   }
@@ -600,6 +584,7 @@ export class SharedRoomClient extends EventTarget {
             protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
             role: 'host' as const,
             hostToken: this.hostToken ?? '',
+            broadcastSession: this.broadcastSession,
             supportsPhysicsTickCatchUp: true as const,
           }
         : {
@@ -686,8 +671,9 @@ export class SharedRoomClient extends EventTarget {
         resolve();
         break;
       }
-      case 'entries.applied':
-        if (this.pendingEntries?.id === message.requestId) this.pendingEntries.resolve(message);
+      case 'broadcast.status':
+      case 'broadcast.warning':
+        if (this.role === 'host') this.emit(message);
         break;
       case 'round.scheduled':
         {
@@ -784,6 +770,7 @@ export class SharedRoomClient extends EventTarget {
         break;
       case 'pong': {
         const receivedAt = Date.now();
+        if (this.role === 'host' && message.streamIds) this.emit({ type: 'broadcast.sync', ids: message.streamIds });
         const roundTrip = Math.max(0, receivedAt - message.clientSentAt);
         const estimate = message.serverTime - (message.clientSentAt + roundTrip / 2);
         // Keep samples in arrival order and prefer the lowest latency, even
@@ -800,7 +787,6 @@ export class SharedRoomClient extends EventTarget {
         this.emit({ type: 'error', code: message.code, message: reason });
         if (message.requestId) {
           if (this.pendingPreparation?.id === message.requestId) this.pendingPreparation.reject(new Error(reason));
-          if (this.pendingEntries?.id === message.requestId) this.pendingEntries.reject(new Error(reason));
           this.pendingSchedules.get(message.requestId)?.reject(new Error(reason));
           this.pendingSchedules.delete(message.requestId);
         }

@@ -5,18 +5,12 @@
  * is safe to bundle in both a browser and a Cloudflare Worker.
  */
 
-import {
-  type BroadcastEntry,
-  isPlatform,
-  isRoomDigest,
-  MAX_ENTRY_BATCH,
-  type Platform,
-  platforms,
-} from './broadcast/platforms';
+import { parseControl, parseNotice, type StreamControl, type StreamNotice, validLinkId } from './broadcast/control';
+import { isPlatform, MAX_ENTRY_BATCH, type Platform, platformIds } from './broadcast/platforms';
 import { isSimulationRuleset, type SimulationRuleset } from './simulationRules';
 
-// V3 hosts silently lose the number of marbles awarded to each viewer.
-export const SHARED_ROOM_PROTOCOL_VERSION = 4 as const;
+// V5 moves admission to the room. V4 hosts submitted their own stream events.
+export const SHARED_ROOM_PROTOCOL_VERSION = 5 as const;
 export const ROOM_VERSION_ERROR = 'The room version changed. Refresh the page to reconnect.';
 export const SHARED_ROOM_REPLAY_VERSION = 1 as const;
 export const SHARED_ROOM_TTL_MS = 24 * 60 * 60 * 1000;
@@ -70,20 +64,27 @@ export type ReplayDescriptor = Readonly<{
 export type RoomStatus = 'open' | 'closed' | 'expired';
 export type RoomRoundStatus = 'scheduled' | 'running' | 'finished' | 'cancelled';
 
+// Saved rosters may include members from a retired integration. Only the
+// active platform registry can authorize connections and admit new entries.
+type RosterSource = Platform | 'legacy';
+function isRosterSource(source: unknown): source is RosterSource {
+  return source === 'legacy' || isPlatform(source);
+}
+
 export type RoomParticipant = Readonly<{
   participantId: string;
   displayName: string;
   joinedAt: number;
   order: number;
-  source?: Platform;
+  source?: RosterSource;
   marbles?: number;
 }>;
 
-export function roomMarbles(participants: readonly RoomParticipant[]): number {
+export function roomMarbles(participants: readonly Pick<RoomParticipant, 'marbles'>[]): number {
   return participants.reduce((total, member) => total + (member.marbles ?? 1), 0);
 }
 
-export function roomRoster(participants: readonly RoomParticipant[]): string[] {
+export function roomRoster(participants: readonly Pick<RoomParticipant, 'displayName' | 'marbles'>[]): string[] {
   return participants.map(({ displayName, marbles }) =>
     marbles && marbles > 1 ? `${displayName}*${marbles}` : displayName
   );
@@ -100,13 +101,6 @@ export function entriesPaused(room: {
   const status = room.scheduledRound?.status;
   return room.roundEntryPolicy === 'pause' && (!!room.preparation || status === 'scheduled' || status === 'running');
 }
-export type RoomEntryReceipt = Readonly<{
-  type: 'entries.applied';
-  requestId: string;
-  added: number;
-  skipped: number;
-  limited: number;
-}>;
 
 /** Entry batches append people or increase their counts. Structural changes
  * (clear, leave, preparation or playback) still carry a full snapshot. */
@@ -159,6 +153,7 @@ export type RoomHelloMessage = Readonly<{
   protocolVersion: SharedRoomProtocolVersion;
   role: 'host' | 'guest';
   hostToken?: string;
+  broadcastSession?: string;
   resumeToken?: string;
   participantId?: string;
   displayName?: string;
@@ -224,7 +219,7 @@ export type RoomLeaveMessage = Readonly<{
 export type RoomClientMessage =
   | Readonly<{ type: 'host.prepare'; requestId: string }>
   | Readonly<{ type: 'host.release'; requestId: string }>
-  | Readonly<{ type: 'host.entries'; requestId: string; entries: readonly BroadcastEntry[] }>
+  | StreamControl
   | Readonly<{ type: 'host.roster'; action: RoomRosterAction }>
   | RoomHelloMessage
   | RoomPingMessage
@@ -316,6 +311,7 @@ export type RoomPongMessage = Readonly<{
   id: string;
   clientSentAt: number;
   serverTime: number;
+  streamIds?: readonly string[];
 }>;
 
 export type RoomErrorMessage = Readonly<{
@@ -332,7 +328,7 @@ export type RoomConnectionMessage = Readonly<{
 
 export type RoomServerMessage =
   | RoomRosterUpdate
-  | RoomEntryReceipt
+  | StreamNotice
   | RoomSnapshotMessage
   | RoomJoinedMessage
   | RoomRoundScheduledMessage
@@ -556,6 +552,8 @@ function parseHello(value: RecordLike): RoomHelloMessage | null {
     return null;
   }
 
+  if (value.broadcastSession !== undefined && (value.role !== 'host' || !validLinkId(value.broadcastSession)))
+    return null;
   if (value.hostToken !== undefined && !isValidToken(value.hostToken)) return null;
   if (value.resumeToken !== undefined && !isValidToken(value.resumeToken)) return null;
   if (value.participantId !== undefined && !isValidToken(value.participantId)) return null;
@@ -566,6 +564,7 @@ function parseHello(value: RecordLike): RoomHelloMessage | null {
     type: 'hello',
     protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
     role: value.role,
+    ...(typeof value.broadcastSession === 'string' ? { broadcastSession: value.broadcastSession } : {}),
     ...(typeof value.hostToken === 'string' ? { hostToken: value.hostToken } : {}),
     ...(typeof value.resumeToken === 'string' ? { resumeToken: value.resumeToken } : {}),
     ...(typeof value.participantId === 'string' ? { participantId: value.participantId } : {}),
@@ -636,7 +635,7 @@ function parseParticipants(values: readonly unknown[]): RoomParticipant[] | null
       participant.order < 0 ||
       (participant.source === undefined
         ? participant.marbles !== undefined
-        : !isPlatform(participant.source) || !isSafeInteger(participant.marbles) || participant.marbles < 1)
+        : !isRosterSource(participant.source) || !isSafeInteger(participant.marbles) || participant.marbles < 1)
     ) {
       return null;
     }
@@ -645,7 +644,7 @@ function parseParticipants(values: readonly unknown[]): RoomParticipant[] | null
       displayName: normalizeRoomDisplayName(participant.displayName),
       joinedAt: participant.joinedAt,
       order: participant.order,
-      ...(isPlatform(participant.source) &&
+      ...(isRosterSource(participant.source) &&
         isSafeInteger(participant.marbles) && {
           source: participant.source,
           marbles: participant.marbles,
@@ -661,7 +660,7 @@ export function applyRosterUpdate(snapshot: RoomSnapshot, update: RoomRosterUpda
   const participants = snapshot.participants.slice();
   let previousOrder = -1;
   for (const member of update.members) {
-    if (member.order <= previousOrder) return null;
+    if (member.source === 'legacy' || member.order <= previousOrder) return null;
     previousOrder = member.order;
     if (!participants.length || member.order > participants[participants.length - 1].order) {
       participants.push(member);
@@ -751,35 +750,7 @@ export function parseRoomClientMessage(value: unknown): RoomClientMessage | null
       ? { type: 'host.roster', action }
       : null;
   }
-  if (value.type === 'host.entries') {
-    if (
-      !isValidRequestId(value.requestId) ||
-      !Array.isArray(value.entries) ||
-      !value.entries.length ||
-      value.entries.length > MAX_ENTRY_BATCH
-    )
-      return null;
-    const entries: BroadcastEntry[] = [];
-    for (const entry of value.entries) {
-      if (!isRecord(entry)) return null;
-      const { source, identity, eventId, displayName, kind, count, cap } = entry;
-      if (
-        !isPlatform(source) ||
-        !isRoomDigest(identity) ||
-        !isRoomDigest(eventId) ||
-        !isValidRoomDisplayName(displayName) ||
-        !isSafeInteger(count) ||
-        !isSafeInteger(cap) ||
-        count < 1 ||
-        count > cap ||
-        cap > SHARED_ROOM_MAX_PARTICIPANTS ||
-        (kind !== 'donation' && (kind !== 'chat' || !platforms[source].chat || count !== 1))
-      )
-        return null;
-      entries.push({ source, identity, eventId, displayName: normalizeRoomDisplayName(displayName), kind, count, cap });
-    }
-    return { type: 'host.entries', requestId: value.requestId, entries };
-  }
+  if (value.type === 'host.broadcast') return parseControl(value);
   if (value.type === 'ping') {
     if (!isValidRequestId(value.id) || !isFiniteNumber(value.clientSentAt)) return null;
     return { type: 'ping', id: value.id, clientSentAt: value.clientSentAt };
@@ -852,24 +823,7 @@ export function parseRoomClientMessage(value: unknown): RoomClientMessage | null
 
 export function parseRoomServerMessage(value: unknown): RoomServerMessage | null {
   if (!isRecord(value) || typeof value.type !== 'string') return null;
-  if (value.type === 'entries.applied') {
-    const { requestId, added, skipped, limited } = value;
-    if (
-      !isValidRequestId(requestId) ||
-      !isSafeInteger(added) ||
-      !isSafeInteger(skipped) ||
-      !isSafeInteger(limited) ||
-      added < 0 ||
-      added > SHARED_ROOM_MAX_PARTICIPANTS ||
-      skipped < 0 ||
-      skipped > MAX_ENTRY_BATCH ||
-      limited < 0 ||
-      limited > MAX_ENTRY_BATCH
-    )
-      return null;
-    return { type: 'entries.applied', requestId, added, skipped, limited };
-  }
-
+  if (value.type === 'broadcast.status' || value.type === 'broadcast.warning') return parseNotice(value);
   if (value.type === 'roster.update') {
     const { roomCode, revision, updatedAt, expiresAt, people, marbles } = value;
     if (
@@ -889,7 +843,7 @@ export function parseRoomServerMessage(value: unknown): RoomServerMessage | null
     )
       return null;
     const members = parseParticipants(value.members);
-    return members
+    return members?.every((member) => member.source !== 'legacy')
       ? { type: 'roster.update', roomCode, revision, updatedAt, expiresAt, people, marbles, members }
       : null;
   }
@@ -1001,11 +955,18 @@ export function parseRoomServerMessage(value: unknown): RoomServerMessage | null
     if (!isValidRequestId(value.id) || !isFiniteNumber(value.clientSentAt) || !isFiniteNumber(value.serverTime)) {
       return null;
     }
+    const { streamIds } = value;
+    if (
+      streamIds !== undefined &&
+      (!Array.isArray(streamIds) || streamIds.length > platformIds.length || !streamIds.every(validLinkId))
+    )
+      return null;
     return {
       type: 'pong',
       id: value.id,
       clientSentAt: value.clientSentAt,
       serverTime: value.serverTime,
+      ...(streamIds && { streamIds }),
     };
   }
   if (value.type === 'error') {

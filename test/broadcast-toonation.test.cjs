@@ -1,10 +1,9 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
-const { alertboxUrl, openOverlay, overlayEvents, overlaySocketUrl, parseAlert } = loadTypeScriptModule(
+const { alertboxUrl, connectToonation, overlaySocketUrl, parseAlert } = loadTypeScriptModule(
   'src/broadcast/server/toonation.ts'
 );
-const { connectToonation } = loadTypeScriptModule('src/broadcast/toonation.ts');
 
 const widget = 'https://toon.at/widget/alertbox/mock-Alert_09';
 const sink = 'https://ws.toon.at/session123.foo==';
@@ -99,7 +98,29 @@ test('donation parsing is restricted to identified, visible, positive integer al
   assert.notEqual(parse({ donation_id: undefined }).eventId, parse({ donation_id: undefined }).eventId);
 });
 
-test('a widget on the server upgrades without following redirects, handles heartbeats and closes on denial', async (t) => {
+async function waitFor(predicate) {
+  for (let i = 0; i < 100; i++) {
+    if (predicate()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.fail('Expected state was not reached');
+}
+
+function connection(controller, states, overrides = {}) {
+  return {
+    clientId: '',
+    accessToken: widget,
+    chat: false,
+    donation: true,
+    signal: controller.signal,
+    onReady: () => states.push('ready'),
+    onEvent: (event) => states.push(event),
+    onError: (error) => states.push(error),
+    ...overrides,
+  };
+}
+
+test('server connects directly, sends pong, relays only normalized donations, and stops on denial', async (t) => {
   const socket = new MockSocket();
   const network = [];
   const controller = new AbortController();
@@ -109,9 +130,9 @@ test('a widget on the server upgrades without following redirects, handles heart
     if (url === widget) return new Response('<script>let alert = {"payload":"session123.foo=="};</script>');
     return { status: 101, webSocket: socket };
   });
-  assert.equal((await openOverlay('https://example.org/', controller.signal)).status, 400);
-  assert.equal(network.length, 0);
-  const response = await openOverlay(`${widget}?private=not_sent`, controller.signal);
+  const states = [];
+  const running = connectToonation(connection(controller, states, { accessToken: `${widget}?private=not_sent` }));
+  await waitFor(() => states.includes('ready'));
   assert.deepEqual(
     network.map((row) => row.url),
     [widget, sink]
@@ -121,131 +142,104 @@ test('a widget on the server upgrades without following redirects, handles heart
   assert.equal(network[1].options.redirect, 'manual');
   assert.deepEqual(network[1].options.headers, { Upgrade: 'websocket' });
   assert.equal(socket.accepted, true);
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get('cache-control'), /no-store/);
   socket.frame('#ping');
   socket.frame('#pong');
   socket.frame('{"code":102}');
   socket.frame(JSON.stringify(example));
   socket.frame('#block');
   socket.frame(JSON.stringify(example));
+  await running;
   assert.equal(socket.closed, 1);
   assert.deepEqual(socket.sent, ['#pong']);
-  const result = await response.text();
-  assert.doesNotMatch(result, /mock-Alert|private message|session123/);
-  assert.deepEqual(
-    result
-      .trim()
-      .split('\n')
-      .map((line) => JSON.parse(line)),
-    [{ type: 'ready' }, donation, { type: 'denied' }]
-  );
-});
-
-test('unavailable widgets and unsuccessful upgrades return generic errors and never expose the key', async (t) => {
-  const signal = new AbortController().signal;
-  const cases = [
-    [new Response(widget, { status: 403 }), 400],
-    [new Response(widget, { status: 503 }), 502],
-    [new Response(`malformed ${widget}`), 422],
-    [new Response('{"payload":"session123.foo=="}'), 502],
-  ];
-  t.mock.method(globalThis, 'fetch', async (url) =>
-    url === sink ? new Response(widget, { status: 302 }) : cases[0][0]
-  );
-  while (cases.length) {
-    const response = await openOverlay(widget, signal);
-    assert.equal(response.status, cases.shift()[1]);
-    assert.doesNotMatch(await response.text(), /mock-Alert|session123/);
-  }
-});
-
-test('HTTP cancellation, request abort, socket error and peer close all remove listeners and timers', async () => {
-  for (const end of ['cancel', 'abort', 'error', 'close']) {
-    const socket = new MockSocket();
-    const controller = new AbortController();
-    const response = overlayEvents(socket, controller.signal);
-    if (end === 'cancel') await response.body.cancel();
-    else if (end === 'abort') controller.abort();
-    else socket.dispatchEvent(new Event(end));
-    socket.frame('#ping');
-    assert.deepEqual(socket.sent, []);
-    controller.abort();
-    assert.equal(socket.closed, 1);
-  }
-});
-
-test('host decodes split UTF-8, ignores pre-login and malformed amounts, and stops on abort', async () => {
-  const controller = new AbortController();
-  const states = [];
-  let cancelled = false;
-  const line = (event) => `${JSON.stringify(event)}\n`;
-  const data = new TextEncoder().encode(
-    line(donation) +
-      line({ type: 'ready' }) +
-      line({ type: 'heartbeat' }) +
-      line({ ...donation, amount: -3 }) +
-      line(donation) +
-      line(donation)
-  );
-  const request = async (action, body, signal) => {
-    assert.deepEqual({ action, body }, { action: 'listen', body: { url: widget } });
-    assert.equal(signal, controller.signal);
-    return new Response(
-      new ReadableStream({
-        start(output) {
-          for (const byte of data) output.enqueue(Uint8Array.of(byte));
-        },
-        cancel() {
-          cancelled = true;
-        },
-      })
-    );
-  };
-  await connectToonation(
-    {
-      signal: controller.signal,
-      accessToken: widget,
-      donation: true,
-      onReady: () => states.push('ready'),
-      onEvent: (event) => {
-        states.push(event);
-        controller.abort();
-      },
-      onError: (error) => states.push(error),
-    },
-    request
-  );
-  assert.deepEqual(states, ['ready', donation]);
-  assert.equal(cancelled, true);
-});
-
-test('server alert stream drives the host connector and reports denied or invalid sources', async () => {
-  const controller = new AbortController();
-  for (const [response, error] of [
-    [new Response(null, { status: 422 }), 'overlay'],
-    [new Response(null, { status: 403 }), 'permission'],
-    [new Response(null, { status: 502 }), 'network'],
-  ]) {
-    const errors = [];
-    await connectToonation({ signal: controller.signal, onError: (err) => errors.push(err) }, async () => response);
-    assert.deepEqual(errors, [error]);
-  }
-  const socket = new MockSocket();
-  const states = [];
-  const body = overlayEvents(socket, controller.signal);
-  socket.frame(JSON.stringify(example));
-  socket.frame('#block');
-  await connectToonation(
-    {
-      signal: controller.signal,
-      accessToken: widget,
-      donation: true,
-      onReady: () => states.push('ready'),
-      onEvent: (event) => states.push(event),
-      onError: (err) => states.push(err),
-    },
-    async () => body
-  );
   assert.deepEqual(states, ['ready', donation, 'permission']);
+});
+
+test('invalid inputs and failed provider responses use generic errors', async (t) => {
+  const controller = new AbortController();
+  let page;
+  let upgrade = false;
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++;
+    return upgrade ? new Response(widget, { status: 302 }) : page;
+  });
+  const states = [];
+  await connectToonation(connection(controller, states, { accessToken: 'https://example.org/' }));
+  assert.deepEqual(states.splice(0), ['overlay']);
+  assert.equal(calls, 0);
+  await connectToonation(connection(controller, states, { donation: false }));
+  assert.deepEqual(states.splice(0), ['overlay']);
+  assert.equal(calls, 0);
+  for (const [response, error] of [
+    [new Response(widget, { status: 403 }), 'overlay'],
+    [new Response(widget, { status: 503 }), 'network'],
+    [new Response('widget_malformed_url_desc'), 'overlay'],
+    [new Response('{"payload":"../bad"}'), 'overlay'],
+  ]) {
+    page = response;
+    await connectToonation(connection(controller, states));
+    assert.deepEqual(states.splice(0), [error]);
+  }
+  page = new Response('{"payload":"session123.foo=="}');
+  // Return an unsuccessful upgrade, without following its redirect.
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (url === sink) {
+      upgrade = true;
+      return new Response(widget, { status: 302 });
+    }
+    return original(url, options);
+  };
+  try {
+    await connectToonation(connection(controller, states));
+    assert.deepEqual(states.splice(0), ['network']);
+    assert.equal(upgrade, true);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test('abort, socket error and peer close remove listeners and close once', async (t) => {
+  let socket;
+  t.mock.method(globalThis, 'fetch', async (url) =>
+    url === widget ? new Response('{"payload":"session123.foo=="}') : { status: 101, webSocket: socket }
+  );
+  for (const end of ['abort', 'error', 'close']) {
+    socket = new MockSocket();
+    const controller = new AbortController();
+    const states = [];
+    const running = connectToonation(connection(controller, states));
+    await waitFor(() => states.includes('ready'));
+    if (end === 'abort') controller.abort();
+    else socket.dispatchEvent(new Event(end));
+    await running;
+    socket.frame('#ping');
+    controller.abort();
+    assert.deepEqual(socket.sent, []);
+    assert.equal(socket.closed, 1);
+    assert.deepEqual(states, end === 'abort' ? ['ready'] : ['ready', 'network']);
+  }
+});
+
+test('aborting before a late fetch resolves never opens a socket or emits events', async (t) => {
+  let resolvePage;
+  let fetchSignal;
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    calls++;
+    fetchSignal = options.signal;
+    return new Promise((resolve) => {
+      resolvePage = resolve;
+    });
+  });
+  const controller = new AbortController();
+  const states = [];
+  const running = connectToonation(connection(controller, states));
+  controller.abort();
+  await running;
+  assert.equal(fetchSignal.aborted, true);
+  resolvePage(new Response('{"payload":"session123.foo=="}'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.deepEqual(states, []);
 });

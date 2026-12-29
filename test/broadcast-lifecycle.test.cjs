@@ -1,0 +1,229 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { loadTypeScriptModule } = require('./load-typescript.cjs');
+const { BroadcastHost } = loadTypeScriptModule('src/broadcast/host.ts');
+const { RoomStreams } = loadTypeScriptModule('src/broadcast/server/room.ts');
+const { parseRoomClientMessage, parseRoomServerMessage } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
+
+const overlay = 'https://toon.at/widget/alertbox/sample-key';
+const tab = 'b'.repeat(32);
+const rules = { chat: false, donation: true, multiply: false, step: 1000, cap: 100 };
+function timers(t) {
+  const timers = new Map();
+  t.mock.method(globalThis, 'setTimeout', (fn, delay) => {
+    const key = Symbol();
+    timers.set(key, { fn, delay });
+    return key;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (key) => timers.delete(key));
+  return {
+    count: (ms) => [...timers.values()].filter((time) => time.delay === ms).length,
+    run(ms) {
+      const match = [...timers].find(([, time]) => time.delay === ms);
+      assert.ok(match, `Missing ${ms}ms timer`);
+      timers.delete(match[0]);
+      match[1].fn();
+    },
+    timers,
+  };
+}
+
+function client(t) {
+  const clock = timers(t);
+  const frames = [];
+  const room = new EventTarget();
+  room.status = 'connected';
+  room.controlStream = (message) => {
+    if (room.status !== 'connected') return false;
+    frames.push(message);
+    return true;
+  };
+  const host = new BroadcastHost(room);
+  t.after(() => host.dispose());
+  const emit = (detail) => room.dispatchEvent(new CustomEvent('room', { detail }));
+  const change = (status) => {
+    room.status = status;
+    emit({ type: 'connection', status });
+  };
+  const status = () => host.snapshot().connections.toonation.status;
+  return { clock, frames, host, emit, change, status };
+}
+
+test('the client reconciles acknowledged links on clock sync without replaying overlay URLs', (t) => {
+  const { clock, frames, host, emit, change, status } = client(t);
+  host.connect('toonation', '   ');
+  assert.equal(status(), 'overlay');
+  assert.equal(frames.length, 0);
+  host.connect('toonation', overlay);
+  const { id } = frames[0];
+  assert.equal(status(), 'connecting');
+  assert.equal(clock.count(15000), 1);
+  emit({ type: 'broadcast.sync', ids: [] });
+  assert.equal(status(), 'connecting');
+  emit({ type: 'broadcast.status', id, source: 'toonation', status: 'live' });
+  assert.equal(clock.timers.size, 0);
+  change('reconnecting');
+  assert.equal(status(), 'retrying');
+  change('connected');
+  assert.equal(frames.at(-1).action, 'resume');
+  assert.ok(!JSON.stringify(frames.slice(1)).includes(overlay));
+  assert.ok(!JSON.stringify(host.snapshot()).includes(overlay));
+  emit({ type: 'broadcast.status', id, source: 'toonation', status: 'live' });
+  emit({ type: 'broadcast.sync', ids: [id] });
+  assert.equal(status(), 'live');
+  emit({ type: 'broadcast.sync', ids: [] });
+  assert.equal(status(), 'network');
+  emit({ type: 'broadcast.status', id, source: 'toonation', status: 'live' });
+  assert.equal(status(), 'network');
+});
+
+test('unacknowledged starts and stops during a reconnect cannot leave hidden streams', (t) => {
+  const { clock, frames, host, change, status } = client(t);
+  host.connect('toonation', overlay);
+  clock.run(15000);
+  assert.equal(status(), 'network');
+  assert.equal(frames[1].action, 'stop');
+  assert.equal(frames[1].id, frames[0].id);
+  host.connect('toonation', overlay);
+  change('reconnecting');
+  host.disconnect('toonation');
+  change('connected');
+  assert.equal(frames[3].action, 'stop');
+  assert.equal(frames[3].id, frames[2].id);
+  assert.equal(status(), 'idle');
+  assert.equal(clock.timers.size, 0);
+});
+
+test('host controls are bounded and strip unused fields, and status sync contains only valid handles', () => {
+  const start = {
+    type: 'host.broadcast',
+    id: tab,
+    source: 'toonation',
+    action: 'start',
+    settings: { ...rules, commands: '!join' },
+    overlay,
+  };
+  assert.deepEqual(
+    parseRoomClientMessage({ ...start, accessToken: 'untrusted', settings: { ...start.settings, amount: 100 } }),
+    start
+  );
+  for (const patch of [
+    { step: 0 },
+    { cap: 1001 },
+    { step: 1.1 },
+    { chat: true },
+    { commands: 'x\n' },
+    { commands: 'x'.repeat(121) },
+  ])
+    assert.equal(parseRoomClientMessage({ ...start, settings: { ...start.settings, ...patch } }), null);
+  assert.equal(parseRoomClientMessage({ ...start, source: 'twitch' }), null);
+  assert.equal(parseRoomClientMessage({ ...start, source: 'constructor' }), null);
+  assert.equal(parseRoomClientMessage({ ...start, overlay: 'x'.repeat(1025) }), null);
+  const pong = { type: 'pong', id: 'ping-a', serverTime: 100, clientSentAt: 91, streamIds: [tab] };
+  assert.deepEqual(parseRoomServerMessage(pong), pong);
+  assert.equal(parseRoomServerMessage({ ...pong, streamIds: ['bad-id'] }), null);
+  assert.equal(parseRoomServerMessage({ ...pong, streamIds: Array(20).fill(tab) }), null);
+  assert.equal(
+    parseRoomServerMessage({ type: 'broadcast.status', source: 'twitch', id: tab, status: 'provider error raw' }),
+    null
+  );
+});
+
+function server(t) {
+  const clock = timers(t);
+  const notices = [];
+  const env = { TWITCH_CLIENT_ID: 'example' };
+  const target = { roomCode: 'ABCDEFGHJK', status: 'connected', currentSnapshot: { status: 'open' } };
+  const streams = new RoomStreams(tab, env, target, (notice) => notices.push(notice));
+  t.after(() => streams.dispose());
+  return { streams, notices, clock };
+}
+
+test('login attempts are bounded and an interrupted host cannot exchange a pending grant', async (t) => {
+  const { streams, clock } = server(t);
+  const origin = 'https://roulette.example';
+  const request = () => streams.request('twitch', 'authorize', origin, { id: tab, chat: true, donation: true });
+  for (let i = 0; i < 12; i++) assert.equal((await request()).status, 200);
+  assert.equal((await request()).status, 429);
+  assert.equal(clock.count(300000), 1);
+  let retired = false;
+  streams.disconnected(() => {
+    retired = true;
+    streams.dispose();
+  });
+  assert.equal(retired, true);
+  assert.equal(clock.timers.size, 0);
+  assert.equal((await request()).status, 404);
+});
+
+test('queue saturation coalesces host warnings and clearing drops all pending callbacks', (t) => {
+  const { streams, clock, notices } = server(t);
+  const submit = () =>
+    streams.queue.receive(
+      'toonation',
+      { type: 'donation', userId: 'viewer', displayName: 'Someone', eventId: 'donation', amount: 3000 },
+      rules,
+      []
+    );
+  for (let i = 0; i < 1200; i++) submit();
+  assert.equal(clock.count(200), 1);
+  assert.equal(notices.length, 0);
+  clock.run(200);
+  assert.deepEqual(notices, [{ type: 'broadcast.warning', limited: 200, failed: true }]);
+  submit();
+  streams.clear();
+  assert.equal(clock.timers.size, 0);
+});
+
+test('a missing host heartbeat or elapsed reconnect grace shuts down the remote session', async (t) => {
+  const { streams, clock, notices } = server(t);
+  let released = 0;
+  t.mock.method(
+    global,
+    'fetch',
+    (_url, { signal }) =>
+      new Promise((_, reject) => {
+        signal.addEventListener(
+          'abort',
+          () => {
+            released++;
+            reject(new Error('cancelled'));
+          },
+          { once: true }
+        );
+      })
+  );
+  const start = async () => {
+    streams.control({
+      type: 'host.broadcast',
+      action: 'start',
+      id: tab,
+      source: 'toonation',
+      overlay,
+      settings: { ...rules, commands: '' },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(streams.activeIds(), [tab]);
+    assert.equal(clock.count(300000), 1);
+  };
+  await start();
+  streams.heartbeat();
+  assert.equal(clock.count(300000), 1);
+  clock.run(300000);
+  assert.deepEqual(streams.activeIds(), []);
+  assert.equal(notices.at(-1).status, 'network');
+  assert.equal(released, 1);
+  assert.equal(clock.timers.size, 0);
+  await start();
+  const retire = () => streams.dispose();
+  streams.disconnected(retire);
+  assert.equal(clock.count(10000), 1);
+  streams.connected();
+  assert.equal(clock.count(10000), 0);
+  assert.equal(clock.count(300000), 1);
+  streams.disconnected(retire);
+  clock.run(10000);
+  assert.equal(released, 2);
+  assert.deepEqual(streams.activeIds(), []);
+  assert.equal(clock.timers.size, 0);
+});

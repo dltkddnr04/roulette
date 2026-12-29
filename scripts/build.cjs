@@ -2,7 +2,7 @@ const { existsSync, readFileSync, writeFileSync } = require('node:fs');
 const { join, relative, resolve, sep } = require('node:path');
 const { parseArgs } = require('node:util');
 const { Parcel } = require('@parcel/core');
-const { assetHeaders, findStaleReference } = require('./asset-manifest.cjs');
+const { assetHeaders, findStaleReference, securityHeaders } = require('./asset-manifest.cjs');
 
 const { values } = parseArgs({
   options: { 'dist-dir': { type: 'string', default: 'dist' }, 'no-cache': { type: 'boolean' } },
@@ -20,7 +20,21 @@ async function build(shouldDisableCache = false) {
     defaultTargetOptions: { distDir, publicUrl: '/', sourceMaps: false, shouldOptimize: true },
   });
   const { bundleGraph, buildTime } = await parcel.run();
-  const files = [...new Set(bundleGraph.getBundles().map((bundle) => bundle.filePath))];
+  const bundles = bundleGraph.getBundles();
+  // Keep the browser graph independent of all provider and credential code.
+  // Check the dependency graph before minification can hide an accidental import.
+  const serverRoot = resolve('src/broadcast/server') + sep;
+  const experiments = resolve('experiments') + sep;
+  const serverFiles = new Set([resolve('src/worker.ts'), resolve('src/roomDurableObject.ts')]);
+  for (const bundle of bundles) {
+    bundle.traverseAssets((asset) => {
+      if (asset.filePath.startsWith(experiments))
+        throw new Error(`Experiment in browser build: ${relative(process.cwd(), asset.filePath)}`);
+      if (asset.filePath.startsWith(serverRoot) || serverFiles.has(asset.filePath))
+        throw new Error(`Server module in browser build: ${relative(process.cwd(), asset.filePath)}`);
+    });
+  }
+  const files = [...new Set(bundles.map((bundle) => bundle.filePath))];
   const missing = files.find((file) => !existsSync(file));
   if (missing && !shouldDisableCache) return build(true);
   if (missing || !files.includes(join(distDir, 'index.html'))) throw new Error('Incomplete Parcel build');
@@ -45,7 +59,8 @@ async function build(shouldDisableCache = false) {
   }
   const includes = [...paths].sort().map((name) => `!/${name.replace(/[?*[\]]/g, '\\$&')}`);
   writeFileSync(join(distDir, '.assetsignore'), ['*', ...includes, ''].join('\n'));
-  writeFileSync(join(distDir, '_headers'), assetHeaders(paths));
+  const policy = securityHeaders(readFileSync(join(distDir, 'index.html'), 'utf8'));
+  writeFileSync(join(distDir, '_headers'), [policy, assetHeaders(paths)].join('\n'));
   console.log('Built', files.length, 'files in', buildTime, 'ms at', distDir);
 }
 

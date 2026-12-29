@@ -1,9 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
-const { startSession } = loadTypeScriptModule('src/broadcast/session.ts');
-const auth = loadTypeScriptModule('src/broadcast/login.ts');
-const twitch = loadTypeScriptModule('src/broadcast/twitch.ts');
+const { startSession } = loadTypeScriptModule('src/broadcast/server/session.ts');
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 async function fixture(t, refresh) {
@@ -18,35 +16,22 @@ async function fixture(t, refresh) {
     return key;
   });
   t.mock.method(globalThis, 'clearTimeout', (key) => timers.delete(key));
-  t.mock.method(auth, 'login', async () => ({
-    accessToken: 'initial',
-    clientId: 'client',
-    refreshToken: 'renewal',
-    expiresIn: 90,
-  }));
-  t.mock.method(twitch, 'connectTwitch', (options) => attempts.push(options));
-  const api = async (action, body, signal) => {
-    grants.push({ action, body, signal });
-    const result = await refresh?.(grants.length);
-    return {
-      ok: true,
-      json: async () => ({
-        clientId: 'client',
-        accessToken: 'updated',
-        refreshToken: 'rotated',
-        expiresIn: 120,
-        ...result,
-      }),
-    };
-  };
-  const stop = startSession(
-    'twitch',
-    api,
-    { chat: true, donation: false },
-    '',
-    (s) => states.push(s),
-    (event) => events.push(event)
-  );
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  startSession({
+    signal: controller.signal,
+    chat: true,
+    donation: false,
+    login: async () => ({ accessToken: 'initial', clientId: 'client', refreshToken: 'renewal', expiresIn: 90 }),
+    open: (options) => attempts.push(options),
+    refresh: async (refreshToken, signal) => {
+      grants.push({ refreshToken, signal });
+      const result = await refresh?.(grants.length);
+      return { clientId: 'client', accessToken: 'updated', refreshToken: 'rotated', expiresIn: 120, ...result };
+    },
+    change: (s) => states.push(s),
+    receive: (event) => events.push(event),
+  });
   t.after(stop);
   await settle();
   async function advance(ms) {
@@ -66,11 +51,10 @@ test('a scheduled renewal aborts old listeners, rotates the refresh token and ig
   assert.equal(old.donation, false);
   old.onReady();
   old.onEvent('before');
-  assert.deepEqual(f.states, ['authorizing', 'connecting', 'live']);
-  await f.advance(30000);
+  assert.deepEqual(f.states, ['connecting', 'live']);
+  await f.advance(45000);
   assert.equal(old.signal.aborted, true);
-  assert.deepEqual(f.grants[0].body, { refreshToken: 'renewal' });
-  assert.equal(f.grants[0].action, 'refresh');
+  assert.equal(f.grants[0].refreshToken, 'renewal');
   assert.equal(f.attempts[1].accessToken, 'updated');
   f.attempts[1].onReady();
   old.onEvent('stale');
@@ -79,7 +63,7 @@ test('a scheduled renewal aborts old listeners, rotates the refresh token and ig
   f.attempts[1].onEvent('after');
   assert.deepEqual(f.events, ['before', 'after']);
   await f.advance(60000);
-  assert.deepEqual(f.grants[1].body, { refreshToken: 'rotated' });
+  assert.equal(f.grants[1].refreshToken, 'rotated');
   f.stop();
   f.attempts[2].onEvent('closed');
   assert.deepEqual(f.events, ['before', 'after']);

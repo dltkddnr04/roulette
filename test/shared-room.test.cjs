@@ -7,7 +7,7 @@ const { SHARED_ROOM_PROTOCOL_VERSION, ROOM_VERSION_ERROR } = loadTypeScriptModul
 const { SharedRoomClient } = loadTypeScriptModule('src/sharedRoomClient.ts');
 const roomCode = 'ABCDEFGHJK';
 
-function makeRoom() {
+function makeRoom(env = {}) {
   let value;
   const sockets = [];
   const state = {
@@ -30,7 +30,7 @@ function makeRoom() {
       return sockets.filter((socket) => !socket.closed);
     },
   };
-  const room = new RoomDurableObject(state);
+  const room = new RoomDurableObject(state, env);
   function socket() {
     const socket = {
       messages: [],
@@ -74,7 +74,7 @@ function makeRoom() {
       value = JSON.stringify(record);
     },
     wake() {
-      return new RoomDurableObject(state);
+      return new RoomDurableObject(state, env);
     },
   };
 }
@@ -644,9 +644,10 @@ async function sendRoom(fixture, socket, message) {
   await fixture.room.webSocketMessage(socket, JSON.stringify(message));
 }
 
-async function entries(fixture, host, values, requestId = 'batch') {
-  await sendRoom(fixture, host, { type: 'host.entries', requestId, entries: values });
-  return host.messages.findLast((message) => message.type === 'entries.applied' && message.requestId === requestId);
+// Inject normalized provider output at the internal server boundary. The
+// Miniflare suite exercises actual provider sockets and host control frames.
+function entries(fixture, values) {
+  return fixture.room.applyStreamEntries(values);
 }
 
 async function roster(fixture, host, action) {
@@ -662,9 +663,7 @@ test('QR and stream entries share names and capacity, persist counts and hide ac
   await fixture.hello(guest, { role: 'guest', displayName: 'Alice' });
   const chat = entry(1, 11);
   const gift = entry(1, 12, 'donation', 2);
-  assert.deepEqual(await entries(fixture, host, [chat, gift, chat, gift]), {
-    type: 'entries.applied',
-    requestId: 'batch',
+  assert.deepEqual(await entries(fixture, [chat, gift, chat, gift]), {
     added: 3,
     skipped: 2,
     limited: 0,
@@ -684,26 +683,71 @@ test('QR and stream entries share names and capacity, persist counts and hide ac
       assert.equal(serialized.includes(secret), false);
   }
   const wake = fixture.wake();
-  await wake.webSocketMessage(
-    host,
-    JSON.stringify({
-      type: 'host.entries',
-      requestId: 'retry',
-      entries: [chat, gift],
-    })
-  );
-  assert.deepEqual(
-    host.messages.findLast((m) => m.requestId === 'retry'),
-    {
-      type: 'entries.applied',
-      requestId: 'retry',
-      added: 0,
-      skipped: 2,
-      limited: 0,
-    }
-  );
+  assert.deepEqual(await wake.applyStreamEntries([chat, gift]), { added: 0, skipped: 2, limited: 0 });
   state = fixture.state();
   assert.equal(state.participants[1].marbles, 3);
+});
+
+test('saved SOOP entries survive a v4 upgrade but cannot reconnect or earn more marbles', async () => {
+  const { applyRosterUpdate, parseRoomServerMessage, roomRoster } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
+  const fixture = makeRoom();
+  await fixture.create();
+  await fixture.hello(fixture.socket(), { role: 'guest', displayName: 'QR' });
+  const record = fixture.state();
+  record.protocolVersion = 4;
+  record.participants.push({
+    participantId: 'old-member',
+    displayName: 'Former viewer',
+    order: record.nextParticipantOrder++,
+    joinedAt: record.createdAt,
+    source: 'soop',
+    marbles: 3,
+    identity: digest(1),
+    chatJoined: true,
+  });
+  fixture.persist(record);
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', broadcastSession: 'b'.repeat(32) });
+  const snapshot = parseRoomServerMessage(host.messages.find((m) => m.type === 'snapshot')).snapshot;
+  assert.deepEqual(roomRoster(snapshot.participants), ['QR', 'Former viewer*3']);
+  assert.equal(snapshot.participants[1].identity, undefined);
+  assert.equal(snapshot.participants[1].source, 'legacy');
+  const update = {
+    type: 'roster.update',
+    roomCode: snapshot.roomCode,
+    revision: snapshot.revision + 1,
+    updatedAt: snapshot.updatedAt,
+    expiresAt: snapshot.expiresAt,
+    people: 2,
+    marbles: 5,
+    members: [{ ...snapshot.participants[1], marbles: 4 }],
+  };
+  assert.equal(parseRoomServerMessage(update), null);
+  assert.equal(applyRosterUpdate(snapshot, update), null);
+  assert.equal(parseRoomServerMessage({ ...update, members: [{ ...update.members[0], source: 'soop' }] }), null);
+  const control = {
+    type: 'host.broadcast',
+    source: 'soop',
+    id: 'a'.repeat(32),
+    ticket: 'x'.repeat(43),
+    settings: { chat: true, donation: true, multiply: true, step: 10, cap: 100, commands: '!join' },
+  };
+  for (const action of ['start', 'resume', 'configure', 'stop']) {
+    await sendRoom(fixture, host, { ...control, action });
+    assert.equal(host.messages.at(-1).code, 'invalid_message');
+  }
+  assert.deepEqual(await entries(fixture, [entry(1, 31, 'donation', 2, 10, 'Former viewer', 'soop')]), {
+    added: 0,
+    skipped: 1,
+    limited: 0,
+  });
+  assert.equal((await entries(fixture, [entry(2, 32)])).added, 1);
+  assert.deepEqual(roomRoster(fixture.state().participants), ['QR', 'Former viewer*3', 'Alice']);
+  assert.equal(fixture.state().participants[1].source, 'soop');
+  const next = applyRosterUpdate(snapshot, parseRoomServerMessage(host.messages.at(-1)));
+  assert.deepEqual(roomRoster(next.participants), ['QR', 'Former viewer*3', 'Alice']);
+  await roster(fixture, host, 'clear-broadcast');
+  assert.deepEqual(roomRoster(fixture.state().participants), ['QR']);
 });
 
 test('donation caps, global marble limit and clearing stream entries preserve QR and receipts', async () => {
@@ -714,72 +758,71 @@ test('donation caps, global marble limit and clearing stream entries preserve QR
   const guest = fixture.socket();
   await fixture.hello(guest, { role: 'guest', displayName: 'QR' });
   const gift = entry(1, 21, 'donation', 3, 3);
-  assert.equal((await entries(fixture, host, [gift, entry(1, 22), entry(1, 23, 'donation', 1)], 'cap')).added, 4);
+  assert.equal((await entries(fixture, [gift, entry(1, 22), entry(1, 23, 'donation', 1)])).added, 4);
   assert.equal(fixture.state().participants[1].marbles, 4);
   const large = entry(2, 24, 'donation', 1000, 1000, 'Large');
-  const receipt = await entries(fixture, host, [large], 'fill');
+  const receipt = await entries(fixture, [large]);
   assert.equal(receipt.added, 995);
   assert.equal(receipt.limited, 1);
   assert.equal(
     fixture.state().participants.reduce((sum, p) => sum + (p.marbles ?? 1), 0),
     1000
   );
-  assert.equal((await entries(fixture, host, [entry(3, 25)], 'full')).added, 0);
+  assert.equal((await entries(fixture, [entry(3, 25)])).added, 0);
   await roster(fixture, host, 'clear-broadcast');
   assert.equal(fixture.state().participants.length, 1);
   assert.equal(fixture.state().participants[0].displayName, 'QR');
-  assert.equal((await entries(fixture, host, [gift, large], 'late')).skipped, 2);
-  assert.equal((await entries(fixture, host, [entry(1, 26)], 'new')).added, 1);
+  assert.equal((await entries(fixture, [gift, large])).skipped, 2);
+  assert.equal((await entries(fixture, [entry(1, 26)])).added, 1);
 });
 
-test('only host may submit entries or change roster; invalid roles and oversized entries are rejected', async () => {
+test('all clients including hosts are forbidden to submit events and only hosts control providers', async () => {
   const fixture = makeRoom();
   await fixture.create();
   const host = fixture.socket();
-  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', broadcastSession: 'b'.repeat(32) });
   const guest = fixture.socket();
   await fixture.hello(guest, { role: 'guest', displayName: 'Guest' });
   const unknown = fixture.socket();
   await fixture.hello(unknown, { role: 'admin' });
   assert.equal(unknown.messages.at(-1).code, 'invalid_message');
-  for (const socket of [guest, unknown]) {
-    await sendRoom(fixture, socket, { type: 'host.entries', requestId: 'bad', entries: [entry(1, 1)] });
+  for (const socket of [host, guest, unknown]) {
+    await sendRoom(fixture, socket, {
+      type: 'host.entries',
+      requestId: 'bad',
+      entries: [entry(1, 1, 'donation', 100, 100)],
+    });
+    assert.equal(socket.messages.at(-1).code, 'invalid_message');
+    if (socket === host) continue;
+    await sendRoom(fixture, socket, { type: 'host.broadcast', action: 'stop', source: 'twitch', id: 'c'.repeat(32) });
     assert.equal(socket.messages.at(-1).code, 'not_authenticated');
     await roster(fixture, socket, 'clear-broadcast');
     assert.equal(socket.messages.at(-1).code, 'not_authenticated');
   }
-  const { parseRoomClientMessage } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
-  const parse = (values) => parseRoomClientMessage({ type: 'host.entries', requestId: 'x', entries: values });
-  assert.equal(parse(Array.from({ length: 65 }, (_, i) => entry(i + 1, i + 1))), null);
-  for (const bad of [
-    { ...entry(1, 1), identity: 'raw-user' },
-    { ...entry(1, 1), source: 'unknown' },
-    { ...entry(1, 1), source: 'toonation' },
-    { ...entry(1, 1), count: 2 },
-    { ...entry(1, 1), cap: 1001 },
-    { ...entry(1, 1), displayName: 'Alice*100' },
-  ])
-    assert.equal(parse([bad]), null);
   assert.equal(fixture.state().participants.length, 1);
 });
 
-test('host authorization endpoint requires the matching live host credential', async () => {
-  const fixture = makeRoom();
+test('OAuth authorization requires the active host, the correct room tab and a trusted origin', async () => {
+  const fixture = makeRoom({ BROADCAST_ORIGIN: 'https://example.test', TWITCH_CLIENT_ID: 'public-app' });
   await fixture.create();
-  const authorize = (token) =>
+  const tab = 'b'.repeat(32);
+  const authorize = (token, session = tab, origin = 'https://example.test') =>
     fixture.room.fetch(
-      new Request('https://example.test/internal/host', {
+      new Request(`${origin}/internal/broadcast/twitch/authorize`, {
         method: 'POST',
-        headers: token ? { authorization: `Bearer ${token}` } : {},
+        headers: token ? { authorization: `Bearer ${token}`, 'X-Room-Session': session } : {},
+        body: JSON.stringify({ id: 'c'.repeat(32), chat: true, donation: true }),
       })
     );
   assert.equal((await authorize('host-secret')).status, 403);
   const host = fixture.socket();
-  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', broadcastSession: tab });
   assert.equal((await authorize()).status, 403);
   assert.equal((await authorize('wrong')).status, 403);
-  assert.equal((await authorize('host-secret')).status, 204);
-  host.close();
+  assert.equal((await authorize('host-secret', 'a'.repeat(32))).status, 403);
+  assert.equal((await authorize('host-secret', tab, 'https://other.example')).status, 403);
+  assert.equal((await authorize('host-secret')).status, 200);
+  await fixture.room.webSocketClose(host);
   assert.equal((await authorize('host-secret')).status, 403);
 });
 
@@ -802,7 +845,7 @@ test('QR closure allows stream entries, existing guest resumes and scheduling', 
     resumeToken: joinedMessage.resumeToken,
   });
   assert.equal(resumed.messages.at(-1).type, 'joined');
-  assert.equal((await entries(fixture, host, [entry(1, 1)], 'stream')).added, 1);
+  assert.equal((await entries(fixture, [entry(1, 1)])).added, 1);
   await sendRoom(fixture, host, { type: 'host.schedule', requestId: 'schedule', replay, playback });
   assert.equal(fixture.state().scheduledRound.status, 'scheduled');
 });
@@ -824,8 +867,8 @@ test('at 1,000 marbles one QR update stays small and the incremental host roster
     const members = Array.from({ length: Math.min(64, 998 - start) }, (_, i) =>
       entry(start + i + 1, start + i + 1, 'chat', 1, 1, `시청자${start + i + 1}`)
     );
-    await entries(fixture, host, members, `batch-${start}`);
-    const update = host.messages.at(-2);
+    await entries(fixture, members);
+    const update = host.messages.at(-1);
     assert.equal(update.type, 'roster.update');
     assert.equal(update.members.length, members.length);
     socket.receive(update);
@@ -833,8 +876,8 @@ test('at 1,000 marbles one QR update stays small and the incremental host roster
   const before = client.currentSnapshot;
   assert.equal(before.participants.length, 998);
   const bonus = entry(1, 1402, 'donation', 1);
-  await entries(fixture, host, [bonus, bonus], 'bonus');
-  const changed = host.messages.at(-2);
+  await entries(fixture, [bonus, bonus]);
+  const changed = host.messages.at(-1);
   assert.equal(changed.members.length, 1);
   socket.receive(changed);
   socket.receive(changed);
@@ -900,7 +943,7 @@ test('preparation freezes the authoritative roster before any asynchronous local
     const late = fixture.socket();
     await fixture.hello(late, { role: 'guest', displayName: 'Late' });
     assert.equal(late.messages.at(-1).type, policy === 'next' ? 'joined' : 'error');
-    const receipt = await entries(fixture, host, [entry(1, 11), entry(1, 12, 'donation', 2)]);
+    const receipt = await entries(fixture, [entry(1, 11), entry(1, 12, 'donation', 2)]);
     assert.equal(receipt.added, policy === 'next' ? 3 : 0);
     assert.equal(frozen.participants.length, 1);
     const schedule = {
@@ -987,15 +1030,10 @@ test('next and pause policies apply to QR and stream admissions through schedule
       await fixture.hello(qr, { role: 'guest', displayName: `QR-${phase}` });
       assert.equal(qr.messages.at(-1).type, policy === 'pause' ? 'error' : 'joined');
       if (policy === 'pause') assert.equal(qr.messages.at(-1).code, 'joins_paused');
-      const receipt = await entries(
-        fixture,
-        host,
-        [
-          entry(phase === 'scheduled' ? 1 : 2, phase === 'scheduled' ? 11 : 12),
-          entry(phase === 'scheduled' ? 1 : 2, phase === 'scheduled' ? 21 : 22, 'donation', 1),
-        ],
-        phase
-      );
+      const receipt = await entries(fixture, [
+        entry(phase === 'scheduled' ? 1 : 2, phase === 'scheduled' ? 11 : 12),
+        entry(phase === 'scheduled' ? 1 : 2, phase === 'scheduled' ? 21 : 22, 'donation', 1),
+      ]);
       assert.equal(receipt.added, policy === 'pause' ? 0 : 2);
       assert.equal(receipt.skipped, policy === 'pause' ? 2 : 0);
       const resumed = fixture.socket();
@@ -1016,7 +1054,7 @@ test('next and pause policies apply to QR and stream admissions through schedule
     const after = fixture.socket();
     await fixture.hello(after, { role: 'guest', displayName: 'After' });
     assert.equal(after.messages.at(-1).type, 'joined');
-    assert.equal((await entries(fixture, host, [entry(3, 31)], 'after')).added, 1);
+    assert.equal((await entries(fixture, [entry(3, 31)])).added, 1);
   }
 });
 
@@ -1033,34 +1071,109 @@ test('v3 records migrate with QR participants and old sockets cannot authenticat
   const host = fixture.socket();
   await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
   const snapshot = host.messages.find((message) => message.type === 'snapshot').snapshot;
-  assert.equal(snapshot.protocolVersion, 4);
+  assert.equal(snapshot.protocolVersion, SHARED_ROOM_PROTOCOL_VERSION);
   assert.equal(snapshot.roundEntryPolicy, 'next');
   assert.equal(snapshot.participants[0].displayName, 'Legacy');
   const legacy = fixture.socket();
   await fixture.hello(legacy, { protocolVersion: 3, role: 'guest', displayName: 'Old' });
   assert.equal(legacy.messages.at(-1).code, 'protocol_mismatch');
-  assert.equal((await entries(fixture, host, [entry(1, 1)], 'migrated')).added, 1);
-  assert.equal(fixture.state().protocolVersion, 4);
+  assert.equal((await entries(fixture, [entry(1, 1)])).added, 1);
+  assert.equal(fixture.state().protocolVersion, SHARED_ROOM_PROTOCOL_VERSION);
 });
 
-test('a dropped entry batch can be retried after host reauthentication', async (t) => {
+test('same-tab reauthentication preserves the control session but a replacement gets a fresh one', async (t) => {
   const { sockets } = makeBrowser(t);
   const client = hostClient();
-  const old = await connectClient(client, sockets);
-  const values = [entry(1, 1, 'donation', 2)];
-  const pending = client.submitEntries(values);
-  assert.equal(old.sent.at(-1).type, 'host.entries');
-  old.close(1006);
-  await assert.rejects(pending, /disconnected/);
+  const first = await connectClient(client, sockets);
+  const tab = first.sent.find((m) => m.type === 'hello').broadcastSession;
+  assert.match(tab, /^[a-f0-9]{32}$/);
+  assert.equal(client.submitEntries, undefined);
+  first.close(1006);
   const reconnected = client.connect();
-  const current = sockets.at(-1);
-  current.open();
-  current.receive({ type: 'snapshot', snapshot: snapshot(1) });
+  const next = sockets.at(-1);
+  next.open();
+  next.receive({ type: 'snapshot', snapshot: snapshot(1) });
   await reconnected;
-  const retry = client.submitEntries(values);
-  const sent = current.sent.at(-1);
-  assert.deepEqual(sent.entries, values);
-  current.receive({ type: 'entries.applied', requestId: sent.requestId, added: 0, skipped: 1, limited: 0 });
-  assert.equal((await retry).skipped, 1);
+  assert.equal(next.sent.find((m) => m.type === 'hello').broadcastSession, tab);
+  const replacement = hostClient();
+  const other = await connectClient(replacement, sockets);
+  assert.notEqual(other.sent.find((m) => m.type === 'hello').broadcastSession, tab);
   client.disconnect();
+  replacement.disconnect();
+});
+
+test('a restored room tells only its authenticated host when ephemeral stream links are gone', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket(),
+    guest = fixture.socket(),
+    stranger = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', broadcastSession: 'f'.repeat(32) });
+  await fixture.hello(guest, { role: 'guest', displayName: 'Guest' });
+  const awakened = fixture.wake();
+  for (const socket of [host, guest, stranger]) {
+    await awakened.webSocketMessage(socket, JSON.stringify({ type: 'ping', id: 'ping-a', clientSentAt: Date.now() }));
+    const response = socket.messages.at(-1);
+    assert.equal(response.type, 'pong');
+    assert.deepEqual(response.streamIds, socket === host ? [] : undefined);
+  }
+});
+
+test('room writes and hibernation attachments exclude live grants, token pairs and overlay URLs', async (t) => {
+  const site = 'https://example.test';
+  const fixture = makeRoom({
+    BROADCAST_ORIGIN: site,
+    CHZZK_CLIENT_ID: 'mock-id',
+    CHZZK_CLIENT_SECRET: 'private-client-secret',
+  });
+  await fixture.create();
+  const host = fixture.socket();
+  const tab = 'd'.repeat(32);
+  const id = 'a'.repeat(32);
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', broadcastSession: tab });
+  t.after(() => fixture.room.disposeStreams());
+  const request = (action, body) =>
+    fixture.room.fetch(
+      new Request(`${site}/internal/broadcast/chzzk/${action}`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer host-secret', 'X-Room-Session': tab },
+        body: JSON.stringify(body),
+      })
+    );
+  const start = await request('authorize', { id, chat: true, donation: true });
+  const { state } = await start.json();
+  const proof = start.headers.get('set-cookie').split(';')[0].split('.')[1];
+  const { ticket } = await (await request('callback', { proof, state, code: 'private-grant' })).json();
+  const signals = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === 'https://openapi.chzzk.naver.com/auth/v1/token')
+      return Response.json({
+        content: { accessToken: 'private-access', refreshToken: 'private-refresh', expiresIn: 3600 },
+      });
+    if (url.includes('chzzk')) assert.equal(init.headers.Authorization, 'Bearer private-access');
+    signals.push(init.signal);
+    return new Promise((_, reject) =>
+      init.signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true })
+    );
+  });
+  const settings = { chat: true, donation: true, multiply: false, step: 1000, cap: 4, commands: 'private-command' };
+  const control = { type: 'host.broadcast', action: 'start', source: 'chzzk', id, settings };
+  await sendRoom(fixture, host, { ...control, ticket });
+  await sendRoom(fixture, host, {
+    ...control,
+    id: 'e'.repeat(32),
+    settings: { ...settings, chat: false },
+    source: 'toonation',
+    overlay: 'https://toon.at/widget/alertbox/private-widget',
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(signals.length, 2);
+  await roster(fixture, host, 'close-qr');
+  const stored = JSON.stringify(fixture.state());
+  assert.ok(!stored.includes(tab));
+  for (const data of [stored, JSON.stringify(host.attachment), JSON.stringify(host.messages)]) {
+    for (const secret of ['private-', ticket, proof, state]) assert.ok(!data.includes(secret));
+  }
+  await sendRoom(fixture, host, { type: 'host.close' });
+  assert.ok(signals.every((signal) => signal.aborted));
 });

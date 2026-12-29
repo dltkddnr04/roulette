@@ -32,6 +32,8 @@ function jsonResponse(body: unknown, status = 200): Response {
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+      'x-content-type-options': 'nosniff',
     },
   });
 }
@@ -132,12 +134,17 @@ async function forwardWebSocket(request: Request, env: Env, roomCode: string): P
 export async function fetch(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
 
+  const websocketMatch = /^\/api\/rooms\/([^/]+)\/ws$/.exec(url.pathname);
+  if (url.pathname === ROOM_CREATE_PATH || websocketMatch) {
+    const origin = request.headers.get('origin');
+    if (origin !== null && origin !== url.origin)
+      return jsonError('invalid_origin', 'Room access requires the same origin', 403);
+  }
   if (url.pathname === ROOM_CREATE_PATH) {
     if (request.method !== 'POST') return jsonError('method_not_allowed', 'Room creation requires POST', 405);
     return await createRoom(request, env);
   }
 
-  const websocketMatch = /^\/api\/rooms\/([^/]+)\/ws$/.exec(url.pathname);
   if (websocketMatch) return forwardWebSocket(request, env, websocketMatch[1]);
 
   if (

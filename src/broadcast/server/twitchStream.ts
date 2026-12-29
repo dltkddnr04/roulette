@@ -1,9 +1,10 @@
+import { providerJson } from './http';
+import { closeSocket, listenSocket, upgradeSocket, type WorkerSocket } from './socket';
 import type { BroadcastConnection, BroadcastEvent } from './types';
 
 const EVENTSUB = 'wss://eventsub.wss.twitch.tv/ws';
 const SUBSCRIPTIONS = 'https://api.twitch.tv/helix/eventsub/subscriptions';
 const VALIDATE = 'https://id.twitch.tv/oauth2/validate';
-const REQUEST_TIMEOUT = 10_000;
 const VALIDATION_INTERVAL = 60 * 60 * 1000;
 type Failure = Parameters<BroadcastConnection['onError']>[0];
 type RecordValue = Record<string, unknown>;
@@ -40,39 +41,36 @@ export function connectTwitch(connection: BroadcastConnection): void {
   let stopped = false;
   let ready = false;
   let broadcaster = '';
-  let active: WebSocket | null = null;
-  let pending: WebSocket | null = null;
-  const sockets = new Set<WebSocket>();
-  const requests = new Set<AbortController>();
-  const timers = new Map<WebSocket, ReturnType<typeof setTimeout>>();
+  const lifetime = new AbortController();
+  let active: WorkerSocket | null = null;
+  let pending: WorkerSocket | null = null;
+  let openingHandoff = false;
+  const sockets = new Set<WorkerSocket>();
+  const listeners = new Map<WorkerSocket, () => void>();
+  const timers = new Map<WorkerSocket, ReturnType<typeof setTimeout>>();
   const seen = new Set<string>();
   let validationTimer: ReturnType<typeof setInterval> | undefined;
 
-  function clearSocketTimer(socket: WebSocket) {
+  function clearSocketTimer(socket: WorkerSocket) {
     const timer = timers.get(socket);
     if (timer !== undefined) clearTimeout(timer);
     timers.delete(socket);
   }
 
-  function close(socket: WebSocket) {
+  function close(socket: WorkerSocket) {
     clearSocketTimer(socket);
     sockets.delete(socket);
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
-    try {
-      socket.close();
-    } catch {
-      /* Already closed. */
-    }
+    listeners.get(socket)?.();
+    listeners.delete(socket);
+    closeSocket(socket);
   }
 
   function stop() {
     if (stopped) return;
     stopped = true;
+    lifetime.abort();
     signal.removeEventListener('abort', stop);
     if (validationTimer !== undefined) clearInterval(validationTimer);
-    for (const request of requests) request.abort();
     for (const socket of sockets) close(socket);
     active = null;
     pending = null;
@@ -85,29 +83,17 @@ export function connectTwitch(connection: BroadcastConnection): void {
     connection.onError(reason);
   }
 
-  async function request(url: string, init: RequestInit): Promise<Response> {
-    const controller = new AbortController();
-    requests.add(controller);
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
-    try {
-      if (stopped) controller.abort();
-      return await fetch(url, { ...init, signal: controller.signal, redirect: 'error' });
-    } finally {
-      clearTimeout(timer);
-      requests.delete(controller);
-    }
-  }
-
   async function validate(): Promise<boolean> {
     try {
-      const response = await request(VALIDATE, { headers: { Authorization: `OAuth ${accessToken}` } });
+      const { status, data } = await providerJson(VALIDATE, {
+        signal: lifetime.signal,
+        headers: { Authorization: `OAuth ${accessToken}` },
+      });
       if (stopped) return false;
-      if (!response.ok) {
-        fail(response.status === 401 || response.status === 403 ? 'auth' : 'network');
+      if (status !== 200) {
+        fail(status === 401 ? 'auth' : status === 403 ? 'permission' : 'network');
         return false;
       }
-      const data = record(await response.json());
-      if (stopped) return false;
       if (
         data.client_id !== clientId ||
         typeof data.user_id !== 'string' ||
@@ -141,7 +127,8 @@ export function connectTwitch(connection: BroadcastConnection): void {
           type === 'channel.chat.message'
             ? { broadcaster_user_id: broadcaster, user_id: broadcaster }
             : { broadcaster_user_id: broadcaster };
-        const response = await request(SUBSCRIPTIONS, {
+        const { status } = await providerJson(SUBSCRIPTIONS, {
+          signal: lifetime.signal,
           method: 'POST',
           headers: {
             Authorization: `Bearer ${accessToken}`,
@@ -156,13 +143,13 @@ export function connectTwitch(connection: BroadcastConnection): void {
           }),
         });
         if (stopped) return;
-        if (!response.ok) {
+        if (status < 200 || status >= 300) {
           fail(
-            response.status === 401
+            status === 401
               ? 'auth'
-              : response.status === 403
+              : status === 403
                 ? 'permission'
-                : response.status === 400 || response.status === 404
+                : status === 400 || status === 404
                   ? 'unavailable'
                   : 'network'
           );
@@ -239,17 +226,24 @@ export function connectTwitch(connection: BroadcastConnection): void {
     connection.onEvent(result);
   }
 
-  function open(url: string, handoff: boolean) {
-    let socket: WebSocket;
+  async function open(url: string, handoff: boolean) {
+    if (handoff) openingHandoff = true;
+    let socket: WorkerSocket;
     try {
-      socket = new WebSocket(url);
+      socket = await upgradeSocket(url, lifetime.signal);
     } catch {
       fail('network');
       return;
     }
+    if (stopped) {
+      closeSocket(socket);
+      return;
+    }
     sockets.add(socket);
-    if (handoff) pending = socket;
-    else active = socket;
+    if (handoff) {
+      pending = socket;
+      openingHandoff = false;
+    } else active = socket;
     let welcomed = false;
     let keepaliveSeconds = 10;
     function watchdog(ms: number) {
@@ -260,8 +254,12 @@ export function connectTwitch(connection: BroadcastConnection): void {
       );
     }
     watchdog(15_000);
-    socket.onmessage = (message: MessageEvent) => {
-      if (stopped || typeof message.data !== 'string') return;
+    const receive = (message: MessageEvent) => {
+      if (stopped) return;
+      if (typeof message.data !== 'string' || message.data.length > 65_536) {
+        fail('network');
+        return;
+      }
       let frame: RecordValue;
       try {
         frame = record(JSON.parse(message.data));
@@ -309,21 +307,30 @@ export function connectTwitch(connection: BroadcastConnection): void {
           if (metadata.message_type === 'notification') notify(metadata, payload);
           else if (metadata.message_type === 'revocation') {
             const status = record(payload.subscription).status;
-            fail(status === 'authorization_revoked' ? 'auth' : status === 'user_removed' ? 'ended' : 'permission');
+            // An explicit revocation ends consent. Only ordinary token expiry
+            // can trigger a refresh and reopen the socket.
+            fail(status === 'user_removed' ? 'ended' : status === 'version_removed' ? 'unavailable' : 'permission');
           } else if (metadata.message_type === 'session_reconnect') {
             const next = reconnectUrl(session.reconnect_url);
-            if (!next || pending || socket !== active) {
+            if (!next || pending || openingHandoff || socket !== active) {
               fail('network');
               return;
             }
-            open(next, true);
+            void open(next, true);
           }
           break;
         }
       }
     };
-    socket.onerror = () => fail('network');
-    socket.onclose = () => fail('network');
+    try {
+      listeners.set(
+        socket,
+        listenSocket(socket, receive, () => fail('network'))
+      );
+      socket.accept();
+    } catch {
+      fail('network');
+    }
   }
 
   if (signal.aborted) return;
@@ -332,7 +339,7 @@ export function connectTwitch(connection: BroadcastConnection): void {
     fail('unavailable');
     return;
   }
-  if (typeof WebSocket === 'undefined' || typeof fetch === 'undefined') {
+  if (typeof fetch === 'undefined') {
     fail('unavailable');
     return;
   }
@@ -341,6 +348,6 @@ export function connectTwitch(connection: BroadcastConnection): void {
     validationTimer = setInterval(() => {
       void validate();
     }, VALIDATION_INTERVAL);
-    open(EVENTSUB, false);
+    void open(EVENTSUB, false);
   });
 }

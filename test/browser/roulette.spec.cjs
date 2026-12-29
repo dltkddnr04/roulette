@@ -49,6 +49,9 @@ test('startup defers physics on the join page and unused storage and recording o
   });
   const join = await page.goto('/join?room=1234567890');
   expect(join.headers()['cache-control'] ?? '').not.toContain('immutable');
+  expect(join.headers()['content-security-policy']).toContain("script-src 'self' 'wasm-unsafe-eval' 'sha256-");
+  expect(join.headers()['content-security-policy']).toContain("connect-src 'self'");
+  expect(join.headers()['x-content-type-options']).toBe('nosniff');
   await expect(page.locator('#participant-display-name')).toBeVisible();
   expect(wasmRequests).toHaveLength(0);
   expect(await page.evaluate(() => window.startup)).toEqual({ databases: [], streams: 0 });

@@ -2,22 +2,22 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
-const { connectTwitch } = loadTypeScriptModule('src/broadcast/twitch.ts');
+const { connectTwitch } = loadTypeScriptModule('src/broadcast/server/twitchStream.ts');
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
-const response = (data, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => data });
+const response = (data, status = 200) => Response.json(data, { status });
 const token = { client_id: 'client', user_id: '123', expires_in: 3600, scopes: ['user:read:chat', 'bits:read'] };
 
 function setup(t, options = {}) {
   const oldFetch = global.fetch;
-  const oldSocket = global.WebSocket;
   const sockets = [];
   const requests = [];
   const events = [];
   const errors = [];
   let ready = 0;
-  class Socket {
+  class Socket extends EventTarget {
     constructor(url) {
+      super();
       this.url = url;
       this.closed = false;
       sockets.push(this);
@@ -25,16 +25,32 @@ function setup(t, options = {}) {
     close() {
       this.closed = true;
     }
+    accept() {
+      assert.equal(this.listening, true);
+      this.accepted = true;
+    }
+    addEventListener(type, listener) {
+      if (type === 'message') this.listening = true;
+      super.addEventListener(type, listener);
+    }
     frame(type, payload = {}, metadata = {}) {
-      this.onmessage?.({ data: JSON.stringify({ metadata: { message_type: type, ...metadata }, payload }) });
+      this.dispatchEvent(
+        new MessageEvent('message', {
+          data: JSON.stringify({ metadata: { message_type: type, ...metadata }, payload }),
+        })
+      );
     }
     welcome(id = 'session') {
       this.frame('session_welcome', { session: { id, keepalive_timeout_seconds: 10 } });
     }
   }
-  global.WebSocket = Socket;
   global.fetch = async (url, init) => {
     requests.push({ url, init });
+    if (init.headers?.Upgrade === 'websocket') {
+      const upgrade = options.upgrade?.(url, init);
+      if (upgrade) return upgrade;
+      return { status: 101, webSocket: new Socket(url) };
+    }
     if (options.fetch) return options.fetch(url, init);
     return url.includes('/validate') ? response(token) : response({}, 202);
   };
@@ -42,7 +58,6 @@ function setup(t, options = {}) {
   t.after(() => {
     controller.abort();
     global.fetch = oldFetch;
-    global.WebSocket = oldSocket;
   });
   connectTwitch({
     clientId: 'client',
@@ -94,19 +109,23 @@ test('validates, subscribes to selected events, filters and deduplicates notific
   const h = setup(t);
   await flush();
   assert.equal(h.requests[0].init.headers.Authorization, 'OAuth secret');
-  assert.equal(h.sockets[0].url, 'wss://eventsub.wss.twitch.tv/ws');
+  assert.equal(h.sockets[0].url, 'https://eventsub.wss.twitch.tv/ws');
+  assert.equal(h.sockets[0].accepted, true);
+  assert.equal(h.requests[1].init.redirect, 'manual');
   const socket = h.sockets[0];
   socket.welcome();
   await flush();
   assert.equal(h.ready(), 1);
-  const subscriptions = h.requests.slice(1).map(({ init }) => JSON.parse(init.body));
+  const subscriptions = h.requests
+    .filter(({ init }) => init.method === 'POST')
+    .map(({ init }) => JSON.parse(init.body));
   assert.deepEqual(
     subscriptions.map((s) => s.type),
     ['channel.chat.message', 'channel.cheer']
   );
   assert.deepEqual(subscriptions[0].condition, { broadcaster_user_id: '123', user_id: '123' });
   assert.deepEqual(subscriptions[1].transport, { method: 'websocket', session_id: 'session' });
-  assert.equal(h.requests[1].init.headers.Authorization, 'Bearer secret');
+  assert.equal(h.requests[2].init.headers.Authorization, 'Bearer secret');
   socket.frame('notification', chatEvent());
   socket.frame('notification', chatEvent());
   socket.frame('notification', chatEvent({ broadcaster_user_id: '999' }));
@@ -133,20 +152,22 @@ test('handoff keeps the old socket until welcome and preserves deduplication', a
   old.frame('notification', chatEvent());
   old.frame('session_reconnect', { session: { reconnect_url: 'wss://eventsub.wss.twitch.tv/ws?session=next' } });
   assert.equal(old.closed, false);
+  await flush();
   const next = h.sockets[1];
   next.welcome('next');
   assert.equal(old.closed, true);
   next.frame('notification', chatEvent());
   assert.equal(h.events.length, 1);
-  assert.equal(h.requests.length, 3);
+  assert.equal(h.requests.filter(({ init }) => init.method === 'POST').length, 2);
   assert.equal(h.ready(), 1);
   const root = 'wss://eventsub.wss.twitch.tv?session=another';
   next.frame('session_reconnect', { session: { reconnect_url: root } });
+  await flush();
   const latest = h.sockets[2];
-  assert.equal(latest.url, root);
+  assert.equal(latest.url, 'https://eventsub.wss.twitch.tv/?session=another');
   latest.welcome('another');
   latest.frame('revocation', { subscription: { status: 'authorization_revoked' } });
-  assert.deepEqual(h.errors, ['auth']);
+  assert.deepEqual(h.errors, ['permission']);
   assert.equal(next.closed, true);
   assert.equal(latest.closed, true);
 });
@@ -190,4 +211,61 @@ test('aborting during validation prevents opening and reporting an error', async
   await flush();
   assert.equal(h.sockets.length, 0);
   assert.deepEqual(h.errors, []);
+});
+
+test('abort closes an upgrade that arrives late during handoff without accepting it', async (t) => {
+  let finish;
+  let upgrades = 0;
+  const h = setup(t, {
+    upgrade: () =>
+      ++upgrades === 2
+        ? new Promise((resolve) => {
+            finish = resolve;
+          })
+        : undefined,
+  });
+  await flush();
+  const old = h.sockets[0];
+  old.welcome();
+  await flush();
+  old.frame('session_reconnect', { session: { reconnect_url: 'wss://eventsub.wss.twitch.tv/ws?session=next' } });
+  const late = {
+    accepted: false,
+    closed: false,
+    accept() {
+      this.accepted = true;
+    },
+    close() {
+      this.closed = true;
+    },
+  };
+  h.controller.abort();
+  finish({ status: 101, webSocket: late });
+  await flush();
+  assert.equal(old.closed, true);
+  assert.equal(late.closed, true);
+  assert.equal(late.accepted, false);
+  assert.deepEqual(h.errors, []);
+});
+
+test('rejects upgrade redirects', async (t) => {
+  const h = setup(t, { upgrade: () => ({ status: 302 }) });
+  await flush();
+  assert.deepEqual(h.errors, ['network']);
+  assert.equal(h.requests.filter(({ init }) => init.headers?.Upgrade).length, 1);
+});
+
+test('rejects oversized socket frames', async (t) => {
+  const h = setup(t);
+  await flush();
+  h.sockets[0].dispatchEvent(new MessageEvent('message', { data: 'x'.repeat(65_537) }));
+  assert.deepEqual(h.errors, ['network']);
+  assert.equal(h.sockets[0].closed, true);
+});
+
+test('a large validation response cannot allocate an unbounded body or open EventSub', async (t) => {
+  const h = setup(t, { fetch: async () => response({ ...token, unused: 'x'.repeat(65536) }) });
+  await flush();
+  assert.deepEqual(h.errors, ['network']);
+  assert.equal(h.sockets.length, 0);
 });

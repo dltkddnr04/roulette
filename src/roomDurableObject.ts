@@ -1,5 +1,11 @@
-import { admitEntries, type StoredMember } from './broadcast/enrollment';
+import { validLinkId } from './broadcast/control';
 import { isPlatform } from './broadcast/platforms';
+import type { BroadcastBindings } from './broadcast/server/authorization';
+import { admitEntries, type StoredMember } from './broadcast/server/enrollment';
+import type { BroadcastEntry, EntryTarget } from './broadcast/server/entries';
+import { reply } from './broadcast/server/http';
+import { RoomStreams } from './broadcast/server/room';
+import { allowedOrigin } from './broadcast/server/routes';
 import {
   entriesPaused,
   isValidRoomCode,
@@ -49,6 +55,7 @@ type RoomRole = 'unknown' | 'host' | 'guest';
 
 type SocketAttachment = Readonly<{
   role: RoomRole;
+  broadcastSession?: string;
   authenticated: boolean;
   participantId?: string;
   supportsPhysicsTickCatchUp?: true;
@@ -124,7 +131,9 @@ interface DurableObjectStateLike {
 type JsonRecord = Record<string, unknown>;
 
 function publicMember({ participantId, displayName, joinedAt, order, source, marbles }: StoredMember): RoomParticipant {
-  return { participantId, displayName, joinedAt, order, ...(source && { source, marbles }) };
+  const member = { participantId, displayName, joinedAt, order };
+  if (!source) return member;
+  return { ...member, source: isPlatform(source) ? source : 'legacy', marbles };
 }
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -319,6 +328,7 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
   if (
     // Old room records and unversioned replays remain readable after an upgrade.
     (value.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION &&
+      value.protocolVersion !== 4 &&
       value.protocolVersion !== 3 &&
       value.protocolVersion !== 2 &&
       value.protocolVersion !== 1) ||
@@ -370,7 +380,7 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
     if (participant.source === undefined && isValidHash(participant.resumeTokenHash)) {
       participants.push({ ...base, resumeTokenHash: participant.resumeTokenHash });
     } else if (
-      isPlatform(participant.source) &&
+      (participant.source === 'soop' || isPlatform(participant.source)) &&
       isValidHash(participant.identity) &&
       isSafeInteger(participant.marbles) &&
       participant.marbles > 0 &&
@@ -473,6 +483,7 @@ function attachmentRole(value: unknown): SocketAttachment {
   return {
     role,
     authenticated: value.authenticated,
+    ...(role === 'host' && validLinkId(value.broadcastSession) && { broadcastSession: value.broadcastSession }),
     ...(typeof participantId === 'string' ? { participantId } : {}),
     ...(supportsPhysicsTickCatchUp === true ? { supportsPhysicsTickCatchUp: true as const } : {}),
   };
@@ -494,7 +505,13 @@ function messageByteLength(value: string): number {
 export class RoomDurableObject {
   private readonly attachments = new WeakMap<object, SocketAttachment>();
 
-  constructor(private readonly state: DurableObjectStateLike) {
+  private streams?: RoomStreams;
+  private admission: EntryTarget['currentSnapshot'] = null;
+
+  constructor(
+    private readonly state: DurableObjectStateLike,
+    private readonly env: BroadcastBindings = {}
+  ) {
     this.ensureTable();
   }
 
@@ -502,22 +519,22 @@ export class RoomDurableObject {
     try {
       const url = new URL(request.url);
       if (url.pathname === '/internal/create') return await this.handleCreate(request);
-      if (url.pathname === '/internal/host' && request.method === 'POST') {
-        // Only forward the host credential here. Provider tokens and overlay
-        // URLs are never part of Durable Object storage or socket attachments.
+      const streamPath = /^\/internal\/broadcast\/([a-z]+)\/(authorize|callback)$/.exec(url.pathname);
+      if (streamPath && request.method === 'POST') {
+        if (!allowedOrigin(url, this.env)) return reply(403);
+        const [, source, action] = streamPath;
+        const data = await this.readJsonBody(request, MAX_INTERNAL_CREATE_BODY_BYTES);
+        if (!data) return reply(400);
         const token = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{1,256})$/)?.[1];
-        const digest = token && (await hashSecret(token));
-        const room = digest ? this.readState() : null;
-        if (
-          !room ||
-          !digest ||
-          !equalSecrets(digest, room.hostTokenHash) ||
-          room.status !== 'open' ||
-          room.expiresAt <= Date.now() ||
-          !this.isHostConnected()
-        )
-          return new Response(null, { status: 403 });
-        return new Response(null, { status: 204 });
+        const digest = action === 'authorize' && token ? await hashSecret(token) : null;
+        const state = this.readState();
+        const tab = this.hostTab();
+        if (!state || state.status !== 'open' || state.expiresAt <= Date.now() || !tab) return reply(403);
+        if (action === 'authorize') {
+          if (!digest || !equalSecrets(digest, state.hostTokenHash) || tab !== request.headers.get('x-room-session'))
+            return reply(403);
+        } else if (!this.streams || this.streams.tab !== tab) return reply(403);
+        return await this.streamsFor(tab, state).request(source, action, url.origin, data);
       }
       if (url.pathname !== '/ws') return jsonError('not_found', 'Room route not found', 404);
       return await this.handleWebSocket(request);
@@ -617,6 +634,7 @@ export class RoomDurableObject {
     this.setAttachment(socket, { role: 'unknown', authenticated: false });
     this.safeClose(socket, code >= 3000 && code <= 4999 ? code : 1000, '');
     if (!attachment.authenticated || attachment.role !== 'host' || this.isHostConnected()) return;
+    this.streams?.disconnected(() => this.disposeStreams());
 
     const state = this.readState();
     if (!state) return;
@@ -662,6 +680,15 @@ export class RoomDurableObject {
     }
   }
 
+  private updateAdmission(state: PersistedRoomState) {
+    this.admission = {
+      status: state.status,
+      roundEntryPolicy: state.roundEntryPolicy,
+      ...(state.preparation && { preparation: { id: state.preparation.id } }),
+      ...(state.scheduledRound && { scheduledRound: { status: state.scheduledRound.status } }),
+    };
+  }
+
   private writeState(state: PersistedRoomState): void {
     this.ensureTable();
     this.state.storage.sql.exec(
@@ -670,6 +697,7 @@ export class RoomDurableObject {
       ROOM_STATE_ID,
       JSON.stringify(state)
     );
+    if (this.streams) this.updateAdmission(state);
   }
 
   private deleteState(): void {
@@ -768,11 +796,17 @@ export class RoomDurableObject {
 
   private async handleMessage(socket: RoomWebSocket, message: RoomClientMessage): Promise<void> {
     if (message.type === 'ping') {
+      // A hibernating room socket can outlive in-memory OAuth sessions.
+      // Reconcile only the owner's link handles on the existing clock ping.
+      const owner = this.getAttachment(socket);
+      const includeLinks = owner.authenticated && owner.role === 'host' && owner.broadcastSession;
+      if (includeLinks && this.streams?.tab === owner.broadcastSession) this.streams?.heartbeat();
       this.send(socket, {
         type: 'pong',
         id: message.id,
         clientSentAt: message.clientSentAt,
         serverTime: Date.now(),
+        ...(includeLinks && { streamIds: this.streams?.activeIds() ?? [] }),
       });
       return;
     }
@@ -782,12 +816,15 @@ export class RoomDurableObject {
     }
 
     const attachment = this.getAttachment(socket);
-    if (
-      message.type === 'host.entries' ||
-      message.type === 'host.roster' ||
-      message.type === 'host.prepare' ||
-      message.type === 'host.release'
-    ) {
+    if (message.type === 'host.broadcast') {
+      if (!this.requireHost(socket, attachment) || !attachment.broadcastSession) return;
+      const state = this.readState();
+      if (!state || state.status !== 'open' || state.expiresAt <= Date.now()) {
+        this.sendError(socket, 'room_closed', 'Room is closed');
+        return;
+      }
+      this.streamsFor(attachment.broadcastSession, state).control(message);
+    } else if (message.type === 'host.roster' || message.type === 'host.prepare' || message.type === 'host.release') {
       await this.handleRoster(socket, attachment, message);
     } else if (message.type === 'host.schedule') {
       await this.handleSchedule(socket, attachment, message);
@@ -1064,9 +1101,12 @@ export class RoomDurableObject {
       return;
     }
 
+    if (this.streams?.tab !== message.broadcastSession) this.disposeStreams();
+    this.streams?.connected();
     this.setAttachment(socket, {
       role: 'host',
       authenticated: true,
+      ...(message.broadcastSession && { broadcastSession: message.broadcastSession }),
       ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
     });
     this.replaceOlderHostSockets(socket);
@@ -1192,13 +1232,87 @@ export class RoomDurableObject {
     this.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
   }
 
+  private hostTab() {
+    for (const socket of this.liveSockets()) {
+      const a = this.getAttachment(socket);
+      if (a.authenticated && a.role === 'host') return a.broadcastSession;
+    }
+    return undefined;
+  }
+
+  private streamsFor(tab: string, state: PersistedRoomState): RoomStreams {
+    if (this.streams?.tab === tab) return this.streams;
+    this.disposeStreams();
+    this.updateAdmission(state);
+    const room = this;
+    this.streams = new RoomStreams(
+      tab,
+      this.env,
+      {
+        roomCode: state.roomCode,
+        get currentSnapshot() {
+          return room.admission;
+        },
+        get status() {
+          return room.streams?.tab === tab ? 'connected' : 'closed';
+        },
+        submitEntries: (entries) => this.applyStreamEntries(entries),
+      },
+      (notice) => {
+        for (const socket of this.liveSockets()) {
+          const a = this.getAttachment(socket);
+          if (a.authenticated && a.role === 'host' && a.broadcastSession === tab) this.send(socket, notice);
+        }
+      }
+    );
+    return this.streams;
+  }
+
+  private disposeStreams() {
+    this.streams?.dispose();
+    this.streams = undefined;
+    this.admission = null;
+  }
+
+  // Only server connectors can call this. No host-supplied identity,
+  // arbitrary payment count or raw platform message crosses the wire.
+  private async applyStreamEntries(entries: readonly BroadcastEntry[]) {
+    const state = this.readState();
+    const now = Date.now();
+    if (!state || state.status !== 'open' || now >= state.expiresAt || entriesPaused(state))
+      return { added: 0, skipped: entries.length, limited: 0 };
+    const previous = state.participants.slice();
+    const result = admitEntries(state, entries, now, () => generateToken(18));
+    if (result.added) {
+      this.saveRoster(state, now);
+      this.broadcastRoster(
+        state,
+        state.participants.filter((member, index) => member !== previous[index])
+      );
+      await this.scheduleAlarm(state);
+    }
+    return result;
+  }
+
   private async handleRoster(
     socket: RoomWebSocket,
     attachment: SocketAttachment,
-    message: Extract<RoomClientMessage, { type: 'host.entries' | 'host.roster' | 'host.prepare' | 'host.release' }>
+    message: Extract<RoomClientMessage, { type: 'host.roster' | 'host.prepare' | 'host.release' }>
   ): Promise<void> {
     const requestId = message.type === 'host.roster' ? undefined : message.requestId;
     if (!this.requireHost(socket, attachment, requestId)) return;
+    if (message.type === 'host.prepare' && this.streams) {
+      // Resolve pending digests before taking a snapshot, then revalidate the
+      // owner and re-read the room. Other WebSocket events may interleave.
+      try {
+        await this.streams.flush();
+      } catch {
+        this.sendError(socket, 'room_unavailable', 'Broadcast entries could not be confirmed.', requestId);
+        return;
+      }
+      if (!this.liveSockets().includes(socket) || !this.requireHost(socket, this.getAttachment(socket), requestId))
+        return;
+    }
     const state = this.readState();
     const now = Date.now();
     if (!state || state.status !== 'open' || now >= state.expiresAt) {
@@ -1208,22 +1322,6 @@ export class RoomDurableObject {
     if (message.type === 'host.release') {
       if (message.requestId !== state.preparation?.id) return;
       this.releasePreparation(state);
-    } else if (message.type === 'host.entries') {
-      const previous = state.participants.slice();
-      const result = entriesPaused(state)
-        ? { added: 0, skipped: message.entries.length, limited: 0 }
-        : admitEntries(state, message.entries, now, () => generateToken(18));
-      if (result.added > 0) {
-        this.saveRoster(state, now);
-        // admitEntries appends people and replaces changed records. Deliver
-        // each affected member once, ahead of the host's batch receipt.
-        this.broadcastRoster(
-          state,
-          state.participants.filter((member, index) => member !== previous[index])
-        );
-      }
-      this.send(socket, { type: 'entries.applied', requestId: message.requestId, ...result });
-      if (!result.added) return;
     } else {
       if (
         state.preparation ||
@@ -1243,6 +1341,7 @@ export class RoomDurableObject {
         };
         if (state.scheduledRound?.status === 'cancelled') state.scheduledRound = undefined;
       } else if (message.action === 'clear-broadcast') {
+        this.streams?.clear();
         state.participants = state.participants.filter((member) => !member.source);
       } else if (message.action === 'next' || message.action === 'pause') {
         state.roundEntryPolicy = message.action;
@@ -1488,6 +1587,7 @@ export class RoomDurableObject {
     }
 
     const now = Date.now();
+    this.disposeStreams();
     state.status = 'closed';
     state.preparation = undefined;
     state.joinsOpen = false;
@@ -1562,6 +1662,7 @@ export class RoomDurableObject {
 
   private async expireRoom(state: PersistedRoomState): Promise<void> {
     if (state.status === 'expired') return;
+    this.disposeStreams();
     state.status = 'expired';
     state.preparation = undefined;
     state.joinsOpen = false;
@@ -1750,7 +1851,10 @@ export class RoomDurableObject {
     for (const socket of this.liveSockets()) {
       if (socket === current) continue;
       const attachment = this.getAttachment(socket);
-      if (attachment.authenticated && attachment.role === 'host') this.safeClose(socket, 4001, 'replaced');
+      if (attachment.authenticated && attachment.role === 'host') {
+        this.setAttachment(socket, { role: 'unknown', authenticated: false });
+        this.safeClose(socket, 4001, 'replaced');
+      }
     }
   }
 
@@ -1774,6 +1878,7 @@ export class RoomDurableObject {
     const copy: SocketAttachment = {
       role: attachment.role,
       authenticated: attachment.authenticated,
+      ...(attachment.broadcastSession && { broadcastSession: attachment.broadcastSession }),
       ...(attachment.participantId ? { participantId: attachment.participantId } : {}),
       ...(attachment.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
     };

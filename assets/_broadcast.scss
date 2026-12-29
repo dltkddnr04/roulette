@@ -198,8 +198,7 @@ dialog.broadcast {
   @media (max-width: 560px) {
     .broadcast-content { padding: 14px 16px 18px; }
     header { padding: 11px 12px 11px 16px; }
-    .broadcast-sources { display: grid; grid-template-columns: 1fr 1fr; }
-    .broadcast-sources button { white-space: normal; }
+    .broadcast-sources button { min-width: 0; padding-inline: 3px; white-space: normal; overflow-wrap: anywhere; }
     .broadcast-connection strong { font-size: 15px; }
     .broadcast-numbers { align-items: flex-end; }
     .broadcast-numbers label { min-width: 110px; }

@@ -1,9 +1,9 @@
 import { Radio, X } from 'lucide-react';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { parseCommands } from '../../broadcast/entries';
 import type { BroadcastHost } from '../../broadcast/host';
 import { type Platform, platformIds, platforms } from '../../broadcast/platforms';
+import { parseCommands } from '../../broadcast/rules';
 import { active, type SessionStatus } from '../../broadcast/session';
 import { translate as t } from '../../localization';
 import { type RoomSnapshot, roomMarbles } from '../../sharedRoomProtocol';
@@ -21,7 +21,9 @@ const labels: Record<SessionStatus, string> = {
   ended: 'The stream has ended.',
   overlay: 'Check the integrated alert box URL.',
   popup: 'Allow pop-ups to log in.',
+  busy: 'Finish or cancel the login in the other tab first.',
   unconfigured: 'App setup required',
+  limited: 'Too many connection attempts. Try again in a minute.',
   cancelled: 'Disconnected',
 };
 
@@ -121,7 +123,7 @@ export function BroadcastSettings({ host, snapshot, locked }: Props) {
                 >
                   <div className="broadcast-connection">
                     <div>
-                      <strong>{t(id === 'soop' ? 'SOOP (formerly AfreecaTV)' : platform.label)}</strong>
+                      <strong>{t(platform.label)}</strong>
                       <output className={status === 'live' ? 'broadcast-live' : ''}>
                         {t(configured ? labels[status] : 'App setup required')}
                       </output>

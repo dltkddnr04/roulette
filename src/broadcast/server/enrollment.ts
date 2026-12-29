@@ -3,13 +3,15 @@ import {
   roomMarbles,
   SHARED_ROOM_MAX_DISPLAY_NAME_LENGTH,
   SHARED_ROOM_MAX_PARTICIPANTS,
-} from '../sharedRoomProtocol';
-import { type BroadcastEntry, type Platform, platforms } from './platforms';
+} from '../../sharedRoomProtocol';
+import { isPlatform, type Platform, platforms } from '../platforms';
+import type { BroadcastEntry } from './entries';
 
-export type StoredMember = RoomParticipant &
+// A retired source is valid only for saved rooms. Never use it to authorize an entry.
+export type StoredMember = Omit<RoomParticipant, 'source'> &
   (
     | { source?: undefined; resumeTokenHash: string }
-    | { source: Platform; marbles: number; identity: string; chatJoined: boolean }
+    | { source: Platform | 'soop'; marbles: number; identity: string; chatJoined: boolean }
   );
 
 type Enrollment = {
@@ -45,6 +47,10 @@ export function admitEntries(state: Enrollment, entries: readonly BroadcastEntry
   let skipped = 0;
   let limited = 0;
   for (const entry of entries) {
+    if (!isPlatform(entry.source)) {
+      skipped++;
+      continue;
+    }
     const account = `${entry.source}:${entry.identity}`;
     const index = byAccount.get(account);
     const existing = index === undefined ? undefined : state.participants[index];

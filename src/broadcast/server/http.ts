@@ -43,7 +43,9 @@ export async function boundedText(message: Request | Response, limit: number): P
 
 /** Never relay raw provider responses or follow redirects with credentials. */
 export async function providerJson(url: string, init: RequestInit): Promise<{ status: number; data: Json }> {
-  const response = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(12000) });
+  const timeout = AbortSignal.timeout(12000);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  const response = await fetch(url, { ...init, redirect: 'error', cache: 'no-store', signal });
   const text = await boundedText(response, 64 * 1024);
   const result = response.ok && text ? object(JSON.parse(text)) : {};
   const status = typeof result.code === 'number' && result.code >= 400 ? result.code : response.status;

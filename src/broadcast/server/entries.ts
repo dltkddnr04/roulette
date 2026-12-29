@@ -1,29 +1,23 @@
-import type { SharedRoomClient } from '../sharedRoomClient';
 import {
   entriesPaused,
   isValidRoomDisplayName,
   normalizeRoomDisplayName,
   SHARED_ROOM_MAX_PARTICIPANTS,
-} from '../sharedRoomProtocol';
-import { type BroadcastEntry, MAX_ENTRY_BATCH, type Platform, platforms } from './platforms';
+} from '../../sharedRoomProtocol';
+import { isPlatform, MAX_ENTRY_BATCH, type Platform, platforms } from '../platforms';
+import type { EntryRules } from '../rules';
 import type { BroadcastEvent } from './types';
 
-export type EntryRules = Readonly<{
-  chat: boolean;
-  donation: boolean;
-  multiply: boolean;
-  step: number;
+/** Only this normalized form can reach roster storage. No raw IDs, messages or credentials. */
+export type BroadcastEntry = Readonly<{
+  source: Platform;
+  identity: string;
+  eventId: string;
+  displayName: string;
+  kind: 'chat' | 'donation';
+  count: number;
   cap: number;
 }>;
-
-export const DEFAULT_COMMANDS = '!참가, !join, /join';
-
-export function parseCommands(input: string): string[] {
-  return input
-    .split(',')
-    .map((command) => command.trim().toLowerCase())
-    .filter((command) => command.length > 0 && command.length <= 40);
-}
 
 export function donationMarbles(amount: number, rules: EntryRules): number {
   if (
@@ -55,6 +49,7 @@ export function prepareEntry(
   rules: EntryRules,
   commands: readonly string[]
 ): PendingEntry | null {
+  if (!isPlatform(source)) return null;
   let count = 1;
   if (event.type === 'chat') {
     if (!rules.chat || !platforms[source].chat || !commands.includes(event.text.trim().toLowerCase())) return null;
@@ -84,10 +79,15 @@ export function prepareEntry(
   };
 }
 
-type Room = Pick<SharedRoomClient, 'currentSnapshot' | 'roomCode' | 'status' | 'submitEntries'>;
+export interface EntryTarget {
+  readonly currentSnapshot: ({ status: string } & Parameters<typeof entriesPaused>[0]) | null;
+  readonly roomCode: string;
+  readonly status: 'connected' | 'closed';
+  submitEntries(entries: readonly BroadcastEntry[]): Promise<{ limited: number }>;
+}
 
 /** Coalesce bursts into a single write and fan-out, retaining order across
- * async hashing and redelivering unacknowledged batches after a reconnect. */
+ * async hashing and retrying a transient room write. */
 export class EntryQueue {
   private readonly queue: PendingEntry[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
@@ -97,7 +97,7 @@ export class EntryQueue {
   private acknowledged = 0;
 
   constructor(
-    private readonly room: Room,
+    private readonly room: EntryTarget,
     private readonly report: (limited: number, failed: boolean) => void
   ) {}
 
@@ -131,9 +131,8 @@ export class EntryQueue {
       return Promise.reject(new Error('Shared room is not connected'));
     }
     const batch = this.queue.slice(0, MAX_ENTRY_BATCH);
-    // Clearing the roster retires even an in-flight batch. A sent frame is
-    // already ahead of the clear frame on this socket. Never retry it or
-    // remove new entries when its delayed receipt arrives.
+    // Clearing the roster retires an in-flight batch. Never retry it or
+    // remove new entries when its asynchronous write returns.
     const retired = () => this.closed || this.queue[0] !== batch[0];
     this.pending = Promise.all(batch.map((resolve) => resolve()))
       .then(async (entries) => {

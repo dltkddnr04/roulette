@@ -4,6 +4,17 @@
   "main": "src/worker.ts",
   "compatibility_date": "2026-08-30",
   "compatibility_flags": ["enable_request_signal", "fetch_redirect_error"],
+  // OAuth redirects include short-lived grant codes. Also avoid capturing
+  // WebSocket events, which may contain a private alert box URL.
+  "observability": {
+    "enabled": false,
+    "redact_query_string": true,
+    "logs": { "invocation_logs": false },
+    "traces": { "enabled": false }
+  },
+  "vars": {
+    "BROADCAST_ORIGIN": "https://marble-roulette.alice-data-lab.workers.dev"
+  },
   "assets": {
     "directory": "./dist",
     "run_worker_first": ["/api/*"],

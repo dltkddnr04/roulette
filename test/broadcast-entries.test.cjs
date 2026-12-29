@@ -2,10 +2,10 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
-const { DEFAULT_COMMANDS, donationMarbles, EntryQueue, prepareEntry, parseCommands } =
-  loadTypeScriptModule('src/broadcast/entries.ts');
+const { DEFAULT_COMMANDS, parseCommands } = loadTypeScriptModule('src/broadcast/rules.ts');
+const { donationMarbles, EntryQueue, prepareEntry } = loadTypeScriptModule('src/broadcast/server/entries.ts');
 const normalizeEntry = (...args) => prepareEntry(...args)?.() ?? null;
-const { admitEntries } = loadTypeScriptModule('src/broadcast/enrollment.ts');
+const { admitEntries } = loadTypeScriptModule('src/broadcast/server/enrollment.ts');
 const { MAX_ENTRY_BATCH } = loadTypeScriptModule('src/broadcast/platforms.ts');
 const { roomRoster } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
 const rules = { chat: true, donation: true, multiply: true, step: 1000, cap: 100 };
@@ -27,7 +27,11 @@ test('join commands are exact, case insensitive, configurable and disabled for o
     assert.equal(map(message), null);
   assert.equal(map('!참가', { chat: false }), null);
   assert.equal(map('!참가', {}, 'toonation'), null);
-  assert.equal(normalizeEntry('ABC', 'soop', chat, rules, []), null);
+  assert.equal(normalizeEntry('ABC', 'chzzk', chat, rules, []), null);
+});
+
+test('retired providers cannot issue either chat or donation entries', () => {
+  for (const event of [chat, gift]) assert.equal(normalizeEntry('ABC', 'soop', event, rules, commands), null);
 });
 
 test('each donation uses the configured native unit and is floored before the limited grant', () => {
@@ -96,7 +100,7 @@ test('same account retains its name and has separate chat and donation limits ac
   const add = async (...events) =>
     admitEntries(
       state,
-      await Promise.all(events.map((event) => normalizeEntry('ABC', 'soop', event, { ...rules, cap: 5 }, commands))),
+      await Promise.all(events.map((event) => normalizeEntry('ABC', 'chzzk', event, { ...rules, cap: 5 }, commands))),
       1,
       () => String(state.participants.length)
     );

@@ -1,15 +1,9 @@
 import type { Platform } from './platforms';
-import type { BroadcastRequest } from './types';
-
-export type Credentials = {
-  clientId: string;
-  accessToken: string;
-  refreshToken?: string;
-  expiresIn?: number;
-};
 
 export class LoginFailure extends Error {
-  constructor(readonly reason: 'popup' | 'auth' | 'permission' | 'unconfigured' | 'cancelled' | 'network') {
+  constructor(
+    readonly reason: 'popup' | 'busy' | 'limited' | 'auth' | 'permission' | 'unconfigured' | 'cancelled' | 'network'
+  ) {
     super(reason);
   }
 }
@@ -20,35 +14,20 @@ async function read(response: Response) {
     throw new LoginFailure(
       error?.error === 'unconfigured'
         ? 'unconfigured'
-        : response.status === 401
-          ? 'auth'
-          : response.status === 403
-            ? 'permission'
-            : 'network'
+        : response.status === 429
+          ? 'limited'
+          : response.status === 401
+            ? 'auth'
+            : response.status === 403
+              ? 'permission'
+              : 'network'
     );
   }
   return response.json();
 }
 
-export async function credentials(
-  api: BroadcastRequest,
-  action: 'exchange' | 'refresh',
-  data: Record<string, unknown>,
-  signal: AbortSignal
-): Promise<Credentials> {
-  const result = await read(await api(action, data, signal));
-  if (!result?.accessToken || !result.clientId) throw new LoginFailure('auth');
-  return result as Credentials;
-}
-
 /** Called directly by the click handler so the login window is a user gesture. */
-export async function login(
-  source: Platform,
-  api: BroadcastRequest,
-  chat: boolean,
-  donation: boolean,
-  signal: AbortSignal
-): Promise<Credentials> {
+export async function login(source: Platform, begin: () => Promise<Response>, signal: AbortSignal): Promise<string> {
   const popup = window.open('about:blank', '_blank', 'popup,width=530,height=730');
   if (!popup) throw new LoginFailure('popup');
   const close = () => {
@@ -59,22 +38,26 @@ export async function login(
     }
   };
   signal.addEventListener('abort', close, { once: true });
-  try {
+  const authorize = async () => {
+    if (signal.aborted || popup.closed) throw new LoginFailure('cancelled');
     popup.document.title = 'Marble Roulette';
-    const { url, state } = await read(await api('authorize', { chat, donation }, signal));
+    // A newly opened same-origin window gets a copy of the host tab's
+    // sessionStorage. Only the popup's own nonce belongs in this copy.
+    popup.sessionStorage.clear();
+    const { url, state } = await read(await begin());
     if (signal.aborted || popup.closed) throw new LoginFailure('cancelled');
     if (typeof state !== 'string' || !/^[\w-]{43}$/.test(state) || !url || new URL(url).protocol !== 'https:')
       throw new LoginFailure('auth');
     const key = `roulette-oauth-${source}`;
     popup.sessionStorage.setItem(key, state);
-    const code = await new Promise<string>((resolve, reject) => {
+    const ticket = await new Promise<string>((resolve, reject) => {
       const channel = typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(`${key}-${state}`) : null;
       const onMessage = (event: MessageEvent) => {
         if (event.origin !== location.origin || (event.target !== channel && event.source !== popup)) return;
         const message = event.data;
         if (message?.type !== 'roulette-oauth' || message.source !== source || message.state !== state) return;
         clear();
-        if (typeof message.code === 'string' && message.code.length > 0) resolve(message.code);
+        if (typeof message.ticket === 'string' && /^[\w-]{43}$/.test(message.ticket)) resolve(message.ticket);
         else reject(new LoginFailure('permission'));
       };
       const cancel = () => {
@@ -105,7 +88,16 @@ export async function login(
         cancel();
       }
     });
-    return await credentials(api, 'exchange', { code, state }, signal);
+    return ticket;
+  };
+  try {
+    // Callback cookies are scoped by provider, not by tab. Never let a
+    // second consent flow replace another tab's proof.
+    if (!navigator.locks) return await authorize();
+    return await navigator.locks.request(`roulette-oauth-${source}`, { ifAvailable: true }, async (lock) => {
+      if (!lock) throw new LoginFailure('busy');
+      return authorize();
+    });
   } finally {
     signal.removeEventListener('abort', close);
     close();

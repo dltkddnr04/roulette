@@ -11,10 +11,9 @@ export const chzzk = oauthService('chzzk', {
     clientSecret: secret,
     ...(grant === 'refresh_token' ? { refreshToken } : { code, state }),
   }),
-  action: chzzkSession,
 });
 
-async function chzzkSession(action: string, data: Json): Promise<Response> {
+export async function chzzkSession(action: string, data: Json, signal: AbortSignal): Promise<Response> {
   const { accessToken, sessionKey, event } = data;
   if (!field(accessToken) || !/^[A-Za-z0-9._~+/=-]+$/.test(accessToken)) return reply(400);
   let endpoint = 'https://openapi.chzzk.naver.com/open/v1/sessions/';
@@ -24,6 +23,7 @@ async function chzzkSession(action: string, data: Json): Promise<Response> {
   } else if (action === 'session') endpoint += 'auth';
   else return reply(404);
   const { status, data: result } = await providerJson(endpoint, {
+    signal,
     method: action === 'session' ? 'GET' : 'POST',
     headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
   });

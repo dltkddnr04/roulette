@@ -1,4 +1,5 @@
-import type { BroadcastConnection, BroadcastEvent, BroadcastRequest } from './types';
+import { closeSocket, listenSocket, upgradeSocket, type WorkerSocket } from './socket';
+import type { BroadcastConnection, BroadcastEvent } from './types';
 
 type ObjectValue = Record<string, unknown>;
 type Failure = Parameters<BroadcastConnection['onError']>[0];
@@ -50,13 +51,14 @@ function httpFailure(status: number): Failure {
 }
 
 /** CHZZK uses Socket.IO 1/2 over Engine.IO 3. The caller owns reconnection. */
-export function connectChzzk(options: BroadcastConnection, api: BroadcastRequest): void {
+export function connectChzzk(options: BroadcastConnection, api: typeof import('./chzzk').chzzkSession): void {
   const { accessToken, chat, donation, signal } = options;
   const controller = new AbortController();
   const expected = new Set<string>([...(chat ? ['CHAT'] : []), ...(donation ? ['DONATION'] : [])]);
   const subscribed = new Set<string>();
   const seenChat = new Set<string>();
-  let socket: WebSocket | null = null;
+  let socket: WorkerSocket | null = null;
+  let detach: (() => void) | undefined;
   let stopped = false;
   let ready = false;
   let requestsDone = false;
@@ -80,14 +82,9 @@ export function connectChzzk(options: BroadcastConnection, api: BroadcastRequest
     if (pingTimer !== undefined) clearTimeout(pingTimer);
     if (pongTimer !== undefined) clearTimeout(pongTimer);
     if (socket) {
-      socket.onmessage = null;
-      socket.onerror = null;
-      socket.onclose = null;
-      try {
-        socket.close();
-      } catch {
-        /* Already closed. */
-      }
+      detach?.();
+      detach = undefined;
+      closeSocket(socket);
       socket = null;
     }
     seenChat.clear();
@@ -270,7 +267,7 @@ export function connectChzzk(options: BroadcastConnection, api: BroadcastRequest
 
   if (signal.aborted) return;
   signal.addEventListener('abort', stop, { once: true });
-  if (!accessToken || expected.size === 0 || typeof WebSocket === 'undefined') {
+  if (!accessToken || expected.size === 0 || typeof fetch === 'undefined') {
     fail('unavailable');
     return;
   }
@@ -289,10 +286,18 @@ export function connectChzzk(options: BroadcastConnection, api: BroadcastRequest
         fail('unavailable');
         return;
       }
-      socket = new WebSocket(url);
-      socket.onmessage = (message: MessageEvent) => receive(message.data);
-      socket.onerror = () => fail('network');
-      socket.onclose = () => fail('network');
+      const upgraded = await upgradeSocket(url, controller.signal);
+      if (stopped) {
+        closeSocket(upgraded);
+        return;
+      }
+      socket = upgraded;
+      detach = listenSocket(
+        socket,
+        (message) => receive(message.data),
+        () => fail('network')
+      );
+      socket.accept();
     } catch {
       fail('network');
     }

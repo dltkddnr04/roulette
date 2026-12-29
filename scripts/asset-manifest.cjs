@@ -1,3 +1,4 @@
+const { createHash } = require('node:crypto');
 const versioned = /^[a-zA-Z0-9_./-]+\.[a-f0-9]{8}\.(js|css|wasm|svg|png)$/;
 
 function findStaleReference(source, paths) {
@@ -6,6 +7,36 @@ function findStaleReference(source, paths) {
   for (const [, name] of source.matchAll(/["'=]\/([\w./-]+)(?=["'\s>?#]|$)/g)) {
     if ((versioned.test(name) || name.endsWith('.webmanifest')) && !paths.has(name)) return name;
   }
+}
+
+// Allow Parcel's generated import map by content, with no general inline
+// script execution. Box2D needs WebAssembly and the editor sets inline styles.
+function securityHeaders(html) {
+  const maps = Array.from(
+    html.matchAll(/<script\s+type=["']?importmap["']?[^>]*>([\s\S]*?)<\/script>/gi),
+    ([, content]) => `'sha256-${createHash('sha256').update(content.replace(/\r\n?/g, '\n')).digest('base64')}'`
+  );
+  const policy = [
+    "default-src 'self'",
+    "base-uri 'none'",
+    "object-src 'none'",
+    "frame-ancestors 'none'",
+    "frame-src 'none'",
+    "form-action 'self'",
+    `script-src 'self' 'wasm-unsafe-eval' ${maps.join(' ')}`.trim(),
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
+    "worker-src 'self'",
+    "connect-src 'self'",
+  ].join('; ');
+  return [
+    '/*',
+    `  Content-Security-Policy: ${policy}`,
+    '  Referrer-Policy: same-origin',
+    '  X-Content-Type-Options: nosniff',
+    '',
+  ].join('\n');
 }
 
 function assetHeaders(paths) {
@@ -17,4 +48,4 @@ function assetHeaders(paths) {
     .join('\n');
 }
 
-module.exports = { assetHeaders, findStaleReference };
+module.exports = { assetHeaders, findStaleReference, securityHeaders };

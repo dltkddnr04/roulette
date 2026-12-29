@@ -20,11 +20,7 @@ module.exports = defineConfig({
   ],
   webServer: {
     cwd: path.resolve(__dirname, '..'),
-    command:
-      'pnpm run build && pnpm exec wrangler dev --local --ip 127.0.0.1 --port 8789 --inspector-port 9239 --persist-to .wrangler/test-state --show-interactive-dev-session=false ' +
-      '--var TWITCH_CLIENT_ID:twitchExample --var CHZZK_CLIENT_ID:chzzkExample --var CHZZK_CLIENT_SECRET:chzzkMockSecret ' +
-      '--var SOOP_CLIENT_ID:soopExample --var SOOP_CLIENT_SECRET:soopMockSecret',
-    env: { WRANGLER_SEND_METRICS: 'false' },
+    command: 'pnpm run build && node test/worker/runtime.cjs',
     url: baseURL,
     reuseExistingServer: false,
     timeout: 90000,

@@ -1103,8 +1103,6 @@ export function App({ roulette }: { roulette: Roulette }) {
     let preparedToken: string | null = null;
     let preparationId: string | undefined;
     try {
-      await broadcast?.flush();
-      if (sharedStartRequestRef.current !== requestId || !sharedStartInFlightRef.current) return;
       const snapshot = await sharedClient.prepareRoster();
       preparationId = snapshot.preparation?.id;
       if (sharedStartRequestRef.current !== requestId || !sharedStartInFlightRef.current) return;
