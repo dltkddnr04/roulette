@@ -1,9 +1,16 @@
-import { Share2 } from 'lucide-react';
+import { Radio, Share2 } from 'lucide-react';
 import { type FormEvent, useState } from 'react';
 import type { BroadcastHost } from '../../broadcast/host';
 import { translate } from '../../localization';
 import { createRoomJoinUrl, type SharedRoomConnectionStatus } from '../../sharedRoomClient';
-import { type RoomRosterAction, type RoomSnapshot, roomMarbles } from '../../sharedRoomProtocol';
+import {
+  hasRoomSource,
+  type RoomMode,
+  type RoomRosterAction,
+  type RoomSnapshot,
+  type RoomSource,
+  roomMarbles,
+} from '../../sharedRoomProtocol';
 import { connectionLabel } from '../sharedRoomLabels';
 import { BroadcastSettings } from './BroadcastSettings';
 import { SettingsRow } from './SettingsRow';
@@ -11,7 +18,7 @@ import { SettingsToggle } from './SettingsToggle';
 
 export type SharingSettingsProps = {
   disabled?: boolean;
-  active: boolean;
+  pendingMode: RoomMode | null;
   creating: boolean;
   roomCode: string | null;
   connectionStatus: SharedRoomConnectionStatus;
@@ -20,13 +27,15 @@ export type SharingSettingsProps = {
   locked: boolean;
   onRosterAction: (action: RoomRosterAction) => void;
   error: string | null;
-  onEnabled: (enabled: boolean) => void;
+  onEnabled: (source: RoomSource, enabled: boolean) => void;
+  onStop: () => void;
   onJoinRoom: (roomCode: string) => void;
 };
 
 export function SharingSettings({
   disabled = false,
-  active,
+  source,
+  pendingMode,
   creating,
   roomCode: hostRoomCode,
   connectionStatus,
@@ -36,11 +45,16 @@ export function SharingSettings({
   onRosterAction,
   error,
   onEnabled,
+  onStop,
   onJoinRoom,
-}: SharingSettingsProps) {
+}: SharingSettingsProps & { source: RoomSource }) {
   const [joinRoomCode, setJoinRoomCode] = useState('');
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
-  const shareUrl = hostRoomCode ? createRoomJoinUrl(hostRoomCode) : null;
+  const sharing = source === 'sharing';
+  const active = hasRoomSource(snapshot?.mode, source);
+  const toggleId = sharing ? 'chkSharedRoom' : 'chkBroadcast';
+  const shareUrl = sharing && active && hostRoomCode && snapshot?.joinsOpen ? createRoomJoinUrl(hostRoomCode) : null;
+  const unavailable = !!hostRoomCode && (!snapshot || connectionStatus !== 'connected');
 
   const handleJoin = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -64,67 +78,84 @@ export function SharingSettings({
     <div className="settings-sharing">
       <SettingsRow
         className="settings-row-sharing"
-        htmlFor="chkSharedRoom"
-        label={<span>{translate('Shared room')}</span>}
-        icon={Share2}
+        htmlFor={toggleId}
+        label={<span>{translate(sharing ? 'Shared room' : 'Broadcast mode')}</span>}
+        icon={sharing ? Share2 : Radio}
       >
         <SettingsToggle
-          id="chkSharedRoom"
+          id={toggleId}
           label={<span>{translate('Enabled')}</span>}
-          checked={active}
-          disabled={disabled || creating}
-          onChange={onEnabled}
+          checked={hasRoomSource(pendingMode ?? snapshot?.mode, source)}
+          disabled={disabled || unavailable}
+          onChange={(enabled) => onEnabled(source, enabled)}
           className="settings-sharing-enabled"
         />
       </SettingsRow>
       {creating ? (
-        <p className="settings-sharing-help">{translate('Creating room…')}</p>
-      ) : active ? (
+        <p className="settings-sharing-help">
+          {translate(pendingMode === 'broadcast' ? 'Starting broadcast mode…' : 'Creating room…')}
+        </p>
+      ) : unavailable ? (
+        <div className="settings-sharing-actions">
+          <span>{connectionLabel(connectionStatus)}</span>
+          <button type="button" onClick={onStop}>
+            {translate('Leave room')}
+          </button>
+        </div>
+      ) : active && snapshot ? (
         <div className="settings-sharing-status">
           <div className="sharing-counts">
             <span>{connectionLabel(connectionStatus)}</span>
             <span>
               {translate('People {people} · Marbles {count}', {
-                people: snapshot?.participants.length ?? 0,
-                count: roomMarbles(snapshot?.participants ?? []),
+                people: snapshot.participants.length,
+                count: roomMarbles(snapshot.participants),
               })}
             </span>
           </div>
-          {snapshot && broadcast ? (
-            <>
-              <label className="sharing-qr-option">
-                <input
-                  type="checkbox"
-                  id="qr-entries"
-                  checked={snapshot.joinsOpen}
-                  disabled={locked}
-                  onChange={(e) => onRosterAction(e.currentTarget.checked ? 'open-qr' : 'close-qr')}
-                />
-                {translate('QR and code entries')}
-              </label>
-              <label className="sharing-policy">
-                {translate('During a round')}
-                <select
-                  id="round-entry-policy"
-                  value={snapshot.roundEntryPolicy}
-                  disabled={locked}
-                  onChange={(e) => onRosterAction(e.currentTarget.value === 'pause' ? 'pause' : 'next')}
-                >
-                  <option value="next">{translate('Enter the next round')}</option>
-                  <option value="pause">{translate('Pause entries')}</option>
-                </select>
-              </label>
-              <p className="settings-sharing-help">
-                {translate(
-                  snapshot.roundEntryPolicy === 'pause'
-                    ? 'Entries pause until the round ends or is cancelled. Donations can still be made, but earn no marbles.'
-                    : 'New entries and bonus marbles apply from the next round.'
-                )}
-              </p>
-              <BroadcastSettings host={broadcast} snapshot={snapshot} locked={locked} />
-            </>
+          {snapshot.mode === 'both' ? (
+            <p className="settings-sharing-help">
+              {translate('Sharing and broadcasting use one roster. Turning one off keeps accepted entries.')}
+            </p>
           ) : null}
-          {shareUrl && snapshot?.joinsOpen ? (
+          {sharing ? (
+            <label className="sharing-qr-option">
+              <input
+                type="checkbox"
+                id="qr-entries"
+                checked={snapshot.joinsOpen}
+                disabled={locked}
+                onChange={(e) => onRosterAction(e.currentTarget.checked ? 'open-qr' : 'close-qr')}
+              />
+              {translate('QR and code entries')}
+            </label>
+          ) : null}
+          <label className="sharing-policy">
+            {translate('During a round')}
+            <select
+              id="round-entry-policy"
+              aria-describedby="round-entry-help"
+              value={snapshot.roundEntryPolicy}
+              disabled={locked}
+              onChange={(e) => onRosterAction(e.currentTarget.value === 'pause' ? 'pause' : 'next')}
+            >
+              <option value="next">{translate('Enter the next round')}</option>
+              <option value="pause">{translate('Pause entries')}</option>
+            </select>
+          </label>
+          <p id="round-entry-help" className="settings-sharing-help">
+            {translate(
+              snapshot.mode === 'sharing'
+                ? snapshot.roundEntryPolicy === 'pause'
+                  ? 'New entries pause until the round ends or is cancelled.'
+                  : 'Late arrivals can watch and enter the next round.'
+                : snapshot.roundEntryPolicy === 'pause'
+                  ? 'Entries pause until the round ends or is cancelled. Donations can still be made, but earn no marbles.'
+                  : 'New entries and bonus marbles apply from the next round.'
+            )}
+          </p>
+          {!sharing && broadcast ? <BroadcastSettings host={broadcast} snapshot={snapshot} locked={locked} /> : null}
+          {shareUrl ? (
             <div className="settings-sharing-actions">
               <a href={shareUrl} target="_blank" rel="noopener noreferrer">
                 {translate('Open participant page')}
@@ -138,26 +169,36 @@ export function SharingSettings({
       ) : (
         <>
           <p className="settings-sharing-help">
-            {translate('Create a multiplayer room for QR, chat and donation entries.')}
+            {translate(
+              sharing
+                ? hostRoomCode
+                  ? 'Enable sharing to add QR and entry code participants to this broadcast.'
+                  : 'Host a shared roulette with a QR code or entry code.'
+                : hostRoomCode
+                  ? 'Enable broadcasting to add chat and donations to this room.'
+                  : 'Accept chat and donations without displaying a QR or entry code.'
+            )}
           </p>
-          <form className="settings-sharing-join" onSubmit={handleJoin}>
-            <label htmlFor="inSharedRoomCode">{translate('Join a room')}</label>
-            <div className="settings-sharing-join-controls">
-              <input
-                id="inSharedRoomCode"
-                value={joinRoomCode}
-                maxLength={16}
-                autoComplete="off"
-                spellCheck={false}
-                placeholder={translate('Entry code')}
-                disabled={disabled || creating}
-                onChange={(event) => setJoinRoomCode(event.currentTarget.value)}
-              />
-              <button type="submit" disabled={disabled || creating || !joinRoomCode.trim()}>
-                {translate('Join')}
-              </button>
-            </div>
-          </form>
+          {sharing && !hostRoomCode ? (
+            <form className="settings-sharing-join" onSubmit={handleJoin}>
+              <label htmlFor="inSharedRoomCode">{translate('Join a room')}</label>
+              <div className="settings-sharing-join-controls">
+                <input
+                  id="inSharedRoomCode"
+                  value={joinRoomCode}
+                  maxLength={16}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={translate('Entry code')}
+                  disabled={disabled || creating}
+                  onChange={(event) => setJoinRoomCode(event.currentTarget.value)}
+                />
+                <button type="submit" disabled={disabled || creating || !joinRoomCode.trim()}>
+                  {translate('Join')}
+                </button>
+              </div>
+            </form>
+          ) : null}
         </>
       )}
       {error ? <p className="shared-room-error settings-sharing-error">{translate(error)}</p> : null}

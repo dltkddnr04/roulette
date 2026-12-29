@@ -8,6 +8,8 @@ import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
 import {
   entriesPaused,
+  hasRoomSource,
+  isRoomMode,
   isValidRoomCode,
   isValidRoomDisplayName,
   normalizeRoomDisplayName,
@@ -15,6 +17,7 @@ import {
   type ReplayDescriptor,
   ROOM_VERSION_ERROR,
   type RoomClientMessage,
+  type RoomMode,
   type RoomParticipant,
   type RoomRoundResult,
   type RoomServerMessage,
@@ -88,6 +91,7 @@ type PersistedRoomState = {
   updatedAt: number;
   expiresAt: number;
   status: 'open' | 'closed' | 'expired';
+  mode: RoomMode;
   joinsOpen: boolean;
   roundEntryPolicy: RoundEntryPolicy;
   preparation?: { id: string; expiresAt: number; roster: string[] };
@@ -325,9 +329,12 @@ function parsePersistedResult(value: unknown): RoomRoundResult | undefined {
 
 function parsePersistedState(value: unknown): PersistedRoomState | null {
   if (!isRecord(value)) return null;
+  // Pre-v6 rooms offered both sources with a separate QR admission switch.
+  const mode = value.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION && value.mode === undefined ? 'both' : value.mode;
   if (
     // Old room records and unversioned replays remain readable after an upgrade.
     (value.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION &&
+      value.protocolVersion !== 5 &&
       value.protocolVersion !== 4 &&
       value.protocolVersion !== 3 &&
       value.protocolVersion !== 2 &&
@@ -340,6 +347,8 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
     !isFiniteNumber(value.expiresAt) ||
     (value.status !== 'open' && value.status !== 'closed' && value.status !== 'expired') ||
     typeof value.joinsOpen !== 'boolean' ||
+    !isRoomMode(mode) ||
+    (mode === 'broadcast' && value.joinsOpen) ||
     (value.roundEntryPolicy !== undefined && value.roundEntryPolicy !== 'next' && value.roundEntryPolicy !== 'pause') ||
     !Array.isArray(value.participants) ||
     value.participants.length > SHARED_ROOM_MAX_PARTICIPANTS ||
@@ -439,6 +448,7 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
     updatedAt: value.updatedAt,
     expiresAt: value.expiresAt,
     status: value.status,
+    mode,
     joinsOpen: value.joinsOpen,
     roundEntryPolicy: value.roundEntryPolicy ?? 'next',
     donationIds,
@@ -529,7 +539,14 @@ export class RoomDurableObject {
         const digest = action === 'authorize' && token ? await hashSecret(token) : null;
         const state = this.readState();
         const tab = this.hostTab();
-        if (!state || state.status !== 'open' || state.expiresAt <= Date.now() || !tab) return reply(403);
+        if (
+          !state ||
+          state.status !== 'open' ||
+          state.expiresAt <= Date.now() ||
+          !tab ||
+          !hasRoomSource(state.mode, 'broadcast')
+        )
+          return reply(403);
         if (action === 'authorize') {
           if (!digest || !equalSecrets(digest, state.hostTokenHash) || tab !== request.headers.get('x-room-session'))
             return reply(403);
@@ -711,7 +728,8 @@ export class RoomDurableObject {
     if (!body || !isBoundedString(body.hostToken, SHARED_ROOM_MAX_TOKEN_LENGTH)) {
       return jsonError('invalid_request', 'Room creation payload is invalid', 400);
     }
-    if (!isValidRoomCode(body.roomCode) || !isFiniteNumber(body.expiresAt)) {
+    const mode = body.mode === undefined ? 'sharing' : body.mode;
+    if (!isValidRoomCode(body.roomCode) || !isFiniteNumber(body.expiresAt) || !isRoomMode(mode)) {
       return jsonError('invalid_request', 'Room creation payload is invalid', 400);
     }
 
@@ -732,7 +750,8 @@ export class RoomDurableObject {
       updatedAt: now,
       expiresAt: body.expiresAt,
       status: 'open',
-      joinsOpen: true,
+      mode,
+      joinsOpen: hasRoomSource(mode, 'sharing'),
       roundEntryPolicy: 'next',
       donationIds: [],
       participants: [],
@@ -821,6 +840,10 @@ export class RoomDurableObject {
       const state = this.readState();
       if (!state || state.status !== 'open' || state.expiresAt <= Date.now()) {
         this.sendError(socket, 'room_closed', 'Room is closed');
+        return;
+      }
+      if (!hasRoomSource(state.mode, 'broadcast')) {
+        this.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
         return;
       }
       this.streamsFor(attachment.broadcastSession, state).control(message);
@@ -1147,6 +1170,11 @@ export class RoomDurableObject {
       return;
     }
 
+    if (!hasRoomSource(state.mode, 'sharing')) {
+      this.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
+      return;
+    }
+
     if (message.participantId && message.resumeToken) {
       const participant = state.participants.find((candidate) => candidate.participantId === message.participantId);
       if (participant && !participant.source) {
@@ -1279,7 +1307,13 @@ export class RoomDurableObject {
   private async applyStreamEntries(entries: readonly BroadcastEntry[]) {
     const state = this.readState();
     const now = Date.now();
-    if (!state || state.status !== 'open' || now >= state.expiresAt || entriesPaused(state))
+    if (
+      !state ||
+      state.status !== 'open' ||
+      now >= state.expiresAt ||
+      !hasRoomSource(state.mode, 'broadcast') ||
+      entriesPaused(state)
+    )
       return { added: 0, skipped: entries.length, limited: 0 };
     const previous = state.participants.slice();
     const result = admitEntries(state, entries, now, () => generateToken(18));
@@ -1294,6 +1328,25 @@ export class RoomDurableObject {
     return result;
   }
 
+  private switchMode(state: PersistedRoomState, mode: RoomMode): void {
+    if (mode === state.mode) return;
+    if (!hasRoomSource(mode, 'broadcast')) this.disposeStreams();
+    if (!hasRoomSource(mode, 'sharing')) {
+      // Turning sharing off is stronger than pausing new admissions. Revoke
+      // current viewers before sending any further roster or playback updates.
+      state.joinsOpen = false;
+      for (const socket of this.liveSockets()) {
+        if (this.getAttachment(socket).role !== 'guest') continue;
+        this.setAttachment(socket, { role: 'unknown', authenticated: false });
+        this.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
+        this.safeClose(socket, 4002, 'sharing disabled');
+      }
+    } else if (!hasRoomSource(state.mode, 'sharing')) {
+      state.joinsOpen = true;
+    }
+    state.mode = mode;
+  }
+
   private async handleRoster(
     socket: RoomWebSocket,
     attachment: SocketAttachment,
@@ -1301,7 +1354,8 @@ export class RoomDurableObject {
   ): Promise<void> {
     const requestId = message.type === 'host.roster' ? undefined : message.requestId;
     if (!this.requireHost(socket, attachment, requestId)) return;
-    if (message.type === 'host.prepare' && this.streams) {
+    const disablingBroadcast = message.type === 'host.roster' && message.action === 'sharing';
+    if ((message.type === 'host.prepare' || disablingBroadcast) && this.streams) {
       // Resolve pending digests before taking a snapshot, then revalidate the
       // owner and re-read the room. Other WebSocket events may interleave.
       try {
@@ -1340,12 +1394,22 @@ export class RoomDurableObject {
           roster: roomRoster(state.participants),
         };
         if (state.scheduledRound?.status === 'cancelled') state.scheduledRound = undefined;
+      } else if (isRoomMode(message.action)) {
+        this.switchMode(state, message.action);
       } else if (message.action === 'clear-broadcast') {
+        if (!hasRoomSource(state.mode, 'broadcast')) {
+          this.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
+          return;
+        }
         this.streams?.clear();
         state.participants = state.participants.filter((member) => !member.source);
       } else if (message.action === 'next' || message.action === 'pause') {
         state.roundEntryPolicy = message.action;
       } else {
+        if (!hasRoomSource(state.mode, 'sharing')) {
+          this.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
+          return;
+        }
         state.joinsOpen = message.action === 'open-qr';
       }
       this.saveRoster(state, now);
@@ -1778,6 +1842,7 @@ export class RoomDurableObject {
       updatedAt: state.updatedAt,
       expiresAt: state.expiresAt,
       status: state.status,
+      mode: state.mode,
       joinsOpen: state.joinsOpen,
       roundEntryPolicy: state.roundEntryPolicy,
       ...(state.preparation && { preparation: { id: state.preparation.id } }),

@@ -27,6 +27,33 @@ const legacyBindings = {
   SOOP_BROWSER_ENABLED: 'true',
 };
 
+test('room creation defaults to sharing and rejects ambiguous sources before allocating a room', async () => {
+  const modes = [];
+  const env = {
+    ROOMS: {
+      getByName() {
+        return {
+          async fetch(req) {
+            modes.push((await req.json()).mode);
+            return new Response(null);
+          },
+        };
+      },
+    },
+  };
+  const create = (query) =>
+    workerFetch(new Request(`${origin}/api/rooms${query}`, { method: 'POST', headers: { origin } }), env);
+  for (const query of ['', '?mode=sharing', '?mode=broadcast', '?mode=both']) {
+    assert.equal((await create(query)).status, 200);
+  }
+  for (const query of ['?mode=', '?mode=stream', '?mode=sharing&mode=broadcast', '?mode=both&mode=both']) {
+    const response = await create(query);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).code, 'invalid_mode');
+  }
+  assert.deepEqual(modes, ['sharing', 'sharing', 'broadcast', 'both']);
+});
+
 function fixture(t, config = bindings) {
   const pending = new PendingGrants();
   t.after(() => pending.clear());

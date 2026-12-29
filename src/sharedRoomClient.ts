@@ -2,6 +2,7 @@ import type { StreamControl, StreamNotice } from './broadcast/control';
 import type { Platform } from './broadcast/platforms';
 import {
   applyRosterUpdate,
+  hasRoomSource,
   normalizeRoomDisplayName,
   parseRoomServerMessage,
   type ReplayDescriptor,
@@ -9,6 +10,7 @@ import {
   type RoomParticipant,
   type RoomRosterAction,
   type RoomSnapshot,
+  type RoomSource,
   type ScheduledRound,
   SHARED_ROOM_PROTOCOL_VERSION,
   type SharedPlaybackPatch,
@@ -174,8 +176,11 @@ export class SharedRoomClient extends EventTarget {
     this.displayName = displayName;
   }
 
-  public static async createHost(): Promise<SharedRoomClient> {
-    const response = await fetch('/api/rooms', { method: 'POST', headers: { Accept: 'application/json' } });
+  public static async createHost(mode: RoomSource = 'sharing'): Promise<SharedRoomClient> {
+    const response = await fetch(`/api/rooms?mode=${mode}`, {
+      method: 'POST',
+      headers: { Accept: 'application/json' },
+    });
     const body = (await response.json().catch(() => null)) as {
       protocolVersion?: unknown;
       roomCode?: unknown;
@@ -400,7 +405,13 @@ export class SharedRoomClient extends EventTarget {
   }
 
   public controlStream(message: StreamControl): boolean {
-    if (this.disposed || this.role !== 'host' || this.status !== 'connected') return false;
+    if (
+      this.disposed ||
+      this.role !== 'host' ||
+      this.status !== 'connected' ||
+      !hasRoomSource(this.snapshot?.mode, 'broadcast')
+    )
+      return false;
     try {
       this.send(message);
       return true;
@@ -414,7 +425,13 @@ export class SharedRoomClient extends EventTarget {
     data: Record<string, unknown>,
     signal: AbortSignal
   ): Promise<Response> {
-    if (this.disposed || !this.hostToken || !this.broadcastSession || this.status !== 'connected')
+    if (
+      this.disposed ||
+      !this.hostToken ||
+      !this.broadcastSession ||
+      this.status !== 'connected' ||
+      !hasRoomSource(this.snapshot?.mode, 'broadcast')
+    )
       throw new Error('Host access required');
     return fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/broadcast/${platform}/authorize`, {
       method: 'POST',
@@ -790,7 +807,11 @@ export class SharedRoomClient extends EventTarget {
           this.pendingSchedules.get(message.requestId)?.reject(new Error(reason));
           this.pendingSchedules.delete(message.requestId);
         }
-        if (!this.sawSnapshot || message.code === 'protocol_mismatch') {
+        if (
+          !this.sawSnapshot ||
+          message.code === 'protocol_mismatch' ||
+          (this.role === 'guest' && message.code === 'sharing_disabled')
+        ) {
           this.disposed = true;
           reject(new Error(reason));
           this.socket?.close(4003, 'room authentication failed');

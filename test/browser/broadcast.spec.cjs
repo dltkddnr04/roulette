@@ -1,15 +1,35 @@
 const { test, expect } = require('@playwright/test');
 const events = require('../worker/frames.cjs');
 
-async function createHost(page) {
+async function openSettings(page) {
   await page.goto('/');
+  await expandSettings(page);
+}
+
+async function expandSettings(page) {
   await expect(page.locator('#in_names')).toBeVisible();
   const toggle = page.locator('.btn-toggle-settings');
   if ((await toggle.isVisible()) && (await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+}
+
+async function setSharing(page, enabled) {
   await page.locator('#settings-tabs-tab-sharing').click();
-  await page.locator('#chkSharedRoom').click();
-  await expect(page.locator('.broadcast-open')).toBeVisible();
-  return page.locator('.shared-room-code').innerText();
+  await page.locator('#chkSharedRoom').setChecked(enabled);
+}
+
+async function setBroadcast(page, enabled) {
+  await page.locator('#settings-tabs-tab-broadcast').click();
+  await page.locator('#chkBroadcast').setChecked(enabled);
+  if (enabled) await expect(page.locator('.broadcast-open')).toBeVisible();
+}
+
+async function createHost(page) {
+  await openSettings(page);
+  await setSharing(page, true);
+  const code = await page.locator('.shared-room-code').innerText();
+  await setBroadcast(page, true);
+  await expect(page.locator('dialog.broadcast')).toHaveCount(0);
+  return code;
 }
 
 // Real host, room WebSocket, Worker authorize route, redirect page and replay.
@@ -68,12 +88,110 @@ async function delayPreparation(page) {
   await page.waitForFunction(() => typeof window.continuePreparation === 'function');
 }
 
-test('the three platforms fit on one row on narrow screens in every language', async ({ page }) => {
+test('sharing and broadcasting can be enabled independently and switched in the same room', async ({
+  page,
+  context,
+}) => {
+  const creations = [];
+  const sockets = [];
+  const controls = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (request.method() === 'POST' && url.pathname === '/api/rooms') creations.push(url.searchParams.get('mode'));
+  });
+  page.on('websocket', (socket) => {
+    sockets.push(socket);
+    socket.on('framesent', (event) => controls.push(JSON.parse(event.payload)));
+  });
+  await openSettings(page);
+  await page.locator('#in_names').fill('Local');
+  await setBroadcast(page, true);
+  await expect(page.locator('.shared-room-host, .shared-room-code, .settings-sharing-actions a')).toHaveCount(0);
+  await expect(page.locator('#round-entry-policy')).toBeEnabled();
+  expect(creations).toEqual(['broadcast']);
+  await page.reload();
+  await expandSettings(page);
+  await page.locator('#settings-tabs-tab-broadcast').click();
+  await expect(page.locator('#chkBroadcast')).toBeChecked();
+  await expect(page.locator('.broadcast-open')).toBeVisible();
+  await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
+  await page.locator('.broadcast-open').click();
+  await link(page, 'toonation');
+  await page.locator('.broadcast-x').click();
+  await gift(page, 'mode-first', 'Runner', 2000);
+  await expect(page.locator('#in_names')).toHaveValue('Runner*2');
+  const roomSocket = sockets.at(-1);
+  const socketCount = sockets.length;
+  await setSharing(page, true);
+  const code = await page.locator('.shared-room-code').innerText();
+  await expect.poll(() => controls.some((message) => message.type === 'host.roster')).toBe(true);
+  expect(sockets).toHaveLength(socketCount);
+  expect(roomSocket.isClosed()).toBe(false);
+  await expect(page.locator('#round-entry-policy')).toBeEnabled();
+  await expect(page.locator('.settings-sharing-actions a')).toHaveAttribute('href', new RegExp(code));
+  const guest = await context.newPage();
+  let guestSocket;
+  guest.on('websocket', (socket) => {
+    guestSocket = socket;
+  });
+  await guest.goto(`/join?room=${code}`);
+  await guest.locator('#participant-display-name').fill('QR');
+  await guest.locator('button[type=submit]').click();
+  await expect(guest.locator('.shared-room-guest')).toBeVisible();
+  await expect(page.locator('#in_names')).toHaveValue('Runner*2\nQR');
+  const joinedSocket = guestSocket;
+  await setSharing(page, false);
+  await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
+  await expect.poll(() => joinedSocket?.isClosed()).toBe(true);
+  await expect(guest.locator('.shared-room-error')).toHaveText('진행자가 공유를 종료했습니다.');
+  await expect.poll(async () => (await provider(page)).active).toEqual(['toonation']);
+  await setSharing(page, true);
+  await setBroadcast(page, false);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
+  await expect(page.locator('#in_names')).toHaveValue('Runner*2\nQR');
+  await setSharing(page, false);
+  await expect(page.locator('#in_names')).toHaveValue('Local');
+  await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
+  await setSharing(page, true);
+  await expect(page.locator('.shared-room-code')).toBeVisible();
+  expect(creations.at(-1)).toBe('sharing');
+  await expect(page.locator('#round-entry-policy')).toBeEnabled();
+  await page.locator('#settings-tabs-tab-broadcast').click();
+  await expect(page.locator('#chkBroadcast')).not.toBeChecked();
+  await expect(page.locator('.broadcast-open')).toHaveCount(0);
+});
+
+test('broadcast-only races run without a QR invitation or a sharing session', async ({ page }) => {
+  await openSettings(page);
+  await setBroadcast(page, true);
+  await page.locator('.broadcast-open').click();
+  await link(page, 'toonation');
+  await page.locator('.broadcast-x').click();
+  await gift(page, 'stream-only', 'Runner', 2000);
+  await expect(page.locator('#in_names')).toHaveValue('Runner*2');
+  await page.locator('#btnStart').click();
+  await page.waitForFunction(() => roulette.roundState === 'running');
+  await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
+  expect(await page.evaluate(() => roulette.exportReplay().participants)).toEqual(['Runner*2']);
+  await page.evaluate(() => roulette.setSpeed(8));
+  await expect(page.locator('#btnStart')).toBeEnabled({ timeout: 45000 });
+  await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
+  await setBroadcast(page, false);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
+});
+
+test('settings tabs and the three platforms fit on narrow screens in every language', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await createHost(page);
   for (const lang of ['ko', 'en', 'ja']) {
     await page.locator('.language-picker select').selectOption(lang);
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
+    const tabs = page.locator('.settings-tab-list');
+    await expect(tabs.getByRole('tab')).toHaveCount(5);
+    for (const width of [751, 320]) {
+      await page.setViewportSize({ width, height: 740 });
+      expect(await tabs.evaluate((list) => list.scrollWidth - list.clientWidth), lang).toBeLessThanOrEqual(1);
+    }
     await page.locator('.broadcast-open').click();
     const sources = page.locator('dialog.broadcast .broadcast-sources button');
     await expect(sources).toHaveCount(3);
@@ -91,7 +209,8 @@ test('the three platforms fit on one row on narrow screens in every language', a
     for (const geometry of layout) expect(geometry, lang).toEqual({ top: layout[0].top, fits: true, singleLine: true });
     await page.locator('.broadcast-x').click();
   }
-  await page.locator('#chkSharedRoom').click();
+  await setBroadcast(page, false);
+  await setSharing(page, false);
 });
 
 test('account logins and an alert URL feed one multiplayer roster without leaking credentials', async ({
@@ -154,9 +273,9 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   );
   const saved = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
   expect(saved).not.toMatch(/test-access|test-refresh|fixture-key|private-|!참가|"amount"|Bearer|MockSecret|"ticket"/);
-  await page.locator('#settings-tabs-tab-sharing').click();
+  await page.locator('#settings-tabs-tab-broadcast').click();
   await expect(page.locator('.broadcast-count')).toHaveText('3');
-  await page.locator('#chkSharedRoom').click();
+  await setBroadcast(page, false);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
   expect(errors).toEqual([]);
 });
@@ -248,8 +367,10 @@ test('pause closes QR and donation entries for this race, then automatically acc
   context,
 }) => {
   const code = await createHost(page);
+  await page.locator('#settings-tabs-tab-sharing').click();
   await page.locator('#round-entry-policy').selectOption('pause');
-  await expect(page.locator('.settings-sharing-help').first()).toContainText('종료');
+  await expect(page.locator('#round-entry-policy')).toHaveAccessibleDescription(/종료/);
+  await page.locator('#settings-tabs-tab-broadcast').click();
   await page.locator('.broadcast-open').click();
   await link(page, 'toonation');
   await page.locator('.broadcast-x').click();

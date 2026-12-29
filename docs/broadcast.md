@@ -1,12 +1,20 @@
-# 공유방에서 방송 연동하기
+# 방송 연동하기
 
 ## 진행자가 할 일
 
-1. **설정 → 공유 → 공유방**을 켭니다. QR, 공유 링크, 입장 코드는 같은 방으로 연결됩니다.
-2. **경기 중 접수**에서 원하는 방식을 고릅니다. QR 없이 방송 시청자만 받으려면 **QR·입장 코드로 참가 허용**을 끕니다.
+1. **설정 → 방송 → 방송 모드**를 켭니다. 방송만 켜면 QR과 입장 코드가 표시되지 않으며 공유 링크로 입장할 수 없습니다.
+2. **경기 중 접수**에서 원하는 방식을 고릅니다. QR·입장 코드로도 참가자를 받으려면 **설정 → 공유 → 공유방**을 추가로 켭니다. 어느 쪽을 먼저 켜도 참가자 명단과 접수 정책은 하나입니다.
 3. **방송 연동**을 열고 플랫폼을 선택합니다. Twitch와 치지직은 채팅·후원 중 받을 항목을 선택한 뒤 **계정 연결**을 누릅니다. 방송 계정으로 로그인하고 권한을 승인합니다. **방송 앱 설정 필요**가 표시되면 아래의 [운영자 설정](#운영자-설정)이 먼저 필요합니다.
 4. 투네이션은 [후원 알림 설정](https://help.toon.at/hc/ko/articles/900004640023)에서 복사한 **통합 알림창 URL**을 입력하고 **연결**을 누릅니다. `https://toon.at/widget/alertbox/…` 형식만 받습니다. 알림창 URL은 비공개로 보관하고 방송 화면과 공유 링크에 노출하지 마세요.
 5. **연결됨**을 확인하고 필요한 플랫폼을 추가합니다. 연동 창을 닫아도 연결은 유지됩니다. 진행자 탭은 열어 두세요. 새로고침하거나 진행자 탭을 바꾸면 플랫폼을 다시 연결해야 합니다. 같은 브라우저에서 같은 플랫폼의 연동을 두 개 이상 시작할 때는 먼저 열린 로그인을 완료하거나 취소하세요.
+
+## 공유와 방송을 함께 사용할 때
+
+- **공유방**만 끄면 QR 참가자의 관전 연결이 끊기고 재접속이 차단됩니다. 신규 입장만 막으려면 공유방을 켠 채 **QR·입장 코드로 참가 허용**을 끄세요.
+- **방송 모드**만 끄면 서버가 플랫폼 연결과 진행 중인 로그인을 종료합니다. 다시 켜면 플랫폼을 새로 연결해야 합니다.
+- 한쪽만 끄면 이미 받은 참가자와 구슬 수는 그대로입니다. 마지막 모드까지 끄면 방이 닫히고 이전 로컬 명단이 복원됩니다. 모드는 경기를 준비하기 전이나 종료한 뒤에 변경할 수 있습니다.
+
+## 경기 중 접수
 
 | 경기 중 접수 | 경기 준비부터 종료·취소까지 |
 | --- | --- |
@@ -43,7 +51,12 @@ OAuth 앱 등록은 서비스 운영자가 플랫폼별로 한 번 진행합니�
 | 치지직 | `/api/broadcast/chzzk/callback` | `CHZZK_CLIENT_ID`, `CHZZK_CLIENT_SECRET` | [로그인 리디렉션 URL](https://chzzk.gitbook.io/chzzk/chzzk-api/authorization)과 [채팅 조회·후원 조회 권한](https://chzzk.gitbook.io/chzzk/chzzk-api/session)을 등록하고 [애플리케이션 심사](https://developers.chzzk.naver.com/termsDetail)를 진행합니다. |
 | 투네이션 | 없음 | 없음 | 진행자가 [통합 알림창](https://help.toon.at/hc/ko/articles/900003814186) URL을 입력합니다. |
 
-예를 들어 이 저장소의 기본 배포 주소를 쓴다면 Twitch에 등록할 콜백은 `https://marble-roulette.alice-data-lab.workers.dev/api/broadcast/twitch/callback`입니다. 로컬 개발은 [.dev.vars.example](../.dev.vars.example)을 `.dev.vars`로 복사한 뒤 사용할 플랫폼의 값만 채우세요. 플랫폼이 로컬 주소를 허용하는지 확인하고 로컬용 콜백도 등록합니다.
+이 저장소의 기본 배포 주소를 사용하는 경우 아래 값을 그대로 등록합니다. 공유·방송 모드를 바꾸거나 방을 새로 만들어도 콜백은 같습니다.
+
+- [Twitch 개발자 콘솔](https://dev.twitch.tv/console/apps)의 **OAuth Redirect URLs**에 `https://marble-roulette.alice-data-lab.workers.dev/api/broadcast/twitch/callback`을 추가합니다. [앱 등록 안내](https://dev.twitch.tv/docs/authentication/register-app/)에 따라 계정 이메일 인증과 2단계 인증을 마치세요.
+- [치지직 개발자 센터](https://developers.chzzk.naver.com/)의 **로그인 리디렉션 URL**에 `https://marble-roulette.alice-data-lab.workers.dev/api/broadcast/chzzk/callback`을 등록합니다. 필요한 권한은 **채팅 메시지 조회**, **후원 조회** 두 가지입니다.
+
+로컬 개발은 [.dev.vars.example](../.dev.vars.example)을 `.dev.vars`로 복사한 뒤 사용할 플랫폼의 값만 채우세요. 플랫폼이 로컬 주소를 허용하는지 확인하고 로컬용 콜백도 등록합니다.
 
 ```sh
 pnpm run build

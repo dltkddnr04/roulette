@@ -482,6 +482,10 @@ div.copyright a {
     flex: 0 1 50%;
     min-width: 0;
 
+    @media (min-width: 751px) {
+      min-width: 290px;
+    }
+
     .settings-collapsible {
       min-width: 0;
     }
@@ -499,7 +503,8 @@ div.copyright a {
 
     .settings-tab {
       flex: 1 0 auto;
-      min-width: 84px;
+      min-width: max-content;
+      padding-inline: 2px;
       height: 25px;
       white-space: nowrap;
       border-radius: 0;
@@ -1100,9 +1105,10 @@ div.copyright a {
     }
 
     .settings-tab {
-      flex: 0 0 auto;
-      min-width: 84px;
       min-height: 30px;
+      @media (max-width: 390px) {
+        font-size: 12px;
+      }
     }
 
     .settings-tab-panel {

@@ -18,7 +18,7 @@ async function until(read, description) {
   assert.fail(`Timeout waiting for ${description}`);
 }
 
-async function setup(t) {
+async function setup(t, mode = 'both') {
   const mf = runtime();
   const clients = [];
   t.after(async () => {
@@ -29,7 +29,7 @@ async function setup(t) {
     }
     await mf.dispose();
   });
-  const create = await mf.dispatchFetch(`${site}/api/rooms`, { method: 'POST' });
+  const create = await mf.dispatchFetch(`${site}/api/rooms?mode=${mode}`, { method: 'POST' });
   assert.equal(create.status, 200);
   const { roomCode, hostToken, protocolVersion } = await create.json();
   const room = `${site}/api/rooms/${roomCode}`;
@@ -225,4 +225,38 @@ test('a guest, a mismatched grant, and a reused ticket cannot open a stream', { 
   await host.wait('overlay', 'toonation');
   assert.doesNotMatch(JSON.stringify(host.messages), providerSecret);
   assert.deepEqual((await mock()).active, []);
+});
+
+test('workerd blocks broadcast access in sharing-only rooms and invalidates tickets on disable', async (t) => {
+  const { connect, post, authorize, mock } = await setup(t, 'sharing');
+  const host = await connect();
+  const snapshot = host.messages[0].snapshot;
+  assert.equal(snapshot.mode, 'sharing');
+  assert.equal(snapshot.joinsOpen, true);
+  assert.equal((await post('twitch/authorize', linkId())).status, 403);
+  host.send(start('toonation', linkId(), { overlay: events.overlay }));
+  await until(() => host.messages.some((m) => m.code === 'broadcast_disabled'), 'overlay refusal');
+  assert.deepEqual((await mock()).active, []);
+  async function switchMode(action) {
+    const index = host.messages.length;
+    host.send({ type: 'host.roster', action });
+    return until(() => host.messages.slice(index).find((m) => m.snapshot?.mode === action), action);
+  }
+  await switchMode('both');
+  const id = linkId();
+  const ticket = await authorize('twitch', id);
+  host.send(start('toonation', linkId(), { overlay: events.overlay }));
+  await host.wait('live', 'toonation');
+  await mock('toonation', [events.gift('mode-accepted', 'Entry', 2000)]);
+  await until(() => host.messages.some((m) => m.type === 'roster.update' && m.marbles === 2), 'admission');
+  const off = await switchMode('sharing');
+  assert.equal(off.snapshot.participants[0].marbles, 2);
+  await until(async () => !(await mock()).active.length, 'overlay disconnection');
+  assert.equal((await post('twitch/authorize', linkId())).status, 403);
+  await switchMode('both');
+  host.send(start('twitch', id, { ticket }));
+  await host.wait('auth', 'twitch');
+  const final = await mock();
+  assert.equal(final.exchanges, 0);
+  assert.deepEqual(final.active, []);
 });

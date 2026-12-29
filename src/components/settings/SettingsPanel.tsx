@@ -42,7 +42,12 @@ export function SettingsPanel({
     {
       id: 'sharing',
       label: 'Sharing',
-      content: <SharingSettings {...sharingSettings} />,
+      content: <SharingSettings {...sharingSettings} source="sharing" />,
+    },
+    {
+      id: 'broadcast',
+      label: 'Broadcast',
+      content: <SharingSettings {...sharingSettings} source="broadcast" />,
     },
     {
       id: 'branding',

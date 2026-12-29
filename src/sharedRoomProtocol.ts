@@ -9,8 +9,8 @@ import { parseControl, parseNotice, type StreamControl, type StreamNotice, valid
 import { isPlatform, MAX_ENTRY_BATCH, type Platform, platformIds } from './broadcast/platforms';
 import { isSimulationRuleset, type SimulationRuleset } from './simulationRules';
 
-// V5 moves admission to the room. V4 hosts submitted their own stream events.
-export const SHARED_ROOM_PROTOCOL_VERSION = 5 as const;
+// V6 makes QR access and streaming independent server-enforced options.
+export const SHARED_ROOM_PROTOCOL_VERSION = 6 as const;
 export const ROOM_VERSION_ERROR = 'The room version changed. Refresh the page to reconnect.';
 export const SHARED_ROOM_REPLAY_VERSION = 1 as const;
 export const SHARED_ROOM_TTL_MS = 24 * 60 * 60 * 1000;
@@ -91,7 +91,17 @@ export function roomRoster(participants: readonly Pick<RoomParticipant, 'display
 }
 
 export type RoundEntryPolicy = 'next' | 'pause';
-export type RoomRosterAction = 'open-qr' | 'close-qr' | 'clear-broadcast' | RoundEntryPolicy;
+export type RoomSource = 'sharing' | 'broadcast';
+export type RoomMode = RoomSource | 'both';
+export type RoomRosterAction = 'open-qr' | 'close-qr' | 'clear-broadcast' | RoundEntryPolicy | RoomMode;
+
+export function isRoomMode(value: unknown): value is RoomMode {
+  return value === 'sharing' || value === 'broadcast' || value === 'both';
+}
+
+export function hasRoomSource(mode: RoomMode | undefined, source: RoomSource): boolean {
+  return mode === source || mode === 'both';
+}
 
 export function entriesPaused(room: {
   roundEntryPolicy: RoundEntryPolicy;
@@ -140,6 +150,7 @@ export type RoomSnapshot = Readonly<{
   updatedAt: number;
   expiresAt: number;
   status: RoomStatus;
+  mode: RoomMode;
   joinsOpen: boolean;
   roundEntryPolicy: RoundEntryPolicy;
   preparation?: { readonly id: string };
@@ -584,7 +595,9 @@ function parseRoomSnapshot(value: unknown): RoomSnapshot | null {
     !isFiniteNumber(value.updatedAt) ||
     !isFiniteNumber(value.expiresAt) ||
     (value.status !== 'open' && value.status !== 'closed' && value.status !== 'expired') ||
+    !isRoomMode(value.mode) ||
     typeof value.joinsOpen !== 'boolean' ||
+    (value.mode === 'broadcast' && value.joinsOpen) ||
     (value.roundEntryPolicy !== undefined && value.roundEntryPolicy !== 'next' && value.roundEntryPolicy !== 'pause') ||
     !Array.isArray(value.participants) ||
     value.participants.length > SHARED_ROOM_MAX_PARTICIPANTS
@@ -614,6 +627,7 @@ function parseRoomSnapshot(value: unknown): RoomSnapshot | null {
     updatedAt: value.updatedAt,
     expiresAt: value.expiresAt,
     status: value.status,
+    mode: value.mode,
     joinsOpen: value.joinsOpen,
     roundEntryPolicy: value.roundEntryPolicy ?? 'next',
     ...(preparation && { preparation }),
@@ -742,7 +756,8 @@ export function parseRoomClientMessage(value: unknown): RoomClientMessage | null
   }
   if (value.type === 'host.roster') {
     const action = value.action;
-    return action === 'open-qr' ||
+    return isRoomMode(action) ||
+      action === 'open-qr' ||
       action === 'close-qr' ||
       action === 'clear-broadcast' ||
       action === 'pause' ||

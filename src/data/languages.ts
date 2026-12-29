@@ -14,8 +14,22 @@ export const Translations = {
     'QR entries are closed.': 'QR·입장 코드 접수가 닫혀 있습니다.',
     'Entries are paused until the round ends.': '경기가 끝나면 다시 참가할 수 있습니다.',
     'Entries paused': '경기 중 접수 일시 중지',
-    'Create a multiplayer room for QR, chat and donation entries.':
-      '멀티플레이 방을 열어 QR·채팅·후원으로 참가자를 받으세요.',
+    Broadcast: '방송',
+    'Broadcast mode': '방송 모드',
+    'Starting broadcast mode…': '방송 모드를 시작하는 중…',
+    'Broadcast mode is off.': '방송 모드가 꺼져 있습니다.',
+    'Sharing is turned off.': '진행자가 공유를 종료했습니다.',
+    'Sharing and broadcasting use one roster. Turning one off keeps accepted entries.':
+      '공유와 방송은 한 명단을 사용합니다. 한쪽만 꺼도 기존 명단과 구슬 수는 유지됩니다.',
+    'Accept chat and donations without displaying a QR or entry code.':
+      'QR이나 입장 코드를 표시하지 않고 채팅과 후원으로 참가자를 받습니다.',
+    'Enable broadcasting to add chat and donations to this room.':
+      '방송을 켜면 채팅·후원 참가자가 이 공유방 명단에 함께 등록됩니다.',
+    'Enable sharing to add QR and entry code participants to this broadcast.':
+      '공유를 켜면 QR·입장 코드 참가자가 방송 명단에 함께 등록됩니다.',
+    'New entries pause until the round ends or is cancelled.': '경기가 끝나거나 취소될 때까지 새 참가를 받지 않습니다.',
+    'Late arrivals can watch and enter the next round.':
+      '늦게 입장한 참가자는 경기를 관전하고 다음 경기부터 참가합니다.',
     'People {people} · Marbles {count}': '참가자 {people}명 · 구슬 {count}개',
     'QR and code entries': 'QR·입장 코드로 참가 허용',
     'During a round': '경기 중 접수',
@@ -269,8 +283,21 @@ export const Translations = {
     'QR entries are closed.': 'QR・参加コードの受付は終了しました。',
     'Entries are paused until the round ends.': 'レース終了後にもう一度ご参加ください。',
     'Entries paused': 'レース中は受付を一時停止',
-    'Create a multiplayer room for QR, chat and donation entries.':
-      'ルームを開いてQR、チャット、応援から参加者を募集します。',
+    Broadcast: '配信',
+    'Broadcast mode': '配信モード',
+    'Starting broadcast mode…': '配信モードを開始中…',
+    'Broadcast mode is off.': '配信モードがオフです。',
+    'Sharing is turned off.': '主催者が共有を終了しました。',
+    'Sharing and broadcasting use one roster. Turning one off keeps accepted entries.':
+      '共有と配信は同じ名簿を使います。片方をオフにしても参加者とビー玉の数は変わりません。',
+    'Accept chat and donations without displaying a QR or entry code.':
+      'QRや参加コードを表示せずにチャットと応援で参加者を受け付けます。',
+    'Enable broadcasting to add chat and donations to this room.':
+      '配信をオンにすると、チャットと応援による参加者がこのルームの名簿に加わります。',
+    'Enable sharing to add QR and entry code participants to this broadcast.':
+      '共有をオンにすると、QRや参加コードでの参加者が配信の名簿に加わります。',
+    'New entries pause until the round ends or is cancelled.': 'レースが終了または中止されるまで新規参加を停止します。',
+    'Late arrivals can watch and enter the next round.': '途中参加者はレースを観戦し、次のレースから参加できます。',
     'People {people} · Marbles {count}': '参加者 {people}人 · ビー玉 {count}個',
     'QR and code entries': 'QR・参加コードでの参加を許可',
     'During a round': 'レース中の受付',

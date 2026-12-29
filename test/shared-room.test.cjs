@@ -50,11 +50,11 @@ function makeRoom(env = {}) {
     state.acceptWebSocket(socket);
     return socket;
   }
-  function create() {
+  function create(mode = 'both') {
     return room.fetch(
       new Request('https://example.test/internal/create', {
         method: 'POST',
-        body: JSON.stringify({ roomCode, hostToken: 'host-secret', expiresAt: Date.now() + 86_400_000 }),
+        body: JSON.stringify({ roomCode, hostToken: 'host-secret', expiresAt: Date.now() + 86_400_000, mode }),
       })
     );
   }
@@ -312,6 +312,7 @@ function snapshot(revision = 0) {
     updatedAt: 1,
     expiresAt: Date.now() + 86_400_000,
     status: 'open',
+    mode: 'both',
     joinsOpen: true,
     participants: [],
   };
@@ -824,6 +825,104 @@ test('OAuth authorization requires the active host, the correct room tab and a t
   assert.equal((await authorize('host-secret')).status, 200);
   await fixture.room.webSocketClose(host);
   assert.equal((await authorize('host-secret')).status, 403);
+});
+
+test('broadcast-only rooms deny all QR access, including resumed guests, until sharing is enabled', async () => {
+  const fixture = makeRoom();
+  await fixture.create('broadcast');
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const initial = host.messages.at(-1).snapshot;
+  assert.equal(initial.mode, 'broadcast');
+  assert.equal(initial.joinsOpen, false);
+  await roster(fixture, host, 'open-qr');
+  assert.equal(host.messages.at(-1).code, 'sharing_disabled');
+  assert.equal(fixture.state().joinsOpen, false);
+  const first = fixture.socket();
+  await fixture.hello(first, { role: 'guest', displayName: 'QR' });
+  assert.equal(first.messages.at(-1).code, 'sharing_disabled');
+  assert.equal((await entries(fixture, [entry(1, 101, 'donation', 2)])).added, 2);
+  await roster(fixture, host, 'both');
+  assert.equal(host.messages.at(-1).snapshot.joinsOpen, true);
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'QR' });
+  const { participantId, resumeToken } = guest.messages.at(-1);
+  await roster(fixture, guest, 'broadcast');
+  assert.equal(guest.messages.at(-1).code, 'not_authenticated');
+  assert.equal(fixture.state().mode, 'both');
+  await roster(fixture, host, 'broadcast');
+  assert.ok(guest.closed);
+  assert.equal(guest.messages.at(-1).code, 'sharing_disabled');
+  const lastMessage = guest.messages.length;
+  const session = { role: 'guest', participantId, resumeToken };
+  const blocked = fixture.socket();
+  await fixture.hello(blocked, session);
+  assert.equal(blocked.messages.at(-1).code, 'sharing_disabled');
+  assert.equal((await entries(fixture, [entry(2, 102)])).added, 1);
+  assert.equal(guest.messages.length, lastMessage);
+  assert.equal(fixture.state().participants.length, 3);
+  await roster(fixture, host, 'both');
+  const back = fixture.socket();
+  await fixture.hello(back, session);
+  assert.equal(back.messages.at(-1).type, 'joined');
+  assert.equal(back.messages.at(-1).participantId, participantId);
+  assert.equal(back.messages.at(-1).snapshot.participants.length, 3);
+});
+
+test('the sharing-only mode rejects stream controls and entries without changing the room', async () => {
+  const fixture = makeRoom();
+  await fixture.create('sharing');
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', broadcastSession: 'f'.repeat(32) });
+  const initial = fixture.state();
+  await sendRoom(fixture, host, { type: 'host.broadcast', action: 'stop', source: 'twitch', id: '1'.repeat(32) });
+  assert.equal(host.messages.at(-1).code, 'broadcast_disabled');
+  await roster(fixture, host, 'clear-broadcast');
+  assert.equal(host.messages.at(-1).code, 'broadcast_disabled');
+  assert.deepEqual(await entries(fixture, [entry(1, 1)]), { added: 0, skipped: 1, limited: 0 });
+  assert.deepEqual(fixture.state(), initial);
+  await roster(fixture, host, 'close-qr');
+  await roster(fixture, host, 'both');
+  assert.equal(fixture.state().joinsOpen, false);
+  await sendRoom(fixture, host, { type: 'host.prepare', requestId: 'locked-mode' });
+  await roster(fixture, host, 'sharing');
+  assert.equal(host.messages.at(-1).code, 'round_active');
+  assert.equal(fixture.state().mode, 'both');
+  await sendRoom(fixture, host, { type: 'host.release', requestId: 'locked-mode' });
+  await roster(fixture, host, 'sharing');
+  assert.equal(fixture.state().mode, 'sharing');
+  assert.equal(fixture.state().joinsOpen, false);
+});
+
+test('a v5 room preserves its independent QR pause on upgrade, and malformed live modes fail closed', async () => {
+  const { parseRoomServerMessage } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
+  const fixture = makeRoom();
+  await fixture.create();
+  const original = fixture.state();
+  delete original.mode;
+  fixture.persist({ ...original, protocolVersion: 5, joinsOpen: false });
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const next = host.messages.at(-1).snapshot;
+  assert.equal(next.mode, 'both');
+  assert.equal(next.joinsOpen, false);
+  for (const invalid of [{ mode: undefined }, { mode: 'unknown' }, { mode: 'broadcast', joinsOpen: true }]) {
+    assert.equal(parseRoomServerMessage({ type: 'snapshot', snapshot: { ...next, ...invalid } }), null);
+  }
+  await roster(fixture, host, 'broadcast');
+  const restored = fixture.wake();
+  const socket = fixture.socket();
+  await restored.webSocketMessage(
+    socket,
+    JSON.stringify({
+      type: 'hello',
+      protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
+      role: 'host',
+      hostToken: 'host-secret',
+    })
+  );
+  assert.equal(socket.messages.at(-1).snapshot.mode, 'broadcast');
+  assert.equal(socket.messages.at(-1).snapshot.joinsOpen, false);
 });
 
 test('QR closure allows stream entries, existing guest resumes and scheduling', async () => {

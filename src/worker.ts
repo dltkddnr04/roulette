@@ -1,6 +1,6 @@
 import type { BroadcastBindings } from './broadcast/server/authorization';
 import { broadcastRoute } from './broadcast/server/routes';
-import { isValidRoomCode, SHARED_ROOM_PROTOCOL_VERSION, SHARED_ROOM_TTL_MS } from './sharedRoomProtocol';
+import { isRoomMode, isValidRoomCode, SHARED_ROOM_PROTOCOL_VERSION, SHARED_ROOM_TTL_MS } from './sharedRoomProtocol';
 
 export { RoomDurableObject } from './roomDurableObject';
 
@@ -75,7 +75,10 @@ function generateHostToken(): string {
   return encodeBase64Url(randomBytes(32));
 }
 
-async function createRoom(request: Request, env: Env): Promise<Response> {
+async function createRoom(url: URL, env: Env): Promise<Response> {
+  const modes = url.searchParams.getAll('mode');
+  const mode = modes[0] ?? 'sharing';
+  if (modes.length > 1 || !isRoomMode(mode)) return jsonError('invalid_mode', 'Invalid room mode', 400);
   for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
     let roomCode: string;
     let hostToken: string;
@@ -90,11 +93,11 @@ async function createRoom(request: Request, env: Env): Promise<Response> {
     let response: Response;
     try {
       const stub = env.ROOMS.getByName(roomCode);
-      const internalUrl = new URL('/internal/create', request.url);
+      const internalUrl = new URL('/internal/create', url);
       const internalRequest = new Request(internalUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ hostToken, roomCode, expiresAt }),
+        body: JSON.stringify({ hostToken, roomCode, expiresAt, mode }),
       });
       response = await stub.fetch(internalRequest);
     } catch {
@@ -142,7 +145,7 @@ export async function fetch(request: Request, env: Env): Promise<Response> {
   }
   if (url.pathname === ROOM_CREATE_PATH) {
     if (request.method !== 'POST') return jsonError('method_not_allowed', 'Room creation requires POST', 405);
-    return await createRoom(request, env);
+    return await createRoom(url, env);
   }
 
   if (websocketMatch) return forwardWebSocket(request, env, websocketMatch[1]);

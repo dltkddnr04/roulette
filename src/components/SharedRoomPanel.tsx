@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { translate } from '../localization';
 import { createRoomJoinUrl, type SharedRoomClient, type SharedRoomConnectionStatus } from '../sharedRoomClient';
-import { entriesPaused, type RoomRoundStatus, type RoomSnapshot } from '../sharedRoomProtocol';
+import { entriesPaused, hasRoomSource, type RoomRoundStatus, type RoomSnapshot } from '../sharedRoomProtocol';
 import { connectionLabel } from './sharedRoomLabels';
 
 export type SharedRoomPanelProps = {
@@ -110,7 +110,9 @@ export function SharedRoomPanel({
   const currentRoundStatus = roundStatus ?? snapshot?.scheduledRound?.status ?? null;
 
   if (client?.role === 'host') {
-    if (snapshot && (!snapshot.joinsOpen || entriesPaused(snapshot))) {
+    // Never expose a private stream's room code, including while restoring a tab.
+    if (!snapshot || !hasRoomSource(snapshot.mode, 'sharing')) return null;
+    if (!snapshot.joinsOpen || entriesPaused(snapshot)) {
       return (
         <output className="shared-room-host compact shared-room-paused">
           {translate(entriesPaused(snapshot) ? 'Entries paused' : 'QR entries are closed.')}
