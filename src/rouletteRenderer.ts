@@ -315,10 +315,12 @@ export class RouletteRenderer {
     for (const entity of entities) {
       const shape = entity.shape;
       const style = this._theme.entity[shape.type];
+      // Canvas shadowBlur does not follow the current transform.
+      const bloomRadius = style.bloomRadius * this._logicalToPhysicalScale;
       if (shape.type !== 'polyline' || entity.angle === 0) {
         const bounds = getShapeBounds(shape);
         // Shadows are measured in backing pixels, strokes in world units.
-        const margin = (3 * style.bloomRadius + 2) * pixelSize + 5 * this.ctx.lineWidth;
+        const margin = (3 * bloomRadius + 2) * pixelSize + 5 * this.ctx.lineWidth;
         const x = entity.x + bounds.x - camera.x;
         const y = entity.y + bounds.y - camera.y;
         if (
@@ -335,7 +337,7 @@ export class RouletteRenderer {
         this.ctx.rotate(entity.angle);
         this.ctx.fillStyle = shape.color ?? style.fill;
         this.ctx.strokeStyle = shape.color ?? style.outline;
-        this.ctx.shadowBlur = style.bloomRadius;
+        this.ctx.shadowBlur = bloomRadius;
         this.ctx.shadowColor = shape.bloomColor ?? shape.color ?? style.bloom;
         switch (shape.type) {
           case 'polyline':

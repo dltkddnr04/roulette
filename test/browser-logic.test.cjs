@@ -332,3 +332,32 @@ test('an unused sponsor manager does not open storage, and an enabled one reads 
   assert.deepEqual(calls, ['single', 'all']);
   await enabled.setEnabled(false);
 });
+
+test('entity bloom and viewport clipping use the same backing-pixel scale', () => {
+  const { RouletteRenderer } = loadTypeScriptModule('src/rouletteRenderer.ts');
+  const { Themes } = loadTypeScriptModule('src/data/constants.ts');
+  const shape = { type: 'box', halfWidth: 0.1, halfHeight: 0.1, rotation: 0 };
+  const entities = [5, 11.3, 14].map((x) => ({ shape, x, y: 0, angle: 0 }));
+  for (const scale of [0.5, 1, 2, 3]) {
+    for (const theme of [Themes.dark, Themes.light]) {
+      const blurs = [];
+      const ctx = {
+        lineWidth: 0.01,
+        save() {},
+        restore() {},
+        translate() {},
+        rotate() {},
+        strokeRect() {},
+        fillRect() {
+          blurs.push(this.shadowBlur);
+        },
+      };
+      RouletteRenderer.prototype.renderEntities.call(
+        { ctx, _theme: theme, _logicalToPhysicalScale: scale },
+        { camera: { x: 0, y: 0, zoom: 1 }, size: { x: 600, y: 400 }, entities }
+      );
+      const radius = theme.entity.box.bloomRadius * scale;
+      assert.deepEqual(blurs, theme === Themes.dark ? [radius, radius] : [0]);
+    }
+  }
+});
