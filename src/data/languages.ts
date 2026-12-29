@@ -185,6 +185,8 @@ export const Translations = {
     'Cumulative fairness supports one winning rank at a time': '누적 균등에서는 한 번에 한 순위만 추첨할 수 있습니다.',
     'Fairness has no eligible draw entries': '추첨 가능한 항목이 없습니다.',
     'Shared room could not be created': '공유방을 만들 수 없습니다.',
+    'The room version changed. Refresh the page to reconnect.':
+      '공유방 버전이 변경되었습니다. 페이지를 새로고침해 다시 연결하세요.',
     'Shared room could not reconnect': '공유방에 다시 연결할 수 없습니다.',
     'Shared room is not connected': '공유방에 연결되어 있지 않습니다.',
     'The shared round could not be activated': '공유 추첨을 시작할 수 없습니다.',
@@ -373,6 +375,8 @@ export const Translations = {
     'Cumulative fairness supports one winning rank at a time': '累積公平性では当選順位を一つずつ指定できます。',
     'Fairness has no eligible draw entries': '抽選可能な参加者がいません。',
     'Shared room could not be created': '共有ルームを作成できませんでした。',
+    'The room version changed. Refresh the page to reconnect.':
+      '共有ルームのバージョンが変わりました。ページを更新して再接続してください。',
     'Shared room could not reconnect': '共有ルームに再接続できませんでした。',
     'Shared room is not connected': '共有ルームに接続されていません。',
     'The shared round could not be activated': '共有抽選を開始できませんでした。',

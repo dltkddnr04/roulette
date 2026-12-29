@@ -3,6 +3,7 @@ const test = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
 const { RoomDurableObject } = loadTypeScriptModule('src/roomDurableObject.ts');
+const { SHARED_ROOM_PROTOCOL_VERSION, ROOM_VERSION_ERROR } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
 const { SharedRoomClient } = loadTypeScriptModule('src/sharedRoomClient.ts');
 const roomCode = 'ABCDEFGHJK';
 
@@ -58,9 +59,24 @@ function makeRoom() {
     );
   }
   function hello(socket, fields) {
-    return room.webSocketMessage(socket, JSON.stringify({ type: 'hello', protocolVersion: 2, ...fields }));
+    return room.webSocketMessage(
+      socket,
+      JSON.stringify({ type: 'hello', protocolVersion: SHARED_ROOM_PROTOCOL_VERSION, ...fields })
+    );
   }
-  return { room, socket, create, hello, state: () => JSON.parse(value) };
+  return {
+    room,
+    socket,
+    create,
+    hello,
+    state: () => JSON.parse(value),
+    persist(record) {
+      value = JSON.stringify(record);
+    },
+    wake() {
+      return new RoomDurableObject(state);
+    },
+  };
 }
 
 // Delay cryptographic operations to exercise real event interleaving deterministically.
@@ -289,7 +305,7 @@ function makeBrowser(t) {
 
 function snapshot(revision = 0) {
   return {
-    protocolVersion: 2,
+    protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
     roomCode,
     revision,
     createdAt: 1,
@@ -534,4 +550,78 @@ test('closing a replaced host does not clear current guest synchronization reque
   } finally {
     Date.now = originalNow;
   }
+});
+
+test('room handshakes reject peers that discard the simulation ruleset', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  for (const protocolVersion of [1, 2, SHARED_ROOM_PROTOCOL_VERSION + 1]) {
+    const guest = fixture.socket();
+    await fixture.hello(guest, { protocolVersion, role: 'guest', displayName: 'Alice' });
+    assert.equal(guest.messages.at(-1).code, 'protocol_mismatch');
+    assert.equal(guest.attachment?.authenticated, undefined);
+    const host = fixture.socket();
+    await fixture.hello(host, { protocolVersion, role: 'host', hostToken: 'host-secret' });
+    assert.equal(host.messages.at(-1).code, 'protocol_mismatch');
+    assert.equal(host.attachment?.authenticated, undefined);
+  }
+  assert.equal(fixture.state().participants.length, 0);
+});
+
+test('older room records migrate while their unversioned scheduled replay stays on the original rules', async () => {
+  for (const protocolVersion of [1, 2]) {
+    const fixture = makeRoom();
+    await fixture.create();
+    const host = fixture.socket();
+    await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+    await fixture.room.webSocketMessage(
+      host,
+      JSON.stringify({ type: 'host.schedule', requestId: 'old', replay, playback })
+    );
+    const record = fixture.state();
+    assert.ok(record.scheduledRound);
+    fixture.persist({ ...record, protocolVersion });
+    const replacement = fixture.socket();
+    await fixture.hello(replacement, { role: 'host', hostToken: 'host-secret' });
+    const { snapshot } = replacement.messages.find((m) => m.type === 'snapshot');
+    assert.equal(snapshot.protocolVersion, SHARED_ROOM_PROTOCOL_VERSION);
+    assert.deepEqual(snapshot.scheduledRound.replay, replay);
+  }
+});
+
+test('only compatible hibernated sockets resume and receive the exact scheduled ruleset', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const current = fixture.socket();
+  await fixture.hello(current, { role: 'guest', displayName: 'Alice' });
+  const obsolete = fixture.socket();
+  obsolete.attachment = { role: 'guest', authenticated: true, participantId: 'legacy' };
+  const room = fixture.wake();
+  const versioned = { ...replay, rulesetVersion: 2 };
+  await room.webSocketMessage(
+    host,
+    JSON.stringify({ type: 'host.schedule', requestId: 'next', replay: versioned, playback })
+  );
+  assert.equal(fixture.state().scheduledRound.replay.rulesetVersion, 2);
+  assert.equal(current.messages.find((m) => m.type === 'round.scheduled').round.replay.rulesetVersion, 2);
+  assert.equal(obsolete.closed, true);
+  assert.deepEqual(
+    obsolete.messages.map((m) => m.code),
+    ['protocol_mismatch']
+  );
+});
+
+test('a newer guest on an older Worker gets a reload instruction and stops retrying', async (t) => {
+  const { sockets } = makeBrowser(t);
+  const client = SharedRoomClient.forGuest(roomCode);
+  const connected = client.connect();
+  const socket = sockets.at(-1);
+  socket.open();
+  assert.equal(socket.sent[0].protocolVersion, SHARED_ROOM_PROTOCOL_VERSION);
+  socket.receive({ type: 'error', code: 'protocol_mismatch', message: 'Unsupported room protocol version' });
+  await assert.rejects(connected, { message: ROOM_VERSION_ERROR });
+  assert.equal(client.status, 'closed');
+  assert.equal(sockets.length, 1);
 });

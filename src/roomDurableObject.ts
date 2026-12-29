@@ -4,6 +4,7 @@ import {
   normalizeRoomDisplayName,
   parseRoomClientMessage,
   type ReplayDescriptor,
+  ROOM_VERSION_ERROR,
   type RoomClientMessage,
   type RoomParticipant,
   type RoomRoundResult,
@@ -11,7 +12,6 @@ import {
   type RoomSnapshot,
   type ScheduledRound,
   SHARED_ROOM_CONTROL_LEAD_MS,
-  SHARED_ROOM_LEGACY_PROTOCOL_VERSION,
   SHARED_ROOM_MAX_MESSAGE_BYTES,
   SHARED_ROOM_MAX_PARTICIPANT_STRING_LENGTH,
   SHARED_ROOM_MAX_PARTICIPANTS,
@@ -105,7 +105,7 @@ interface DurableObjectStorageLike {
 }
 
 interface RoomWebSocket extends WebSocket {
-  serializeAttachment?: (attachment: SocketAttachment) => void;
+  serializeAttachment?: (attachment: SocketAttachment & { protocolVersion: number }) => void;
   deserializeAttachment?: () => unknown;
 }
 
@@ -307,8 +307,10 @@ function parsePersistedResult(value: unknown): RoomRoundResult | undefined {
 function parsePersistedState(value: unknown): PersistedRoomState | null {
   if (!isRecord(value)) return null;
   if (
+    // Old room records and unversioned replays remain readable after an upgrade.
     (value.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION &&
-      value.protocolVersion !== SHARED_ROOM_LEGACY_PROTOCOL_VERSION) ||
+      value.protocolVersion !== 2 &&
+      value.protocolVersion !== 1) ||
     !isValidRoomCode(value.roomCode) ||
     !isSafeInteger(value.revision) ||
     value.revision < 0 ||
@@ -516,7 +518,7 @@ export class RoomDurableObject {
     }
 
     if (protocolMismatch(raw)) {
-      this.sendError(socket, 'protocol_mismatch', 'Unsupported room protocol version');
+      this.sendError(socket, 'protocol_mismatch', ROOM_VERSION_ERROR);
       return;
     }
 
@@ -1577,7 +1579,7 @@ export class RoomDurableObject {
     };
     this.attachments.set(socket, copy);
     try {
-      socket.serializeAttachment?.(copy);
+      socket.serializeAttachment?.({ ...copy, protocolVersion: SHARED_ROOM_PROTOCOL_VERSION });
     } catch {
       // The fallback is used by local test doubles without hibernation methods.
     }
@@ -1590,6 +1592,18 @@ export class RoomDurableObject {
       if (socket.deserializeAttachment) {
         const serialized = socket.deserializeAttachment();
         if (serialized !== undefined) {
+          // A hibernated connection can outlive the code that authorized it.
+          // Only a fresh hello may authenticate a socket from an older build.
+          if (
+            isRecord(serialized) &&
+            serialized.authenticated &&
+            serialized.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION
+          ) {
+            this.setAttachment(socket, { role: 'unknown', authenticated: false });
+            this.sendError(socket, 'protocol_mismatch', ROOM_VERSION_ERROR);
+            this.safeClose(socket, 4003, 'room version changed');
+            return { role: 'unknown', authenticated: false };
+          }
           const attachment = attachmentRole(serialized);
           this.attachments.set(socket, attachment);
           return attachment;

@@ -2,6 +2,7 @@ import {
   normalizeRoomDisplayName,
   parseRoomServerMessage,
   type ReplayDescriptor,
+  ROOM_VERSION_ERROR,
   type RoomParticipant,
   type RoomSnapshot,
   type ScheduledRound,
@@ -165,13 +166,10 @@ export class SharedRoomClient extends EventTarget {
       roomCode?: unknown;
       hostToken?: unknown;
     } | null;
-    if (
-      !response.ok ||
-      !body ||
-      body.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION ||
-      typeof body.roomCode !== 'string' ||
-      typeof body.hostToken !== 'string'
-    ) {
+    if (response.ok && body && body.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION) {
+      throw new Error(ROOM_VERSION_ERROR);
+    }
+    if (!response.ok || !body || typeof body.roomCode !== 'string' || typeof body.hostToken !== 'string') {
       throw new Error('Shared room could not be created');
     }
     writeSession(`${HOST_TOKEN_PREFIX}${body.roomCode}`, body.hostToken);
@@ -665,18 +663,20 @@ export class SharedRoomClient extends EventTarget {
         ).offset;
         break;
       }
-      case 'error':
-        this.emit({ type: 'error', code: message.code, message: message.message });
+      case 'error': {
+        const reason = message.code === 'protocol_mismatch' ? ROOM_VERSION_ERROR : message.message;
+        this.emit({ type: 'error', code: message.code, message: reason });
         if (message.requestId) {
-          this.pendingSchedules.get(message.requestId)?.reject(new Error(message.message));
+          this.pendingSchedules.get(message.requestId)?.reject(new Error(reason));
           this.pendingSchedules.delete(message.requestId);
         }
-        if (!this.sawSnapshot) {
+        if (!this.sawSnapshot || message.code === 'protocol_mismatch') {
           this.disposed = true;
+          reject(new Error(reason));
           this.socket?.close(4003, 'room authentication failed');
-          reject(new Error(message.message));
         }
         break;
+      }
     }
   }
 

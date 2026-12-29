@@ -7,8 +7,10 @@
 
 import { isSimulationRuleset, type SimulationRuleset } from './simulationRules';
 
-export const SHARED_ROOM_PROTOCOL_VERSION = 2 as const;
-export const SHARED_ROOM_LEGACY_PROTOCOL_VERSION = 1 as const;
+// Earlier clients and Workers silently drop replay.rulesetVersion, which
+// can produce different winners on the same seed. Negotiate before joining.
+export const SHARED_ROOM_PROTOCOL_VERSION = 3 as const;
+export const ROOM_VERSION_ERROR = 'The room version changed. Refresh the page to reconnect.';
 export const SHARED_ROOM_REPLAY_VERSION = 1 as const;
 export const SHARED_ROOM_TTL_MS = 24 * 60 * 60 * 1000;
 export const SHARED_ROOM_START_LEAD_MS = 1500;
