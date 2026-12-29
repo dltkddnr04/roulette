@@ -182,3 +182,43 @@ test('pot overview, rival zoom, minimap lock and new round reset do not fight ea
   assert.deepEqual(camera.position, { x: 9, y: 24 });
   assert.equal(camera.zoom, 1);
 });
+
+test('borrowed confetti matches snapshots while separate bursts and impact rings expire in order', () => {
+  const { PresentationEffects } = load('src/presentationEffects.ts');
+  const effects = new PresentationEffects();
+  const check = (count, rings) => {
+    const snapshot = effects.getRenderState();
+    const live = effects.getRenderState(true);
+    assert.equal(live.particles.length, count);
+    assert.equal(live.skillEffects.length, rings);
+    assert.deepEqual(live.skillEffects, snapshot.skillEffects);
+    assert.deepEqual(
+      live.particles.map(({ x, y, color, alpha }) => ({ x, y, color, alpha })),
+      snapshot.particles
+    );
+    return snapshot;
+  };
+  effects.shot(35, 60);
+  effects.addImpact({ x: 3, y: 4 });
+  const first = check(200, 1);
+  effects.update(250);
+  effects.shot(15, 20);
+  effects.addImpact({ x: 5, y: 6 });
+  effects.update(250);
+  const halfway = check(400, 2);
+  assert.equal(halfway.particles[0].alpha, 1 - (500 / 3000) ** 2);
+  assert.equal(halfway.particles[200].alpha, 1 - (250 / 3000) ** 2);
+  effects.update(10);
+  check(400, 1);
+  effects.update(2490);
+  assert.equal(check(400, 0).particles[0].alpha, 0);
+  effects.update(10);
+  assert.equal(check(200, 0).particles[0].color, halfway.particles[200].color);
+  effects.update(250);
+  check(0, 0);
+  assert.equal(first.particles.length, 200);
+  assert.ok(first.particles.every((p) => p.alpha === 1 && p.x === 35 && p.y === 60));
+  effects.shot(20, 10);
+  effects.clear();
+  check(0, 0);
+});

@@ -1,6 +1,5 @@
 import type { VectorLike } from './types/VectorLike';
 import { rad } from './utils/utils';
-import { Vector } from './utils/Vector';
 
 const lifetime = 3000;
 
@@ -11,16 +10,15 @@ export type ParticleRenderState = Readonly<{
   alpha: number;
 }>;
 
-export class Particle {
+export class Particle implements ParticleRenderState {
   private _elapsed: number = 0;
-  position: VectorLike = { x: 0, y: 0 };
-  force: VectorLike = { x: 0, y: 0 };
-  color: string = '';
+  readonly position: VectorLike;
+  readonly force: VectorLike;
+  readonly color: string;
   isDestroy: boolean = false;
 
   constructor(x: number, y: number) {
-    this.position.x = x;
-    this.position.y = y;
+    this.position = { x, y };
 
     const force = Math.random() * 250;
     const ang = rad(90 * Math.random() - 180);
@@ -32,12 +30,23 @@ export class Particle {
 
   update(deltaTime: number) {
     this._elapsed += deltaTime;
-    const delta = Vector.mul(this.force, deltaTime / 100);
-    this.position = Vector.add(this.position, delta);
+    const scale = deltaTime / 100;
+    this.position.x += this.force.x * scale;
+    this.position.y += this.force.y * scale;
     this.force.y += (10 * deltaTime) / 100;
     if (this._elapsed > lifetime) {
       this.isDestroy = true;
     }
+  }
+
+  get x(): number {
+    return this.position.x;
+  }
+  get y(): number {
+    return this.position.y;
+  }
+  get alpha(): number {
+    return 1 - (this._elapsed / lifetime) ** 2;
   }
 
   getRenderState(): ParticleRenderState {
@@ -45,7 +54,7 @@ export class Particle {
       x: this.position.x,
       y: this.position.y,
       color: this.color,
-      alpha: 1 - (this._elapsed / lifetime) ** 2,
+      alpha: this.alpha,
     };
   }
 }

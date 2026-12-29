@@ -65,14 +65,22 @@ export class RaceStandings {
           const id = order[i];
           let j = i;
           while (j > 0 && scores[id] + PASS_MARGIN < scores[order[j - 1]]) {
-            order[j] = order[j - 1];
+            const previous = order[j - 1];
+            order[j] = previous;
+            if (!changed) ranks[previous] = j;
             j--;
           }
-          order[j] = id;
+          if (j !== i) {
+            order[j] = id;
+            if (!changed) ranks[id] = j;
+          }
         }
       }
     }
-    for (let i = 0; i < order.length; i++) ranks[order[i]] = i;
+    if (first || changed) {
+      // 생성 또는 완주로 배열이 바뀌면 전체 순위를 다시 기록한다.
+      for (let i = 0; i < order.length; i++) ranks[order[i]] = i;
+    }
   }
 
   idAt(rank: number): number | undefined {

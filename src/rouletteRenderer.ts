@@ -1,8 +1,9 @@
 import type { Camera } from './camera';
+import { CanvasSnapshot } from './canvasSnapshot';
 import { canvasHeight, canvasWidth, initialZoom, Themes, winnerAreaHeight } from './data/constants';
 import type { StageDef } from './data/maps';
-import { translate } from './localization';
-import { renderMarble } from './marbleRenderer';
+import { getLocaleRevision, translate } from './localization';
+import { type MarbleColors, renderMarble } from './marbleRenderer';
 import { MINIMAP_INSET, MINIMAP_WIDTH } from './minimap';
 import { isRenderScale, type RenderScale, type WinnerRange } from './options';
 import type { PresentationEffectsRenderState } from './presentationEffects';
@@ -15,6 +16,8 @@ import type { VectorLike } from './types/VectorLike';
 import type { UIObject } from './UIObject';
 
 export type RenderParameters = {
+  /** Synthetic preview marbles keep the same array identity until the next edit. */
+  preview?: boolean;
   camera: Camera;
   stage: StageDef;
   sponsorImage: HTMLImageElement | null;
@@ -121,6 +124,22 @@ const marbleSkins = new Map<string, URL>([
   ['왈도쿤', new URL('../assets/images/waldokun.png', import.meta.url)],
 ]);
 
+type PreviewFrame = {
+  marbles: MarbleRenderState[];
+  stage: StageDef;
+  entityCount: number;
+  locale: number;
+  theme: ColorTheme;
+  skills: boolean;
+  first: number;
+  last: number;
+  x: number;
+  y: number;
+  zoom: number;
+};
+
+type WinnerGrid = { theme: ColorTheme; first: number; locale: number };
+
 export class RouletteRenderer {
   protected _canvas!: HTMLCanvasElement;
   protected ctx!: CanvasRenderingContext2D;
@@ -128,6 +147,7 @@ export class RouletteRenderer {
   private _logicalHeight = canvasHeight;
   private _renderScale: RenderScale = 0.5;
   private _logicalToPhysicalScale = 1;
+  private _fullHeightPainted = false;
   private _dprMediaQueryList: MediaQueryList | null = null;
   private _resizeHandler = () => {
     this.resize();
@@ -135,6 +155,12 @@ export class RouletteRenderer {
   };
   public sizeFactor = 1;
 
+  private readonly _preview = new CanvasSnapshot<PreviewFrame>();
+  private readonly _winnerGrid = new CanvasSnapshot<WinnerGrid>();
+  private _lastViewX = NaN;
+  private _lastViewY = NaN;
+  private _lastZoom = NaN;
+  private readonly _marbleColors: MarbleColors[] = [];
   private readonly _images = new Map<URL, HTMLImageElement | null>();
   protected _theme: ColorTheme = Themes.dark;
   private _resultCloseRect: Rect | null = null;
@@ -179,8 +205,20 @@ export class RouletteRenderer {
         ? window.devicePixelRatio
         : 1;
     const physicalWidth = Math.max(1, Math.round(realSize.width * devicePixelRatio * this._renderScale));
-    const physicalHeight = Math.max(1, Math.round((physicalWidth / realSize.width) * realSize.height));
+    // Test coverage in CSS pixels before converting through logical units.
+    // Going through the two scales can turn an exact 844 into 843.9999999999999.
+    const paintedHeight = (physicalWidth / realSize.width) * realSize.height;
+    const physicalHeight = Math.max(1, Math.round(paintedHeight));
+    this._fullHeightPainted = paintedHeight >= physicalHeight;
 
+    if (
+      logicalWidth !== this.width ||
+      logicalHeight !== this.height ||
+      physicalWidth !== this._canvas.width ||
+      physicalHeight !== this._canvas.height
+    ) {
+      this.releaseSnapshots();
+    }
     this._logicalWidth = logicalWidth;
     this._logicalHeight = logicalHeight;
     this._logicalToPhysicalScale = physicalWidth / logicalWidth;
@@ -219,6 +257,7 @@ export class RouletteRenderer {
     const context = this._canvas.getContext('2d', { alpha: false });
     if (!context) throw new Error('Canvas rendering is unavailable');
     this.ctx = context;
+    this._canvas.addEventListener('contextlost', () => this.releaseSnapshots());
     document.body.appendChild(this._canvas);
 
     const resizeObserver = new ResizeObserver((entries) => this.resize(entries));
@@ -238,7 +277,10 @@ export class RouletteRenderer {
     // Pending and failed requests both use the ordinary marble on subsequent frames.
     this._images.set(url, null);
     const image = new Image();
-    image.onload = () => this._images.set(url, image);
+    image.onload = () => {
+      this._images.set(url, image);
+      this._preview.key = null;
+    };
     image.onerror = () => console.warn('Marble skin unavailable', name);
     image.src = url.href;
     return undefined;
@@ -247,16 +289,111 @@ export class RouletteRenderer {
   protected onBeforeEntities(): void {}
   protected onAfterScene(): void {}
 
+  private releaseSnapshots(): void {
+    this._preview.release();
+    this._winnerGrid.release();
+  }
+
+  private canReusePixels(): boolean {
+    // Custom render hooks and non-opaque compositing can depend on what the
+    // previous frame left behind, even when all scene inputs match.
+    return (
+      this.constructor === RouletteRenderer &&
+      (this._theme === Themes.dark || this._theme === Themes.light) &&
+      this.ctx.globalAlpha === 1 &&
+      this.ctx.globalCompositeOperation === 'source-over' &&
+      !this.ctx.shadowBlur &&
+      (!this.ctx.filter || this.ctx.filter === 'none')
+    );
+  }
+
+  private matchesPreview(params: RenderParameters): boolean {
+    const frame = this._preview.key;
+    const { camera, winnerRange } = params;
+    return (
+      !!frame &&
+      frame.marbles === params.marbles &&
+      frame.theme === params.theme &&
+      frame.locale === getLocaleRevision() &&
+      frame.stage === params.stage &&
+      frame.entityCount === params.entities.length &&
+      frame.skills === params.skillsEnabled &&
+      frame.first === winnerRange.start &&
+      frame.last === winnerRange.end &&
+      frame.x === camera.x &&
+      frame.y === camera.y &&
+      frame.zoom === camera.zoom
+    );
+  }
+
+  private savePreview(params: RenderParameters): void {
+    this._preview.capture(this.ctx, {
+      marbles: params.marbles,
+      theme: params.theme,
+      stage: params.stage,
+      entityCount: params.entities.length,
+      locale: getLocaleRevision(),
+      first: params.winnerRange.start,
+      last: params.winnerRange.end,
+      skills: params.skillsEnabled,
+      x: params.camera.x,
+      y: params.camera.y,
+      zoom: params.camera.zoom,
+    });
+  }
+
   render(renderParameters: RenderParameters, uiObjects: UIObject[]) {
     this._theme = renderParameters.theme;
     const logicalWidth = this.width;
     const logicalHeight = this.height;
 
+    // Never reuse the scene while the race is live, a sponsor may animate,
+    // or custom hooks can paint new content. The minimap and HUD stay live.
+    const { camera } = renderParameters;
+    const preview =
+      renderParameters.preview &&
+      this.canReusePixels() &&
+      !renderParameters.sponsorImage &&
+      !renderParameters.effects.skillEffects.length &&
+      !renderParameters.winners.length &&
+      // If the last scanline is only partly painted, its color depends on the
+      // previous frame. Replaying a snapshot would change edge antialiasing.
+      this._fullHeightPainted;
     this.ctx.setTransform(1, 0, 0, 1, 0, 0);
+    if (preview && this.matchesPreview(renderParameters) && this._preview.draw(this.ctx)) {
+      this.ctx.scale(this._logicalToPhysicalScale, this._logicalToPhysicalScale);
+    } else {
+      if (!preview) this._preview.release();
+      const stable = this.renderScene(renderParameters);
+      // Avoid a full canvas copy on each frame while the user pans.
+      if (
+        preview &&
+        stable &&
+        camera.x === this._lastViewX &&
+        camera.y === this._lastViewY &&
+        camera.zoom === this._lastZoom
+      ) {
+        this.savePreview(renderParameters);
+      }
+    }
+    this._lastViewX = camera.x;
+    this._lastViewY = camera.y;
+    this._lastZoom = camera.zoom;
+    this.onAfterScene();
+
+    uiObjects.forEach((obj) => obj.render(this.ctx, renderParameters, logicalWidth, logicalHeight));
+    this.renderParticles(renderParameters.effects);
+    this.renderWinnerProgress(renderParameters);
+    this.renderResult(renderParameters);
+  }
+
+  private renderScene(renderParameters: RenderParameters): boolean {
+    const logicalWidth = this.width;
+    const logicalHeight = this.height;
     this.ctx.scale(this._logicalToPhysicalScale, this._logicalToPhysicalScale);
     this.ctx.fillStyle = this._theme.background;
     this.ctx.fillRect(0, 0, logicalWidth, logicalHeight);
-
+    let stable = false;
     this.ctx.save();
     this.ctx.scale(initialZoom, initialZoom);
     this.ctx.textAlign = 'left';
@@ -268,19 +405,14 @@ export class RouletteRenderer {
       () => {
         this.renderSponsorBoards(renderParameters.stage, renderParameters.sponsorImage);
         this.onBeforeEntities();
-        this.renderEntities(renderParameters);
+        stable = this.renderEntities(renderParameters);
         this.renderEffects(renderParameters);
         this.renderMarbles(renderParameters);
       },
       { x: logicalWidth, y: logicalHeight }
     );
     this.ctx.restore();
-    this.onAfterScene();
-
-    uiObjects.forEach((obj) => obj.render(this.ctx, renderParameters, logicalWidth, logicalHeight));
-    this.renderParticles(renderParameters.effects);
-    this.renderWinnerProgress(renderParameters);
-    this.renderResult(renderParameters);
+    return stable;
   }
 
   private renderSponsorBoards(stage: StageDef, image: HTMLImageElement | null): void {
@@ -307,7 +439,8 @@ export class RouletteRenderer {
     this.ctx.restore();
   }
 
-  private renderEntities({ entities, camera, size }: RenderParameters) {
+  private renderEntities({ entities, camera, size, stage, preview }: RenderParameters): boolean {
+    let stable = true;
     const zoom = camera.zoom * initialZoom;
     const halfWidth = size.x / (2 * zoom);
     const halfHeight = size.y / (2 * zoom);
@@ -317,6 +450,10 @@ export class RouletteRenderer {
       const style = this._theme.entity[shape.type];
       // Canvas shadowBlur does not follow the current transform.
       const bloomRadius = style.bloomRadius * this._logicalToPhysicalScale;
+      // The simulation keeps all stage centers fixed. A box's bounding circle
+      // covers every rotation. A rotating polyline can enter the view later.
+      const rotating = preview && stage.entities?.[entity.id]?.props.angularVelocity;
+      if (rotating && shape.type === 'polyline') stable = false;
       if (shape.type !== 'polyline' || entity.angle === 0) {
         const bounds = getShapeBounds(shape);
         // Shadows are measured in backing pixels, strokes in world units.
@@ -331,6 +468,7 @@ export class RouletteRenderer {
         )
           continue;
       }
+      if (rotating) stable = false;
       this.ctx.save();
       try {
         this.ctx.translate(entity.x, entity.y);
@@ -368,6 +506,7 @@ export class RouletteRenderer {
         this.ctx.restore();
       }
     }
+    return stable;
   }
 
   private renderEffects({ effects, camera }: RenderParameters) {
@@ -388,36 +527,65 @@ export class RouletteRenderer {
   }
 
   private renderParticles({ particles }: PresentationEffectsRenderState) {
-    particles.forEach((particle) => {
-      this.ctx.save();
-      this.ctx.globalAlpha = particle.alpha;
-      this.ctx.fillStyle = particle.color;
-      this.ctx.fillRect(particle.x, particle.y, 20, 20);
-      this.ctx.restore();
-    });
+    if (!particles.length) return;
+    const { ctx } = this;
+    const width = this._canvas.width / this._logicalToPhysicalScale;
+    const height = this._canvas.height / this._logicalToPhysicalScale;
+    const padding = 1 / this._logicalToPhysicalScale;
+    ctx.save();
+    let alpha = -1;
+    for (const particle of particles) {
+      const x = particle.x;
+      const y = particle.y;
+      if (x + 20 < -padding || y + 20 < -padding || x > width + padding || y > height + padding) continue;
+      if (alpha !== particle.alpha) {
+        alpha = particle.alpha;
+        ctx.globalAlpha = alpha;
+      }
+      ctx.fillStyle = particle.color;
+      ctx.fillRect(x, y, 20, 20);
+    }
+    ctx.restore();
   }
 
   private renderMarbles({ marbles, camera, winnerRange, winners, size, skillsEnabled }: RenderParameters) {
     const firstIndex = winnerRange.start - winners.length;
     const lastIndex = winnerRange.end - winners.length;
 
-    const viewPort = { x: camera.x, y: camera.y, w: size.x, h: size.y, zoom: camera.zoom * initialZoom };
-    marbles.forEach((marble, i) => {
+    const zoom = camera.zoom * initialZoom;
+    const halfWidth = size.x / zoom / 2;
+    const halfHeight = size.y / zoom / 2;
+    const left = camera.x - halfWidth;
+    const right = camera.x + halfWidth;
+    const top = camera.y - halfHeight;
+    const bottom = camera.y + halfHeight;
+    const transform = this.ctx.getTransform();
+    this.ctx.font = '12pt sans-serif';
+    this.ctx.shadowBlur = 0;
+    for (let i = 0; i < marbles.length; i++) {
+      const marble = marbles[i];
+      const { x, y } = marble.position;
+      const radius = marble.size / 2;
+      // Start loading every named skin on its first frame even if it is off screen.
+      const skin = this.getMarbleImage(marble.name);
+      if (x + radius < left || x - radius > right || y + radius < top || y - radius > bottom) continue;
       renderMarble(this.ctx, marble, {
-        zoom: camera.zoom * initialZoom,
+        colors: this._marbleColors,
+        zoom,
+        transform,
         outline: i >= firstIndex && i <= lastIndex,
-        skin: this.getMarbleImage(marble.name),
-        viewPort,
+        skin,
         theme: this._theme,
         skillsEnabled,
       });
-    });
+    }
   }
 
   private renderResult(params: RenderParameters) {
     const result = params.result;
     // 새 결과가 나오면(또는 리셋되면) 닫힘 상태를 푼다. _result는 확정될 때마다 새 배열이다
     if (result !== this._lastResult) {
+      this._winnerGrid.release();
       this._lastResult = result;
       this._resultPopupClosed = false;
     }
@@ -437,6 +605,7 @@ export class RouletteRenderer {
   }
 
   closeResultPopup(): void {
+    this._winnerGrid.release();
     this._resultPopupClosed = true;
   }
 
@@ -461,13 +630,16 @@ export class RouletteRenderer {
     const nameFont = `bold ${lineHeight * 0.72}px sans-serif`;
 
     // 확정 전에는 골인한 당첨자만, 확정 후에는 최종 명단(조기 확정분 포함)을 쓴다
-    const confirmed = result ?? winners.slice(start, end + 1);
-    const header = translate('winnerProgress', { confirmed: confirmed.length, total: end - start + 1 });
+    const source = result ?? winners;
+    const begin = result ? 0 : Math.min(start, winners.length);
+    const limit = result ? result.length : Math.min(end + 1, winners.length);
+    const count = limit - begin;
+    const header = translate('winnerProgress', { confirmed: count, total: end - start + 1 });
 
-    // 화면을 넘기면 오래된 쪽을 접는다. 전체 명단은 어차피 중앙 팝업에서 보여준다
+    // Only visit the rows that fit, even when thousands of winners are confirmed.
     const maxRows = Math.max(1, Math.floor((h * 0.55) / lineHeight) - 2);
-    const hidden = Math.max(0, confirmed.length - maxRows);
-    const shown = confirmed.slice(hidden);
+    const hidden = Math.max(0, count - maxRows);
+    const firstShown = begin + hidden;
     const foldLabel = hidden ? translate('moreWinners', { count: hidden }) : '';
 
     ctx.save();
@@ -475,7 +647,8 @@ export class RouletteRenderer {
     ctx.font = headerFont;
     let contentW = ctx.measureText(header).width;
     ctx.font = nameFont;
-    for (const marble of shown) {
+    for (let i = firstShown; i < limit; i++) {
+      const marble = source[i];
       contentW = Math.max(contentW, rankWidth + ctx.measureText(marble.name).width);
     }
     if (hidden > 0) {
@@ -484,7 +657,7 @@ export class RouletteRenderer {
     }
 
     const panelW = Math.min(contentW + pad * 2, w * PROGRESS_MAX_WIDTH_RATIO);
-    const rows = shown.length + (hidden > 0 ? 1 : 0);
+    const rows = count - hidden + (hidden > 0 ? 1 : 0);
     // 헤더와 목록 사이 간격은 목록이 있을 때만 준다. 항상 주면 당첨자가 없을 때
     // 아래쪽에만 빈 공간이 남아 위아래 여백이 어긋난다
     const headerGap = rows > 0 ? lineHeight * 0.35 : 0;
@@ -512,7 +685,8 @@ export class RouletteRenderer {
       y += lineHeight;
     }
 
-    shown.forEach((marble, i) => {
+    for (let i = firstShown; i < limit; i++) {
+      const marble = source[i];
       ctx.save();
       ctx.beginPath();
       ctx.rect(panelX, y - lineHeight / 2, panelW, lineHeight);
@@ -520,14 +694,14 @@ export class RouletteRenderer {
 
       ctx.font = rankFont;
       ctx.fillStyle = theme.winnerText;
-      ctx.fillText(`#${start + hidden + i + 1}`, panelX + pad, y);
+      ctx.fillText(`#${start + i - begin + 1}`, panelX + pad, y);
 
       ctx.font = nameFont;
       ctx.fillStyle = `hsl(${marble.hue} 100% ${theme.marbleLightness}%)`;
       ctx.fillText(marble.name, panelX + pad + rankWidth, y);
       ctx.restore();
       y += lineHeight;
-    });
+    }
 
     ctx.restore();
   }
@@ -577,6 +751,23 @@ export class RouletteRenderer {
     // 검정으로 채우면 다크 테마에서 배경과 같아져 버튼으로 안 보이므로 대비되는 색을 쓴다
     this._resultCloseRect = drawResultCloseCircle(ctx, panelX + panelW, panelY, resultCloseButtonSize(h), '#222');
 
+    // The result is frozen once per round. Only cache the opaque list inside
+    // the panel. The dimmed race, title, close control and hit area stay live.
+    const scale = this._logicalToPhysicalScale;
+    const canReuseGrid = winners.length >= 16 && padding * scale >= 5 && this.canReusePixels();
+    const grid = canReuseGrid && this._winnerGrid.key;
+    const locale = getLocaleRevision();
+    if (
+      grid &&
+      grid.theme === theme &&
+      grid.first === winnerRange.start &&
+      grid.locale === locale &&
+      this._winnerGrid.draw(ctx)
+    ) {
+      ctx.restore();
+      return;
+    }
+
     const rankWidth = lineHeight * 1.8;
     winners.forEach((marble, i) => {
       const col = Math.floor(i / rows);
@@ -601,6 +792,15 @@ export class RouletteRenderer {
       ctx.restore();
     });
 
+    if (canReuseGrid) {
+      // Expand to whole pixels, including the antialiased clip edges, while
+      // remaining clear of the panel's translucent border.
+      const x = Math.floor((panelX + padding) * scale) - 1;
+      const y = Math.floor((panelY + titleHeight) * scale) - 1;
+      const right = Math.ceil((panelX + padding + colWidth * cols) * scale) + 1;
+      const bottom = Math.ceil((panelY + titleHeight + rows * lineHeight) * scale) + 1;
+      this._winnerGrid.capture(ctx, { theme, first: winnerRange.start, locale }, { x, y, w: right - x, h: bottom - y });
+    }
     ctx.restore();
   }
 

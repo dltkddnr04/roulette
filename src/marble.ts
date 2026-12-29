@@ -2,7 +2,7 @@ import { MARBLE_RENDER_DIAMETER, Skills, STUCK_DELAY } from './data/constants';
 import type { IPhysics } from './IPhysics';
 import type { MarblePresentationState, MarbleRenderState } from './types/MarbleRenderState.type';
 import type { VectorLike } from './types/VectorLike';
-import type { Transform } from './utils/interpolation';
+import { interpolateTransform, type Transform } from './utils/interpolation';
 import type { RandomSource } from './utils/random';
 
 export class Marble {
@@ -19,6 +19,7 @@ export class Marble {
   private _coolTime = 5000;
   private _maxCoolTime = 5000;
   private _stuckTime = 0;
+  private liveFrame?: MarbleRenderState & { position: Transform; impact: number; coolTime: number };
   private lastPosition: VectorLike = { x: 0, y: 0 };
 
   private physics: IPhysics;
@@ -60,8 +61,8 @@ export class Marble {
     physics.createMarble(order, spawnPosition.x, spawnPosition.y);
   }
 
-  getSimulationPosition(): Transform {
-    return this.requirePosition();
+  getSimulationPosition(target?: Transform): Transform {
+    return this.requirePosition(target);
   }
 
   getRenderState(position: Transform): MarbleRenderState {
@@ -77,6 +78,19 @@ export class Marble {
     };
   }
 
+  /** The synchronous renderer borrows this marble's frame until the next paint. */
+  getLiveRenderState(previous: Transform, current: Transform, alpha: number): MarbleRenderState {
+    if (!this.liveFrame) {
+      const position = interpolateTransform(previous, current, alpha);
+      this.liveFrame = this.getRenderState(position);
+    } else {
+      this.liveFrame.impact = this.impact;
+      this.liveFrame.coolTime = this._coolTime;
+      interpolateTransform(previous, current, alpha, this.liveFrame.position);
+    }
+    return this.liveFrame;
+  }
+
   getPresentationState(): MarblePresentationState {
     return {
       id: this.id,
@@ -85,8 +99,8 @@ export class Marble {
     };
   }
 
-  private requirePosition(): Transform {
-    const position = this.position;
+  private requirePosition(target?: Transform): Transform {
+    const position = this.physics.getMarblePosition(this.id, target);
     if (!position) {
       throw new Error(`Marble ${this.id} has no physics body`);
     }

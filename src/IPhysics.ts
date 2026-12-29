@@ -29,12 +29,13 @@ export interface IPhysics {
 
   removeMarble(id: number): void;
 
-  getMarblePosition(id: number): Transform | undefined;
+  /** A fresh position unless the caller supplies its own scratch transform. */
+  getMarblePosition(id: number, target?: Transform): Transform | undefined;
 
   /** A transform snapshot that remains valid after later physics steps. */
   getEntityRenderStates(): readonly Readonly<MapEntityRenderState>[];
 
-  impact(id: number): void;
+  impact(id: number, positions?: readonly Transform[]): void;
 
   start(ruleset?: SimulationRuleset): void;
 

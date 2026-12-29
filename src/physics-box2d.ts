@@ -1,4 +1,4 @@
-import Box2DFactory from 'box2d-wasm';
+import { type Box2DModule, loadBox2D } from './box2dModule';
 import { MARBLE_PHYSICS_RADIUS } from './data/constants';
 import type { StageDef } from './data/maps';
 import type { IPhysics } from './IPhysics';
@@ -6,8 +6,6 @@ import { CURRENT_SIMULATION_RULESET, type SimulationRuleset } from './simulation
 import type { MapEntity, MapEntityRenderState } from './types/MapEntity.type';
 import type { Transform } from './utils/interpolation';
 import type { RandomSource } from './utils/random';
-
-type Box2DModule = typeof Box2D & EmscriptenModule;
 
 type PendingStageEntity = {
   entity: MapEntity;
@@ -23,18 +21,6 @@ type StageLoadState = {
   pendingEntity: PendingStageEntity | null;
 };
 
-let box2dModulePromise: Promise<Box2DModule> | null = null;
-
-function loadBox2D(): Promise<Box2DModule> {
-  if (!box2dModulePromise) {
-    box2dModulePromise = Box2DFactory().catch((error) => {
-      box2dModulePromise = null;
-      throw error;
-    });
-  }
-  return box2dModulePromise;
-}
-
 export class Box2dPhysics implements IPhysics {
   private readonly randomSource: RandomSource;
   private Box2D!: Box2DModule;
@@ -46,7 +32,7 @@ export class Box2dPhysics implements IPhysics {
   // belong to Box2D, but their JS wrappers also need releasing on teardown.
   private borrowed!: Box2D.LeakMitigator;
   private scratch!: Box2D.b2Vec2;
-  private marbleMap: Record<number, { body: Box2D.b2Body; position: Box2D.b2Vec2 }> = {};
+  private marbleMap: { body: Box2D.b2Body; position: Box2D.b2Vec2 }[] = [];
   private marbleCleanupIds: number[] | null = null;
   private marbleCleanupIndex = 0;
   private entities: {
@@ -94,7 +80,7 @@ export class Box2dPhysics implements IPhysics {
     if (this.marbleCleanupIndex >= ids.length) {
       this.marbleCleanupIds = null;
       this.marbleCleanupIndex = 0;
-      this.marbleMap = {};
+      this.marbleMap = [];
       return true;
     }
     return false;
@@ -120,7 +106,7 @@ export class Box2dPhysics implements IPhysics {
     this.stageLoadState = null;
     this.marbleCleanupIds = null;
     this.marbleCleanupIndex = 0;
-    this.marbleMap = {};
+    this.marbleMap = [];
     this.entities = [];
     this.deleteCandidates = [];
     if (this.world && !this.worldDestroyed) {
@@ -322,11 +308,15 @@ export class Box2dPhysics implements IPhysics {
     }
   }
 
-  getMarblePosition(id: number): Transform | undefined {
+  getMarblePosition(id: number, target?: Transform): Transform | undefined {
     const marble = this.marbleMap[id];
     if (!marble) return undefined;
 
-    return { x: marble.position.x, y: marble.position.y, angle: marble.body.GetAngle() };
+    const out = target ?? { x: 0, y: 0, angle: 0 };
+    out.x = marble.position.x;
+    out.y = marble.position.y;
+    out.angle = marble.body.GetAngle();
+    return out;
   }
 
   getEntityRenderStates(): readonly Readonly<MapEntityRenderState>[] {
@@ -337,15 +327,26 @@ export class Box2dPhysics implements IPhysics {
     );
   }
 
-  impact(id: number): void {
+  impact(id: number, positions?: readonly Transform[]): void {
     const src = this.marbleMap[id];
     if (!src) return;
 
+    // Impulses change velocity, not positions, until the next fixed step.
+    // Fast-reject distant bodies using this step's samples, then leave the
+    // distance and impulse math to Box2D in the original ascending ID order.
+    const origin = positions?.[id] ?? src.position;
+    const sx = origin.x;
+    const sy = origin.y;
     const distVector = this.scratch;
-    for (const key in this.marbleMap) {
+    for (let key = 0; key < this.marbleMap.length; key++) {
       const marble = this.marbleMap[key];
-      if (marble === src) continue;
-      distVector.Set(marble.position.x, marble.position.y);
+      if (!marble || marble === src) continue;
+      const pos = positions?.[key] ?? marble.position;
+      const y = pos.y;
+      if (Math.abs(y - sy) >= 10) continue;
+      const x = pos.x;
+      if (Math.abs(x - sx) >= 10) continue;
+      distVector.Set(x, y);
       distVector.op_sub(src.position);
       const distSq = distVector.LengthSquared();
 

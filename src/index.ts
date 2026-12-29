@@ -1,5 +1,6 @@
 import { createElement } from 'react';
 import { createRoot } from 'react-dom/client';
+import { loadBox2D } from './box2dModule';
 import { ParticipantStartPage } from './components/ParticipantStartPage';
 import { initializeLocale, translate } from './localization';
 import { isRenderScale, type RenderScale } from './options';
@@ -32,7 +33,9 @@ function isParticipantJoinRoute(): boolean {
 }
 
 async function bootstrapRoulette(root: HTMLElement): Promise<void> {
-  const [{ App }, { Roulette }] = await Promise.all([import('./app'), import('./roulette')]);
+  // Start the engine download alongside the UI and game chunks. The join
+  // route never calls this function and needs no physics resources.
+  const [{ App }, { Roulette }] = await Promise.all([import('./app'), import('./roulette'), loadBox2D()]);
   const roulette = new Roulette(readRenderScale());
   window.roulette = roulette;
   await roulette.ready;

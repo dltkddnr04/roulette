@@ -1,5 +1,8 @@
-export function transformGuard(ctx: CanvasRenderingContext2D, func: (ctx: CanvasRenderingContext2D) => void): void {
-  const originalTransform = ctx.getTransform();
+export function transformGuard(
+  ctx: CanvasRenderingContext2D,
+  originalTransform: DOMMatrix,
+  func: (ctx: CanvasRenderingContext2D) => void
+): void {
   try {
     func(ctx);
   } finally {

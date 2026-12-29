@@ -34,6 +34,13 @@ async function build(shouldDisableCache = false) {
   }
   const includes = [...paths].sort().map((name) => `!/${name.replace(/[?*[\]]/g, '\\$&')}`);
   writeFileSync(join(distDir, '.assetsignore'), ['*', ...includes, ''].join('\n'));
+  // Match only the current, content-hashed files. A wildcard could also
+  // cache SPA fallbacks, stale chunk URLs or the unversioned entry page.
+  const headers = [...paths]
+    .filter((name) => /^[a-zA-Z0-9_./-]+\.[a-f0-9]{8}\.(js|css|wasm|svg|png)$/.test(name))
+    .sort()
+    .map((name) => `/${name}\n  Cache-Control: public, max-age=31536000, immutable\n`);
+  writeFileSync(join(distDir, '_headers'), headers.join('\n'));
   console.log('Built', files.length, 'files in', buildTime, 'ms at', distDir);
 }
 

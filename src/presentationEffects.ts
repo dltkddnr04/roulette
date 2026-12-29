@@ -22,8 +22,12 @@ export class PresentationEffects {
 
   update(deltaTime: number): void {
     this.particles.update(deltaTime);
-    this.skillEffects.forEach((effect) => effect.update(deltaTime));
-    this.skillEffects = this.skillEffects.filter((effect) => !effect.isDestroy);
+    let remaining = 0;
+    for (const effect of this.skillEffects) {
+      effect.update(deltaTime);
+      if (!effect.isDestroy) this.skillEffects[remaining++] = effect;
+    }
+    this.skillEffects.length = remaining;
   }
 
   clear(): void {
@@ -31,10 +35,11 @@ export class PresentationEffects {
     this.particles.clear();
   }
 
-  getRenderState(): PresentationEffectsRenderState {
+  /** Synchronous rendering can borrow particles until the next physics step. */
+  getRenderState(borrowParticles = false): PresentationEffectsRenderState {
     return {
       skillEffects: this.skillEffects.map((effect) => effect.getRenderState()),
-      particles: this.particles.getRenderStates(),
+      particles: this.particles.getRenderStates(borrowParticles),
     };
   }
 }

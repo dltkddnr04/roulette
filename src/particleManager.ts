@@ -5,17 +5,21 @@ export class ParticleManager {
   private _particles: Particle[] = [];
 
   update(deltaTime: number) {
-    this._particles.forEach((particle) => {
+    // Particles expire in creation order. Compact only when a burst ends.
+    let expired = 0;
+    for (const particle of this._particles) {
       particle.update(deltaTime);
-    });
-    this._particles = this._particles.filter((particle) => !particle.isDestroy);
+      if (particle.isDestroy) expired++;
+    }
+    if (expired) this._particles.splice(0, expired);
   }
 
   clear(): void {
     this._particles = [];
   }
 
-  getRenderStates(): readonly ParticleRenderState[] {
+  getRenderStates(borrow = false): readonly ParticleRenderState[] {
+    if (borrow) return this._particles;
     return this._particles.map((particle) => particle.getRenderState());
   }
 

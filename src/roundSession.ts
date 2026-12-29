@@ -90,6 +90,12 @@ export class RoundSession {
     return this.state;
   }
 
+  // A prepared world can still be marked ready. Only the synthetic layout
+  // remains unchanged across frames and can be used as a scene cache key.
+  get usesPreviewMarbles(): boolean {
+    return this.state === 'ready' && (this.previewMarbles.length > 0 || this.configuredCount === 0);
+  }
+
   get isInitialized(): boolean {
     return this.state !== 'initializing';
   }
@@ -602,11 +608,11 @@ export class RoundSession {
     return this.simulation.getActiveMarblePresentationAt(index);
   }
 
-  getRenderStates(alpha: number): RaceRenderState {
-    if (this.state === 'ready' && (this.previewMarbles.length > 0 || this.configuredCount === 0)) {
-      return { entities: this.simulation.getEntityRenderStates(alpha), marbles: this.previewMarbles };
+  getRenderStates(alpha: number, borrow = false): RaceRenderState {
+    if (this.usesPreviewMarbles) {
+      return { entities: this.simulation.getEntityRenderStates(alpha, borrow), marbles: this.previewMarbles };
     }
-    return this.simulation.getRenderStates(alpha);
+    return this.simulation.getRenderStates(alpha, borrow);
   }
 
   resetTiming(): void {

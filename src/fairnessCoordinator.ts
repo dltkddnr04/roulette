@@ -1,6 +1,7 @@
 import type { StageDef } from './data/maps';
 import {
   applyFairnessEvent,
+  applyFairnessEvents,
   canUseStrictBalanceEntryFastPath,
   createFairnessCandidateSeed,
   createFairnessExport,
@@ -4225,9 +4226,10 @@ export class FairnessCoordinator {
   }
 
   private recordAppendedEvents(events: readonly FairnessEvent[]): void {
+    if (events.length === 1) this.projection = applyFairnessEvent(this.projection, events[0]);
+    else if (events.length > 1) this.projection = applyFairnessEvents(this.projection, events);
     for (const event of events) {
       this.events.push(clone(event));
-      this.projection = applyFairnessEvent(this.projection, event);
       if (event.type === 'participantRenamed' && event.rawInput !== undefined) {
         this.manualRenames.set(event.participantId, event.rawInput);
       }

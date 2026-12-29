@@ -23,7 +23,12 @@ async function trackResults(page) {
 }
 
 test('startup defers physics on the join page and unused storage and recording on the game page', async ({ page }) => {
+  const versioned = [];
   const wasmRequests = [];
+  page.on('response', (response) => {
+    const path = new URL(response.url()).pathname;
+    if (/\.[a-f0-9]{8}\.(?:js|css|wasm)$/.test(path)) versioned.push([path, response.headers()['cache-control']]);
+  });
   page.on('request', (request) => {
     if (new URL(request.url()).pathname.endsWith('.wasm')) wasmRequests.push(request.url());
   });
@@ -42,7 +47,8 @@ test('startup defers physics on the join page and unused storage and recording o
       };
     }
   });
-  await page.goto('/join?room=1234567890');
+  const join = await page.goto('/join?room=1234567890');
+  expect(join.headers()['cache-control'] ?? '').not.toContain('immutable');
   await expect(page.locator('#participant-display-name')).toBeVisible();
   expect(wasmRequests).toHaveLength(0);
   expect(await page.evaluate(() => window.startup)).toEqual({ databases: [], streams: 0 });
@@ -50,7 +56,9 @@ test('startup defers physics on the join page and unused storage and recording o
   await page.goto('/');
   await openSettings(page);
   await expect(page.locator('#btnStart')).toBeEnabled();
-  expect(wasmRequests.length).toBeGreaterThan(0);
+  expect(wasmRequests).toHaveLength(1);
+  expect(versioned.some(([name]) => name.endsWith('.wasm'))).toBe(true);
+  for (const [name, policy] of versioned) expect(policy, name).toBe('public, max-age=31536000, immutable');
   expect(await page.evaluate(() => window.startup)).toEqual({ databases: [], streams: 0 });
   await page.locator('#settings-tabs-tab-branding').click();
   await expect.poll(() => page.evaluate(() => window.startup.databases)).toContain('marble-roulette-sponsors');

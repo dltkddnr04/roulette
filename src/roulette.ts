@@ -253,7 +253,7 @@ export class Roulette extends EventTarget {
 
     const alpha = this._roundSession.advance(frameDelta, this._speed, this.fastForwarder.speed, this._stepCallbacks);
 
-    const renderStates = this._roundSession.getRenderStates(alpha);
+    const renderStates = this._roundSession.getRenderStates(alpha, true);
     const stage = this._roundSession.currentStage;
     if (stage) {
       if (this.roundState !== 'ready') {
@@ -746,13 +746,14 @@ export class Roulette extends EventTarget {
     if (!stage) return;
     const winners = this._roundSession.getWinners();
     const renderParams = {
+      preview: this._roundSession.usesPreviewMarbles,
       camera: this._camera,
       stage,
       sponsorImage: this._sponsorManager.renderImage,
       entities: renderStates.entities,
       marbles: renderStates.marbles,
       winners,
-      effects: this._presentationEffects.getRenderState(),
+      effects: this._presentationEffects.getRenderState(true),
       winnerRange: this._roundSession.getWinnerRange(),
       result: this._roundSession.getResult(),
       size: { x: this._renderer.width, y: this._renderer.height },

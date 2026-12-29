@@ -220,35 +220,32 @@ export class ProgressMap {
     }
 
     const D = CELL * Math.SQRT2;
-    const steps: [number, number, number][] = [
-      [-1, 0, CELL],
-      [1, 0, CELL],
-      [0, -1, CELL],
-      [0, 1, CELL],
-      [-1, -1, D],
-      [1, -1, D],
-      [-1, 1, D],
-      [1, 1, D],
-    ];
+    // 좌, 우, 위, 아래, 좌상, 우상, 좌하, 우하 순서의 인덱스 차이.
+    const offsets = [-1, 1, -cols, cols, -cols - 1, -cols + 1, cols - 1, cols + 1];
+    const weights = [CELL, CELL, CELL, CELL, D, D, D, D];
     while (heap.size > 0) {
       const d = heap.topKey();
       const i = heap.pop();
       if (d > dist[i]) continue;
       const r = (i / cols) | 0;
       const c = i - r * cols;
-      for (const [dc, dr, w] of steps) {
-        const nc = c + dc;
-        const nr = r + dr;
-        if (nc < 0 || nc >= cols || nr < 0 || nr >= rows) continue;
-        const j = nr * cols + nc;
+      for (let step = 0; step < 8; step++) {
+        if ((step === 0 || step === 4 || step === 6) && c === 0) continue;
+        if ((step === 1 || step === 5 || step === 7) && c === cols - 1) continue;
+        if ((step === 2 || step === 4 || step === 5) && r === 0) continue;
+        if ((step === 3 || step === 6 || step === 7) && r === rows - 1) continue;
+        const j = i + offsets[step];
         const cur = dist[j];
         if (cur === BLOCKED) continue;
-        // 대각선은 양옆 두 칸이 모두 열려 있어야 지나간다 (벽 모서리를 뚫지 않게)
-        if (dc && dr && (dist[r * cols + nc] === BLOCKED || dist[nr * cols + c] === BLOCKED)) continue;
-        // i 가 위쪽이면 올라가는 이동
-        const up = dr > 0 && !lift[i] && !lift[j];
-        // Compare at storage precision so equal paths do not re-enter the heap.
-        const nd = Math.fround(d + (up ? w * UP_PENALTY : w));
+        // 대각선은 양옆 두 칸이 모두 열려 있어야 지나간다.
+        if (step >= 4) {
+          const horizontal = i + (step === 4 || step === 6 ? -1 : 1);
+          const vertical = i + (step < 6 ? -cols : cols);
+          if (dist[horizontal] === BLOCKED || dist[vertical] === BLOCKED) continue;
+        }
+        const up = step === 3 || step >= 6;
+        const weight = weights[step];
+        const nd = Math.fround(d + (up && !lift[i] && !lift[j] ? weight * UP_PENALTY : weight));
         if (nd < cur) {
           dist[j] = nd;
           heap.push(j, nd);

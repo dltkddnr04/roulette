@@ -128,11 +128,12 @@ export class RaceSimulation {
   // explicit seed keeps the stream stable across those rebuilds.
   private hasExplicitSeed: boolean;
 
-  private readonly previousEntities = new Map<number, MapEntityRenderState>();
+  private previousEntities: readonly Readonly<MapEntityRenderState>[] = [];
   private currentEntities: readonly Readonly<MapEntityRenderState>[] = [];
   // Marble IDs are the dense, shuffled spawn indices. A single position
   // sample per step serves ranking, skills, finish checks and interpolation.
   private readonly stepPositions: Transform[] = [];
+  private readonly liveMarbles: MarbleRenderState[] = [];
   private previousMarbleTransforms: Transform[] = [];
   private currentMarbleTransforms: Transform[] = [];
 
@@ -348,7 +349,7 @@ export class RaceSimulation {
   dispose(): void {
     this.physics.dispose?.();
     this.clearMarbleStateForNewWorld();
-    this.previousEntities.clear();
+    this.previousEntities = [];
     this.currentEntities = [];
   }
 
@@ -360,15 +361,16 @@ export class RaceSimulation {
     return this.marbles[index]?.getPresentationState();
   }
 
-  getRenderStates(alpha: number): RaceRenderState {
+  /** By default callers can retain the snapshot after future renders. */
+  getRenderStates(alpha: number, borrow = false): RaceRenderState {
     return {
-      marbles: this.getMarbleRenderStates(alpha),
-      entities: this.getInterpolatedEntities(alpha),
+      marbles: this.getMarbleRenderStates(alpha, borrow),
+      entities: this.getInterpolatedEntities(alpha, borrow),
     };
   }
 
-  getEntityRenderStates(alpha: number): MapEntityRenderState[] {
-    return this.getInterpolatedEntities(alpha);
+  getEntityRenderStates(alpha: number, borrow = false): MapEntityRenderState[] {
+    return this.getInterpolatedEntities(alpha, borrow);
   }
 
   advance(frameDelta: number, speed: number, fastForwardSpeed: number, callbacks: SimulationStepCallbacks): number {
@@ -447,10 +449,7 @@ export class RaceSimulation {
     this.physics.step(FIXED_PHYSICS_INTERVAL / 1000);
     this.physicsTick++;
     this.samplePositions();
-    if (this.marbles.length > 1) {
-      const positions = this.stepPositions;
-      this.marbles.sort((a, b) => positions[b.id].y - positions[a.id].y || a.id - b.id);
-    }
+    if (this.marbles.length > 1) this.sortByHeight();
     if (captureRenderState) {
       this.currentEntities = this.physics.getEntityRenderStates();
     }
@@ -458,6 +457,32 @@ export class RaceSimulation {
 
     this.timeScale = callbacks.afterStep(this.physicsTick, this.marbles, this.stepPositions);
     if (captureRenderState) this.captureCurrentMarbleTransforms();
+  }
+
+  private sortByHeight(): void {
+    const marbles = this.marbles;
+    const positions = this.stepPositions;
+    // Adjacent 10ms samples are nearly ordered. Bound insertion work on
+    // shuffled starts and bursts of overtakes by falling back to native sort.
+    let budget = marbles.length * 2;
+    for (let i = 1; i < marbles.length; i++) {
+      const marble = marbles[i];
+      const y = positions[marble.id].y;
+      let j = i;
+      while (j > 0) {
+        const previous = marbles[j - 1];
+        if ((positions[previous.id].y - y || marble.id - previous.id) >= 0) break;
+        marbles[j] = previous;
+        j--;
+      }
+      if (j === i) continue;
+      marbles[j] = marble;
+      budget -= i - j;
+      if (budget <= 0) {
+        marbles.sort((a, b) => positions[b.id].y - positions[a.id].y || a.id - b.id);
+        break;
+      }
+    }
   }
 
   private updateMarbles(callbacks: SimulationStepCallbacks): void {
@@ -470,7 +495,7 @@ export class RaceSimulation {
       marble.update(FIXED_PHYSICS_INTERVAL, this.skillsEnabled, position);
       if (marble.skill) {
         callbacks.onImpact({ x: position.x, y: position.y });
-        this.physics.impact(marble.id);
+        this.physics.impact(marble.id, this.stepPositions);
       }
       if (finishY !== undefined && position.y > finishY) {
         (finishedIds ??= []).push(marble.id);
@@ -490,16 +515,13 @@ export class RaceSimulation {
     const previous = this.previousMarbleTransforms;
     this.previousMarbleTransforms = this.currentMarbleTransforms;
     this.currentMarbleTransforms = previous;
-    this.indexPreviousEntities();
-  }
-
-  private indexPreviousEntities(): void {
-    this.previousEntities.clear();
-    for (const entity of this.currentEntities) this.previousEntities.set(entity.id, entity);
+    this.previousEntities = this.currentEntities;
   }
 
   private samplePositions(): void {
-    for (const marble of this.marbles) this.stepPositions[marble.id] = marble.getSimulationPosition();
+    for (const marble of this.marbles) {
+      this.stepPositions[marble.id] = marble.getSimulationPosition(this.stepPositions[marble.id]);
+    }
   }
 
   private captureCurrentMarbleTransforms(): void {
@@ -518,28 +540,42 @@ export class RaceSimulation {
 
   private clearMarbleStateForNewWorld(): void {
     this.marbles = [];
+    this.liveMarbles.length = 0;
     this.stepPositions.length = 0;
     this.previousMarbleTransforms.length = 0;
     this.currentMarbleTransforms.length = 0;
   }
 
-  private getMarbleRenderStates(alpha: number): MarbleRenderState[] {
-    return this.marbles.map((marble) => {
+  private getMarbleRenderStates(alpha: number, borrow: boolean): MarbleRenderState[] {
+    const frames = borrow ? this.liveMarbles : [];
+    frames.length = this.marbles.length;
+    for (let i = 0; i < this.marbles.length; i++) {
+      const marble = this.marbles[i];
       const current = this.currentMarbleTransforms[marble.id] ?? marble.getSimulationPosition();
       const previous = this.previousMarbleTransforms[marble.id] ?? current;
-      return marble.getRenderState(interpolateTransform(previous, current, alpha));
-    });
+      frames[i] = borrow
+        ? marble.getLiveRenderState(previous, current, alpha)
+        : marble.getRenderState(interpolateTransform(previous, current, alpha));
+    }
+    return frames;
   }
 
-  private getInterpolatedEntities(alpha: number): MapEntityRenderState[] {
-    return this.currentEntities.map((entity) => {
-      const previous = this.previousEntities.get(entity.id);
+  private getInterpolatedEntities(alpha: number, borrow: boolean): MapEntityRenderState[] {
+    // Avoid rebuilding a map on every fixed step. Indices only move when an
+    // obstacle disappears, and only visible frames need the matching pair.
+    let byId: Map<number, Readonly<MapEntityRenderState>> | undefined;
+    return this.currentEntities.map((entity, index) => {
+      let previous: Readonly<MapEntityRenderState> | undefined = this.previousEntities[index];
+      if (previous?.id !== entity.id) {
+        byId ??= new Map(this.previousEntities.map((item) => [item.id, item]));
+        previous = byId.get(entity.id);
+      }
       if (
         previous === entity ||
         !previous ||
         (previous.x === entity.x && previous.y === entity.y && previous.angle === entity.angle)
       ) {
-        return { ...entity };
+        return borrow ? entity : { ...entity };
       }
 
       return {

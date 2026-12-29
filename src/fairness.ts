@@ -477,14 +477,46 @@ export function searchBudget(totalMarbles: number, participantCount: number, eli
   return Math.min(MAX_FAIRNESS_SEARCH_ATTEMPTS, Math.max(32, targetAttempts));
 }
 
-function getEpoch(projection: FairnessProjection, epochId: string | null): FairnessEpochProjection | undefined {
+type ReplayIndex = {
+  participants: Map<string, FairnessProjectedParticipant>;
+  epochs: Map<string, FairnessEpochProjection>;
+  draws: Map<string, FairnessProjectedDraw>;
+  minimum?: number;
+};
+
+// Match Array.find even when an imported history repeats an id.
+function firstById<T>(items: readonly T[], idOf: (item: T) => string): Map<string, T> {
+  const lookup = new Map<string, T>();
+  for (const item of items) {
+    const id = idOf(item);
+    if (!lookup.has(id)) lookup.set(id, item);
+  }
+  return lookup;
+}
+
+function indexProjection(projection: FairnessProjection, includeDraws: boolean): ReplayIndex {
+  return {
+    participants: firstById(projection.participants, (p) => p.id),
+    epochs: firstById(projection.epochs, (e) => e.id),
+    draws: includeDraws ? firstById(projection.draws, (d) => d.id) : new Map(),
+  };
+}
+
+function getEpoch(
+  projection: FairnessProjection,
+  epochId: string | null,
+  index?: ReplayIndex
+): FairnessEpochProjection | undefined {
+  if (index) return epochId ? index.epochs.get(epochId) : undefined;
   return epochId ? projection.epochs.find((epoch) => epoch.id === epochId) : undefined;
 }
 
 function getParticipant(
   projection: FairnessProjection,
-  participantId: string
+  participantId: string,
+  index?: ReplayIndex
 ): FairnessProjectedParticipant | undefined {
+  if (index) return index.participants.get(participantId);
   return projection.participants.find((participant) => participant.id === participantId);
 }
 
@@ -492,12 +524,23 @@ function getBalance(epoch: FairnessEpochProjection | undefined, participantId: s
   return epoch?.balances[participantId] ?? 0;
 }
 
-function activeMinimum(projection: FairnessProjection, epoch: FairnessEpochProjection | undefined): number {
+function activeMinimum(
+  projection: FairnessProjection,
+  epoch: FairnessEpochProjection | undefined,
+  index?: ReplayIndex
+): number {
+  if (index?.minimum !== undefined) return index.minimum;
   let minimum = Infinity;
   for (const participant of projection.participants) {
     if (participant.active && !participant.excluded) minimum = Math.min(minimum, getBalance(epoch, participant.id));
   }
-  return minimum === Infinity ? 0 : minimum;
+  const result = minimum === Infinity ? 0 : minimum;
+  if (index) index.minimum = result;
+  return result;
+}
+
+function getDraw(projection: FairnessProjection, id: string, index?: ReplayIndex): FairnessProjectedDraw | undefined {
+  return index ? index.draws.get(id) : projection.draws.find((draw) => draw.id === id);
 }
 
 function setCurrentEpochValues(projection: FairnessProjection): void {
@@ -521,62 +564,70 @@ function uniqueWinners(winners: readonly FairnessWinnerSnapshot[]): FairnessWinn
   });
 }
 
-function applyConfirmedDraw(projection: FairnessProjection, event: FairnessDrawConfirmedEvent): void {
-  const draw = projection.draws.find((candidate) => candidate.id === event.drawId);
-  if (!draw || draw.status !== 'prepared') return;
-  const epoch = projection.epochs.find((candidate) => candidate.id === draw.epochId);
-  const winners = uniqueWinners(event.winners);
-  winners.forEach((winner) => {
-    const entry = draw.entries.find((candidate) => candidate.entryId === winner.entryId);
-    if (!entry) return;
-    const countedMembers = new Set<string>();
-    entry.memberIds.forEach((participantId) => {
-      if (countedMembers.has(participantId)) return;
-      countedMembers.add(participantId);
-      const participant = getParticipant(projection, participantId);
-      if (!participant) return;
-      participant.actualWins += 1;
-      const snapshot = draw.members.find((candidate) => candidate.participantId === participantId);
-      if (!snapshot?.included || !snapshot.active || snapshot.excluded || !epoch) return;
-      participant.fairnessCountedWins += 1;
-      epoch.balances[participantId] = getBalance(epoch, participantId) + 1;
-      epoch.wins[participantId] = (epoch.wins[participantId] ?? 0) + 1;
+// A single winner usually needs just one lookup. Index only the larger
+// groups, and share a replay's participant lookup across multiple draws.
+const INDEX_WINNER_THRESHOLD = 8;
+
+function adjustWins(
+  projection: FairnessProjection,
+  draw: FairnessProjectedDraw,
+  winners: readonly FairnessWinnerSnapshot[],
+  delta: 1 | -1,
+  index?: ReplayIndex
+): void {
+  const epoch = index ? index.epochs.get(draw.epochId) : projection.epochs.find((item) => item.id === draw.epochId);
+  const entries = winners.length >= INDEX_WINNER_THRESHOLD ? firstById(draw.entries, (entry) => entry.entryId) : null;
+  let participants = index?.participants;
+  let members: Map<string, FairnessMemberSnapshot> | undefined;
+  const adjust = (count: number) => (delta === 1 ? count + 1 : Math.max(0, count - 1));
+
+  for (const winner of winners) {
+    const entry = entries
+      ? entries.get(winner.entryId)
+      : draw.entries.find((candidate) => candidate.entryId === winner.entryId);
+    if (!entry) continue;
+    if (!members && (entries || entry.memberIds.length >= INDEX_WINNER_THRESHOLD)) {
+      members = firstById(draw.members, (member) => member.participantId);
+      participants ??= firstById(projection.participants, (p) => p.id);
+    }
+    // Each member counts at most once per winning entry, even in a team.
+    const ids = entry.memberIds.length > 1 ? new Set(entry.memberIds) : entry.memberIds;
+    for (const id of ids) {
+      const participant = participants ? participants.get(id) : getParticipant(projection, id);
+      if (!participant) continue;
+      participant.actualWins = adjust(participant.actualWins);
+      const snapshot = members ? members.get(id) : draw.members.find((candidate) => candidate.participantId === id);
+      if (!snapshot?.included || !snapshot.active || snapshot.excluded || !epoch) continue;
+      participant.fairnessCountedWins = adjust(participant.fairnessCountedWins);
+      epoch.balances[id] = adjust(getBalance(epoch, id));
+      epoch.wins[id] = adjust(epoch.wins[id] ?? 0);
+      // A rejoin uses the corrected balance of the current epoch only.
       if (!participant.active && epoch.id === projection.currentEpochId) {
-        participant.previousEffectiveBalance = epoch.balances[participantId];
+        participant.previousEffectiveBalance = epoch.balances[id];
       }
-    });
-  });
+    }
+  }
+}
+
+function applyConfirmedDraw(
+  projection: FairnessProjection,
+  event: FairnessDrawConfirmedEvent,
+  index?: ReplayIndex
+): void {
+  const draw = getDraw(projection, event.drawId, index);
+  if (!draw || draw.status !== 'prepared') return;
+  const winners = uniqueWinners(event.winners);
+  adjustWins(projection, draw, winners, 1, index);
   draw.winners = copyWinnerSnapshots(winners);
   draw.status = 'confirmed';
   draw.confirmedAt = event.timestamp;
 }
 
-function applyVoidedDraw(projection: FairnessProjection, event: FairnessDrawVoidedEvent): void {
-  const draw = projection.draws.find((candidate) => candidate.id === event.drawId);
+function applyVoidedDraw(projection: FairnessProjection, event: FairnessDrawVoidedEvent, index?: ReplayIndex): void {
+  const draw = getDraw(projection, event.drawId, index);
   if (!draw || draw.status === 'voided') return;
   if (draw.status === 'confirmed') {
-    const epoch = projection.epochs.find((candidate) => candidate.id === draw.epochId);
-    uniqueWinners(draw.winners).forEach((winner) => {
-      const entry = draw.entries.find((candidate) => candidate.entryId === winner.entryId);
-      if (!entry) return;
-      const countedMembers = new Set<string>();
-      entry.memberIds.forEach((participantId) => {
-        if (countedMembers.has(participantId)) return;
-        countedMembers.add(participantId);
-        const participant = getParticipant(projection, participantId);
-        if (participant) participant.actualWins = Math.max(0, participant.actualWins - 1);
-        const snapshot = draw.members.find((candidate) => candidate.participantId === participantId);
-        if (!participant || !snapshot?.included || !snapshot.active || snapshot.excluded || !epoch) return;
-        participant.fairnessCountedWins = Math.max(0, participant.fairnessCountedWins - 1);
-        epoch.balances[participantId] = Math.max(0, getBalance(epoch, participantId) - 1);
-        epoch.wins[participantId] = Math.max(0, (epoch.wins[participantId] ?? 0) - 1);
-        // A later rejoin must use the corrected balance, without carrying
-        // corrections from a previous epoch into the current one.
-        if (!participant.active && epoch.id === projection.currentEpochId) {
-          participant.previousEffectiveBalance = epoch.balances[participantId];
-        }
-      });
-    });
+    adjustWins(projection, draw, uniqueWinners(draw.winners), -1, index);
   }
   draw.status = 'voided';
   draw.voidedAt = event.timestamp;
@@ -775,9 +826,13 @@ function normalizeEvent(event: FairnessEvent | unknown): FairnessEvent {
 function applyFairnessEventToProjection(
   projection: FairnessProjection,
   rawEvent: FairnessEvent | unknown,
-  options: FairnessEventApplyOptions = {}
+  options: FairnessEventApplyOptions = {},
+  index?: ReplayIndex
 ): void {
   const event = normalizeEvent(rawEvent);
+  // Discoveries inherit the current minimum and therefore cannot lower it.
+  // Other events may change balances or eligibility.
+  if (index && event.type !== 'participantDiscovered') index.minimum = undefined;
   switch (event.type) {
     case 'epochStarted': {
       projection.participants.forEach((participant) => {
@@ -793,14 +848,15 @@ function applyFairnessEventToProjection(
         if (participant.active) epoch.balances[participant.id] = 0;
       });
       projection.epochs.push(epoch);
+      if (index && !index.epochs.has(epoch.id)) index.epochs.set(epoch.id, epoch);
       projection.currentEpochId = epoch.id;
-      setCurrentEpochValues(projection);
+      if (!index) setCurrentEpochValues(projection);
       break;
     }
     case 'participantDiscovered': {
-      if (getParticipant(projection, event.participantId)) break;
-      const epoch = getEpoch(projection, projection.currentEpochId);
-      const initialBalance = activeMinimum(projection, epoch);
+      if (getParticipant(projection, event.participantId, index)) break;
+      const epoch = getEpoch(projection, projection.currentEpochId, index);
+      const initialBalance = activeMinimum(projection, epoch, index);
       projection.participants.push({
         id: event.participantId,
         displayName: event.displayName,
@@ -814,25 +870,29 @@ function applyFairnessEventToProjection(
         previousEffectiveBalance: 0,
         participationHistory: [{ timestamp: event.timestamp, active: event.active }],
       });
+      if (index)
+        index.participants.set(event.participantId, projection.participants[projection.participants.length - 1]);
       if (epoch && event.active) epoch.balances[event.participantId] = initialBalance;
       break;
     }
     case 'participantRenamed': {
-      const participant = getParticipant(projection, event.participantId);
+      const participant = getParticipant(projection, event.participantId, index);
       if (participant) participant.displayName = event.displayName;
       break;
     }
     case 'participantParticipationChanged':
     case 'participantInactive': {
-      const participant = getParticipant(projection, event.participantId);
+      const participant = getParticipant(projection, event.participantId, index);
       if (!participant) break;
       const nextActive = event.type === 'participantInactive' ? false : event.active;
-      const epoch = getEpoch(projection, projection.currentEpochId);
+      const epoch = getEpoch(projection, projection.currentEpochId, index);
       if (participant.active === nextActive) break;
       if (!nextActive) {
         participant.previousEffectiveBalance = getBalance(epoch, participant.id);
         participant.active = false;
       } else {
+        // A rejoin can raise the minimum when nobody was eligible before it.
+        // Reserve the cached value for consecutive discoveries only.
         const minimum = activeMinimum(projection, epoch);
         participant.active = true;
         const rejoinBalance = Math.max(participant.previousEffectiveBalance, minimum);
@@ -840,16 +900,16 @@ function applyFairnessEventToProjection(
         if (epoch) epoch.balances[participant.id] = rejoinBalance;
       }
       participant.participationHistory.push({ timestamp: event.timestamp, active: nextActive });
-      setCurrentEpochValues(projection);
+      if (!index) setCurrentEpochValues(projection);
       break;
     }
     case 'participantExclusionChanged': {
-      const participant = getParticipant(projection, event.participantId);
+      const participant = getParticipant(projection, event.participantId, index);
       if (participant) participant.excluded = event.excluded;
       break;
     }
     case 'drawPrepared':
-      if (!projection.draws.some((draw) => draw.id === event.drawId)) {
+      if (!getDraw(projection, event.drawId, index)) {
         const reusePreparedSnapshotArrays = options.reusePreparedSnapshotArrays === true;
         projection.draws.push({
           id: event.drawId,
@@ -880,15 +940,16 @@ function applyFairnessEventToProjection(
               })),
           winners: [],
         });
+        if (index) index.draws.set(event.drawId, projection.draws[projection.draws.length - 1]);
       }
       break;
     case 'drawConfirmed':
-      applyConfirmedDraw(projection, event);
-      setCurrentEpochValues(projection);
+      applyConfirmedDraw(projection, event, index);
+      if (!index) setCurrentEpochValues(projection);
       break;
     case 'drawFailed':
     case 'drawCancelled': {
-      const draw = projection.draws.find((candidate) => candidate.id === event.drawId);
+      const draw = getDraw(projection, event.drawId, index);
       if (draw && draw.status === 'prepared') {
         draw.status = event.type === 'drawFailed' ? 'failed' : 'cancelled';
         draw.failureReason = event.reason;
@@ -896,8 +957,8 @@ function applyFairnessEventToProjection(
       break;
     }
     case 'drawVoided':
-      applyVoidedDraw(projection, event);
-      setCurrentEpochValues(projection);
+      applyVoidedDraw(projection, event, index);
+      if (!index) setCurrentEpochValues(projection);
       break;
   }
 }
@@ -916,9 +977,37 @@ export function applyFairnessEvent(
   return projection;
 }
 
+/** Apply a batch to the owned projection using temporary lookup indexes. */
+export function applyFairnessEvents(
+  projection: FairnessProjection,
+  events: readonly FairnessEvent[]
+): FairnessProjection {
+  if (events.length === 0) return projection;
+  const index = indexProjection(
+    projection,
+    events.some((event) => event.type.startsWith('draw'))
+  );
+  let needsCurrentValues = false;
+  for (const event of events) {
+    applyFairnessEventToProjection(projection, event, {}, index);
+    if (
+      event.type === 'epochStarted' ||
+      event.type === 'participantParticipationChanged' ||
+      event.type === 'participantInactive' ||
+      event.type === 'drawConfirmed' ||
+      event.type === 'drawVoided'
+    ) {
+      needsCurrentValues = true;
+    }
+  }
+  if (needsCurrentValues) setCurrentEpochValues(projection);
+  return projection;
+}
+
 export function projectFairnessEvents(events: readonly FairnessEvent[]): FairnessProjection {
   const projection = emptyProjection();
-  events.forEach((event) => applyFairnessEventToProjection(projection, event));
+  const index = indexProjection(projection, true);
+  events.forEach((event) => applyFairnessEventToProjection(projection, event, {}, index));
   setCurrentEpochValues(projection);
   return projection;
 }

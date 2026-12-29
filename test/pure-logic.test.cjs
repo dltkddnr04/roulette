@@ -871,6 +871,7 @@ test('Fairness canonical rebuild makes delayed visible state match fresh headles
 
     try {
       const delayed = await createSession();
+      assert.equal(delayed.usesPreviewMarbles, true);
       const initialEntities = delayed.getRenderStates(0).entities;
       for (let frame = 0; frame < 20; frame++) {
         delayed.advance(80, 1, 1, {
@@ -886,6 +887,8 @@ test('Fairness canonical rebuild makes delayed visible state match fresh headles
       assert.notEqual(advancedEntities[0].angle, initialEntities[0].angle);
 
       delayed.rebuildAuthoritativeRoundForCurrentParticipants();
+      assert.equal(delayed.roundState, 'ready');
+      assert.equal(delayed.usesPreviewMarbles, false);
       assert.deepEqual(delayed.getRenderStates(0).entities, initialEntities);
       const delayedResult = runSession(delayed, 2);
 

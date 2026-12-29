@@ -4,25 +4,29 @@ import type { Transform } from './utils/interpolation';
 import { transformGuard } from './utils/transformGuard';
 import { rad } from './utils/utils';
 
-export type MarbleViewport = {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  zoom: number;
-};
+export type MarbleColors = { hue: number; lightness: number; body: string; name: string };
 
 export type MarbleRenderOptions = {
+  colors: MarbleColors[];
   zoom: number;
+  transform: DOMMatrix;
   outline: boolean;
   skin?: CanvasImageSource;
-  viewPort: MarbleViewport;
   theme: ColorTheme;
   skillsEnabled: boolean;
 };
 
-function marbleColor(hue: number): string {
-  return `hsl(${hue} 100% 70%)`;
+// IDs are dense and capped by the roster limit. Keep one pair of CSS
+// strings per visible id instead of converting fractional hues every frame.
+function getColors(state: MarbleRenderState, options: MarbleRenderOptions): MarbleColors {
+  const { id, hue } = state;
+  const lightness = options.theme.marbleLightness + 25 * Math.min(1, state.impact / 500);
+  let entry = options.colors[id];
+  if (!entry || entry.hue !== hue || entry.lightness !== lightness) {
+    entry = { hue, lightness, body: `hsl(${hue} 100% ${lightness}%)`, name: `hsl(${hue} 100% 70%)` };
+    options.colors[id] = entry;
+  }
+  return entry;
 }
 
 function drawMarbleBody(ctx: CanvasRenderingContext2D, state: MarbleRenderState, position: Transform) {
@@ -31,13 +35,18 @@ function drawMarbleBody(ctx: CanvasRenderingContext2D, state: MarbleRenderState,
   ctx.fill();
 }
 
-function drawName(ctx: CanvasRenderingContext2D, state: MarbleRenderState, zoom: number, position: Transform) {
-  transformGuard(ctx, () => {
-    ctx.font = '12pt sans-serif';
+function drawName(
+  ctx: CanvasRenderingContext2D,
+  state: MarbleRenderState,
+  zoom: number,
+  position: Transform,
+  transform: DOMMatrix,
+  color: string
+) {
+  transformGuard(ctx, transform, () => {
     ctx.strokeStyle = 'black';
     ctx.lineWidth = 2;
-    ctx.fillStyle = marbleColor(state.hue);
-    ctx.shadowBlur = 0;
+    ctx.fillStyle = color;
     ctx.translate(position.x, position.y + 0.25);
     ctx.scale(1 / zoom, 1 / zoom);
     ctx.strokeText(state.name, 0, 0);
@@ -77,51 +86,29 @@ export function renderMarble(
   state: MarbleRenderState,
   options: MarbleRenderOptions
 ): void {
-  const { zoom, outline, skin, viewPort, theme, skillsEnabled } = options;
+  const { zoom, outline, skin, theme, skillsEnabled, transform } = options;
   const position = state.position;
-
-  const viewPortHw = viewPort.w / viewPort.zoom / 2;
-  const viewPortHh = viewPort.h / viewPort.zoom / 2;
-  const viewPortLeft = viewPort.x - viewPortHw;
-  const viewPortRight = viewPort.x + viewPortHw;
-  const viewPortTop = viewPort.y - viewPortHh;
-  const viewPortBottom = viewPort.y + viewPortHh;
   const halfSize = state.size / 2;
-  const isOutsideView =
-    position.x + halfSize < viewPortLeft ||
-    position.x - halfSize > viewPortRight ||
-    position.y + halfSize < viewPortTop ||
-    position.y - halfSize > viewPortBottom;
-  if (isOutsideView) {
-    return;
+  const colors = getColors(state, options);
+  if (skin) {
+    transformGuard(ctx, transform, () => {
+      ctx.translate(position.x, position.y);
+      ctx.rotate(position.angle);
+      ctx.drawImage(skin, -halfSize, -halfSize, state.size, state.size);
+    });
+  } else {
+    ctx.fillStyle = colors.body;
+    drawMarbleBody(ctx, state, position);
   }
 
-  const transform = ctx.getTransform();
-  try {
-    ctx.fillStyle = `hsl(${state.hue} 100% ${theme.marbleLightness + 25 * Math.min(1, state.impact / 500)}%)`;
+  drawName(ctx, state, zoom, position, transform, colors.name);
 
-    if (skin) {
-      transformGuard(ctx, () => {
-        ctx.translate(position.x, position.y);
-        ctx.rotate(position.angle);
-        ctx.drawImage(skin, -halfSize, -halfSize, state.size, state.size);
-      });
-    } else {
-      drawMarbleBody(ctx, state, position);
-    }
+  if (outline) {
+    ctx.strokeStyle = theme.marbleWinningBorder;
+    drawOutline(ctx, state, 2 / zoom, position);
+  }
 
-    ctx.shadowBlur = 0;
-    drawName(ctx, state, zoom, position);
-
-    if (outline) {
-      ctx.strokeStyle = theme.marbleWinningBorder;
-      drawOutline(ctx, state, 2 / zoom, position);
-    }
-
-    if (skillsEnabled) {
-      renderCoolTime(ctx, state, zoom, theme, position);
-    }
-  } finally {
-    ctx.setTransform(transform);
+  if (skillsEnabled) {
+    renderCoolTime(ctx, state, zoom, theme, position);
   }
 }

@@ -724,3 +724,91 @@ test('obstacle snapshots preserve old angles and reuse static transforms across 
     }
   });
 });
+
+test('both nearly sorted and scrambled fields follow height then ascending id', () => {
+  const simulation = new RaceSimulation(undefined, 'order');
+  const random = createSeededRandom('overtakes');
+  for (const length of [2, 17, 100, 1000]) {
+    const marbles = Array.from({ length }, (_, id) => ({ id }));
+    simulation.marbles = marbles;
+    for (let frame = 0; frame < 24; frame++) {
+      simulation.stepPositions = marbles.map((_, index) => ({
+        y: frame === 0 ? index : frame === 1 ? 0 : Math.floor(random.next() * 32),
+      }));
+      const positions = simulation.stepPositions;
+      const expected = marbles.slice().sort((a, b) => positions[b.id].y - positions[a.id].y || a.id - b.id);
+      simulation.sortByHeight();
+      assert.deepEqual(marbles, expected);
+    }
+  }
+});
+
+test('interpolation pairs rotating bodies by id when a preceding obstacle disappears', () => {
+  const simulation = new RaceSimulation(undefined, 9);
+  const entity = (id, x) => ({ id, x, y: 0, angle: 0, shape: { type: 'circle', radius: 1 } });
+  simulation.previousEntities = [entity(0, 1), entity(1, 10), entity(2, 50)];
+  simulation.currentEntities = [entity(1, 14), entity(2, 58), entity(3, 100)];
+  const frame = simulation.getEntityRenderStates(0.25);
+  assert.deepEqual(frame, [entity(1, 11), entity(2, 52), entity(3, 100)]);
+  frame[0].x = 99;
+  assert.equal(simulation.getEntityRenderStates(0.25)[0].x, 11);
+});
+
+test('Box2D honors an optional position buffer and leaves standalone reads untouched', async () => {
+  await withNodeBox2d(async () => {
+    const physics = new Box2dPhysics(createSeededRandom('positions'));
+    await physics.init();
+    try {
+      physics.createMarble(0, 2, 4);
+      physics.start();
+      const snapshot = physics.getMarblePosition(0);
+      const target = { x: 0, y: 0, angle: 0 };
+      assert.equal(physics.getMarblePosition(0, target), target);
+      assert.deepEqual(target, snapshot);
+      physics.step(0.01);
+      assert.equal(physics.getMarblePosition(0, target), target);
+      assert.ok(target.y > snapshot.y);
+      assert.deepEqual(snapshot, { x: 2, y: 4, angle: 0 });
+      physics.removeMarble(0);
+      assert.equal(physics.getMarblePosition(0, target), undefined);
+    } finally {
+      physics.dispose();
+    }
+  });
+});
+
+test('synchronous frame reuse matches independent snapshots and never changes a retained frame', async () => {
+  await withNodeBox2d(async () => {
+    const simulation = new RaceSimulation(undefined, 'live-or-copy');
+    await simulation.init();
+    try {
+      simulation.loadStage(chunkedEquivalenceStage());
+      simulation.replaceMarbles(
+        [{ name: 'Team', count: 12, weight: 1 }],
+        12,
+        Array.from({ length: 12 }, (_, i) => ({ x: 3 + i * 0.7, y: 1 }))
+      );
+      simulation.start();
+      const snapshot = simulation.getRenderStates(0);
+      const original = structuredClone(snapshot);
+      const live = simulation.getRenderStates(0, true);
+      const initialById = new Map(live.marbles.map((m) => [m.id, m]));
+      assert.deepEqual(live, snapshot);
+      const callbacks = { onImpact() {}, onFinish() {}, afterStep: () => 1, onStepComplete() {} };
+      for (let i = 1; i <= 40; i++) {
+        simulation.advance(16, 1, 1, callbacks);
+        const alpha = (i % 7) / 7;
+        const frame = simulation.getRenderStates(alpha, true);
+        assert.deepEqual(frame, simulation.getRenderStates(alpha));
+        assert.equal(frame.marbles, live.marbles);
+        for (const m of frame.marbles) assert.equal(m, initialById.get(m.id));
+      }
+      assert.deepEqual(snapshot, original);
+      simulation.clearMarbles();
+      assert.equal(simulation.getRenderStates(0, true).marbles.length, 0);
+      assert.deepEqual(snapshot, original);
+    } finally {
+      simulation.dispose();
+    }
+  });
+});

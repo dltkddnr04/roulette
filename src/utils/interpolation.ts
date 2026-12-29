@@ -11,10 +11,14 @@ export function interpolateAngle(previous: number, current: number, alpha: numbe
   return previous + delta * alpha;
 }
 
-export function interpolateTransform(previous: Transform, current: Transform, alpha: number): Transform {
-  return {
-    x: previous.x + (current.x - previous.x) * alpha,
-    y: previous.y + (current.y - previous.y) * alpha,
-    angle: interpolateAngle(previous.angle, current.angle, alpha),
-  };
+export function interpolateTransform(
+  previous: Transform,
+  current: Transform,
+  alpha: number,
+  target: Transform = { x: 0, y: 0, angle: 0 }
+): Transform {
+  target.x = previous.x + (current.x - previous.x) * alpha;
+  target.y = previous.y + (current.y - previous.y) * alpha;
+  target.angle = interpolateAngle(previous.angle, current.angle, alpha);
+  return target;
 }

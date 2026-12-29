@@ -36,6 +36,7 @@
     "dev": "parcel index.html --port 1235",
     "build": "node scripts/build.cjs",
     "benchmark": "node scripts/benchmark.cjs",
+    "benchmark:browser": "node scripts/benchmark-render.cjs",
     "test": "node --test test/*.test.cjs",
     "test:browser": "playwright test --config test/playwright.config.cjs",
     "typecheck": "tsc --noEmit",

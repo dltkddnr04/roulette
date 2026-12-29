@@ -361,3 +361,34 @@ test('entity bloom and viewport clipping use the same backing-pixel scale', () =
     }
   }
 });
+
+test('snapshot memory is bounded and missing or lost canvas contexts fall back to painting', (t) => {
+  const { CanvasSnapshot } = loadTypeScriptModule('src/canvasSnapshot.ts');
+  const snapshot = new CanvasSnapshot();
+  const source = { canvas: { width: 4096, height: 2160 } };
+  const buffers = [];
+  install(t, globalThis, 'document', {
+    createElement() {
+      const canvas = new EventTarget();
+      buffers.push(canvas);
+      canvas.getContext = () => (buffers.length === 1 ? null : { canvas, drawImage() {} });
+      return canvas;
+    },
+  });
+  snapshot.capture(source, 'too large');
+  snapshot.capture(source, 'outside', { x: -1, y: 0, w: 100, h: 100 });
+  assert.equal(buffers.length, 0);
+  const crop = { x: 25, y: 36, w: 100, h: 100 };
+  snapshot.capture(source, 'unavailable', crop);
+  assert.equal(snapshot.draw({}), false);
+  snapshot.capture(source, 'ready', crop);
+  assert.equal(snapshot.key, 'ready');
+  assert.equal(buffers[1].width, crop.w);
+  buffers[1].dispatchEvent(new Event('contextlost'));
+  assert.equal(snapshot.draw({}), false);
+  assert.equal(buffers[1].width, 0);
+  snapshot.capture(source, 'new buffer', crop);
+  assert.equal(snapshot.key, 'new buffer');
+  snapshot.release();
+  assert.equal(buffers[2].width, 0);
+});

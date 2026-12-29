@@ -74,6 +74,7 @@ pnpm exec wrangler dev --local
 
 - `pnpm run check`는 파일을 수정하지 않고 Biome 검사, TypeScript 타입 검사, Node 테스트를 차례로 실행합니다. 자동 수정은 `pnpm run lint:fix`로 분리했습니다.
 - `pnpm run benchmark`는 고정 시드로 Box2D를 400단계 실행하고 1,000명 명단을 다시 동기화합니다. 예열 후 5회 중앙값을 출력합니다. 명단 실험은 `fake-indexeddb`를 사용하며 실제 브라우저 저장 속도와 다를 수 있습니다.
+- `pnpm run build` 후 `pnpm run benchmark:browser`로 대기 화면과 경기 중 처리 시간을 측정합니다. [렌더링 성능 보고서](docs/performance.md)에 화면별 비교 결과와 원본 빌드의 픽셀을 대조하는 방법이 있습니다.
 - 브라우저 검사는 프로덕션 빌드와 별도 로컬 Wrangler 서버를 사용합니다. 포트 8789와 9239를 비워 두세요. 첫 실행 전 Chromium과 WebKit 설치가 필요합니다.
 
 ```sh
@@ -83,7 +84,7 @@ pnpm run test:browser
 
 ### 빌드와 배포
 
-`pnpm run build`는 `dist/`에 소스맵 없이 빌드하고 `dist/.assetsignore`를 생성합니다. 기존 로컬 파일은 유지하며 Wrangler에는 이번 빌드의 파일만 포함합니다. 생성한 목록은 다시 빌드할 때 덮어씁니다. 다른 정적 서버에서 제공할 때는 `pnpm run build --dist-dir <빈 디렉터리>`로 새 폴더에 빌드하세요.
+`pnpm run build`는 `dist/`에 소스맵 없이 빌드하고 `dist/.assetsignore`와 `dist/_headers`를 생성합니다. 파일명에 콘텐츠 해시가 있는 스크립트, 스타일, WASM, 이미지에만 1년 브라우저 캐시를 설정합니다. 기존 로컬 파일은 유지하며 Wrangler에는 이번 빌드의 파일만 포함합니다. 생성한 목록은 다시 빌드할 때 덮어씁니다. 다른 정적 서버에서 제공할 때는 `pnpm run build --dist-dir <빈 디렉터리>`로 새 폴더에 빌드하세요.
 
 배포 전에 로컬에서 [Wrangler의 빌드 및 패키징 검사](https://developers.cloudflare.com/workers/wrangler/commands/workers/)를 실행합니다.
 
