@@ -142,7 +142,7 @@ export class FairnessCoordinator {
       this.inputs.cancel();
       this.search.dispose();
     }
-    return this.session.close((id) => this.cancelDraw(id, 'Fairness coordinator was disposed'));
+    return this.session.close((id) => this.draws.cancel(id, 'Fairness coordinator was disposed'));
   }
 
   addStateChangeListener(listener: (change: FairnessStateChange) => void): () => void {
@@ -578,6 +578,7 @@ export class FairnessCoordinator {
     expectedWinnerMarbleIds: readonly number[] | null = null,
     expectedWinnerEntryIds: readonly string[] | null = null
   ): Promise<FairnessConfirmationResult> {
+    if (this.session.closing) return { confirmed: false, reason: 'Fairness coordinator was disposed' };
     // Crossing the finish line precedes any goal handler, reset, or next
     // start. Snapshot only the reported result here. The transaction still
     // checks durable identity, ownership and the internally verified marble.
@@ -592,6 +593,7 @@ export class FairnessCoordinator {
   }
 
   cancelDraw(drawId: string, reason = 'Fairness draw was cancelled'): Promise<void> {
+    if (this.session.closing) return Promise.resolve();
     return this.draws.cancel(drawId, reason);
   }
 

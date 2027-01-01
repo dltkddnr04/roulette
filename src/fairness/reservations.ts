@@ -137,6 +137,14 @@ export function reviewReservations(snapshot: ReservationSnapshot, journal: Fairn
 export class ReservationCatalog {
   private readonly ready = new Map<string, DurableFairnessReservation>();
   private readonly verified = new WeakSet<DurableFairnessReservation>();
+  private readonly cleanups = new Map<
+    string,
+    {
+      identity: FairnessReservationIdentity;
+      terminal: boolean;
+      done: Promise<void>;
+    }
+  >();
   private version = 0;
   private readonly writes = new WeakMap<FairnessSearchContext, Map<Seed | null, Promise<DurableFairnessReservation>>>();
   readonly claimed = new Map<string, ClaimedFairnessReservation>();
@@ -276,20 +284,40 @@ export class ReservationCatalog {
   }
 
   discard(record: FairnessReservationRecord): void {
-    void this.store
-      .discardReadyReservation?.(record.reservationId, getReservationIdentity(record))
-      .then((status) => {
-        if (status === 'discarded') this.publish();
-      })
-      .catch(() => undefined);
+    this.cleanup(record, false);
   }
 
-  removeTerminal(record: FairnessReservationRecord): void {
-    void this.store.removeReservation?.(record.reservationId, getReservationIdentity(record)).catch(() => undefined);
+  // Multiple readers may encounter the same obsolete row. Retain its
+  // identity only, and never let failed maintenance block a valid draw.
+  private cleanup(record: FairnessReservationRecord, terminal: boolean): void {
+    const id = record.reservationId;
+    const previous = this.cleanups.get(id);
+    if (previous && previous.terminal === terminal && sameReservationIdentity(record, previous.identity)) return;
+    const identity = getReservationIdentity(record);
+    const done = this.removeObsolete(identity, terminal, previous?.done).finally(() => {
+      if (this.cleanups.get(id)?.done === done) this.cleanups.delete(id);
+    });
+    this.cleanups.set(id, { identity, terminal, done });
+  }
+
+  private async removeObsolete(identity: FairnessReservationIdentity, terminal: boolean, previous?: Promise<void>) {
+    try {
+      if (previous) await previous;
+      const id = identity.reservationId;
+      if (terminal) await this.store.removeReservation?.(id, identity);
+      else if ((await this.store.discardReadyReservation?.(id, identity)) === 'discarded') this.publish();
+    } catch {
+      // The next reconciliation can retry. An unconditional delete would
+      // race both a new claim and a reused reservation ID.
+    }
+  }
+
+  async drain(): Promise<void> {
+    await Promise.all(Array.from(this.cleanups.values(), (entry) => entry.done));
   }
 
   reconcile(review: ReservationReview): boolean {
-    for (const record of review.terminal) this.removeTerminal(record);
+    for (const record of review.terminal) this.cleanup(record, true);
     for (const record of review.outdated) {
       this.discard(record);
       const kept = review.ready.get(record.key);

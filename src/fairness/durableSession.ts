@@ -43,6 +43,7 @@ export class DurableFairnessSession {
 
   private readonly ownsStore: boolean;
   private readonly queue = new SerialOperations();
+  private readonly reads = new Set<Promise<boolean>>();
   private shutdown: Promise<void> | null = null;
   private changePending = false;
   private recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -106,8 +107,10 @@ export class DurableFairnessSession {
 
   private async finishDisposal(cancel: (drawId: string) => Promise<void>): Promise<void> {
     try {
-      await this.loadingPromise;
+      // Initialization reports its own failure. Still drain queued work.
+      await this.loadingPromise?.catch(() => undefined);
       await this.queue.idle;
+      await Promise.allSettled(this.reads);
       for (const drawId of this.reservations.claimed.keys()) {
         await cancel(drawId);
       }
@@ -118,6 +121,7 @@ export class DurableFairnessSession {
       if (this.lock) await this.release(this.lock, 'dispose');
       this.reservations.claimed.clear();
       this.reservations.clear();
+      await this.reservations.drain();
       await this.notifications.close();
       if (this.ownsStore) this.store.close?.();
     }
@@ -293,8 +297,23 @@ export class DurableFairnessSession {
     return changed;
   }
 
-  async refresh(): Promise<boolean> {
-    return (await this.refreshHistory()) || this.refreshDurableReservations();
+  // Public reads may overlap the queue. Prevent closing IndexedDB between
+  // the history, reservation and optional profile reads of one refresh.
+  async refresh(includeDirectory = false): Promise<boolean> {
+    if (this.closing) return false;
+    const read = this.refreshSnapshot(includeDirectory);
+    this.reads.add(read);
+    try {
+      return await read;
+    } finally {
+      this.reads.delete(read);
+    }
+  }
+
+  private async refreshSnapshot(includeDirectory: boolean): Promise<boolean> {
+    const changed = (await this.refreshHistory()) || (await this.refreshDurableReservations());
+    if (includeDirectory && !this.closing) await this.directory.refresh();
+    return changed;
   }
 
   /** UI and export see accepted writes, including profile switches, before
@@ -303,9 +322,7 @@ export class DurableFairnessSession {
     if (this.closing) return;
     await this.ensureLoaded();
     await this.queue.idle;
-    if (this.closing) return;
-    await this.refresh();
-    if (!this.closing) await this.directory.refresh();
+    await this.refresh(true);
   }
 
   get hasLocalDraw(): boolean {

@@ -411,3 +411,39 @@ test('worker plan cleanup cannot undo an already durable draw or dispose a calle
   await coordinator.dispose();
   assert.equal(disposals, 0);
 });
+
+test('disposal drains an accepted state refresh without opening the store for late clients', async () => {
+  const { coordinator, store } = await setup();
+  const reading = Promise.withResolvers();
+  const done = Promise.withResolvers();
+  const read = store.loadHistoryStamp.bind(store);
+  store.loadHistoryStamp = async (profile) => {
+    reading.resolve();
+    await done.promise;
+    return read(profile);
+  };
+  const first = coordinator.getState();
+  await reading.promise;
+  let closed = false;
+  const shutdown = coordinator.dispose().then(() => {
+    closed = true;
+  });
+  await new Promise(setImmediate);
+  const atBoundary = closed;
+  done.resolve();
+  await Promise.all([first, shutdown]);
+  assert.equal(atBoundary, false);
+  assert.equal(closed, true);
+});
+
+for (const operation of ['confirm', 'cancel']) {
+  test(`${operation} received after disposal cannot append to the old profile`, async () => {
+    const { coordinator, store } = await setup({}, 'open');
+    const draw = await coordinator.prepareUnconstrainedDraw(request());
+    const before = await store.load();
+    await coordinator.dispose();
+    if (operation === 'cancel') await coordinator.cancelDraw(draw.drawId);
+    else assert.equal((await coordinator.confirmDraw(draw.drawId, [0], null)).confirmed, false);
+    assert.deepEqual(await store.load(), before);
+  });
+}

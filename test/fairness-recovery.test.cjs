@@ -235,3 +235,58 @@ for (const backend of ['memory', 'indexeddb']) {
     validateFairnessExport(await reload.exportData());
   });
 }
+
+for (const terminal of [false, true]) {
+  const kind = terminal ? 'terminal' : 'obsolete ready';
+  const method = terminal ? 'removeReservation' : 'discardReadyReservation';
+
+  const leftover = async () => {
+    const { store, reservation } = await prepare();
+    if (terminal) await store.appendMany([prepared(reservation), cancelled(reservation)]);
+    else {
+      await store.removeReservation(reservation.reservationId);
+      await store.reserve({ ...reservation, rulesetVersion: 0 });
+    }
+    return store;
+  };
+
+  test(`failed ${kind} cleanup cannot disable the active profile`, async (t) => {
+    const store = await leftover();
+    store[method] = () => {
+      throw new Error('synchronous cleanup failure');
+    };
+    const owner = new FairnessCoordinator({ store });
+    t.after(() => owner.dispose());
+    assert.ok((await owner.getState()).available);
+    assert.equal((await store.loadReservations()).length, 1);
+    assert.equal((await store.load()).filter((event) => event.type === 'drawCancelled').length, Number(terminal));
+  });
+
+  test(`overlapping reads share ${kind} cleanup and disposal waits for it`, async (t) => {
+    const store = await leftover();
+    const remove = store[method].bind(store);
+    const done = Promise.withResolvers();
+    const calls = [];
+    store[method] = async (...args) => {
+      calls.push(args);
+      await done.promise;
+      return remove(...args);
+    };
+    const owner = new FairnessCoordinator({ store });
+    t.after(() => {
+      done.resolve();
+      return owner.dispose();
+    });
+    await Promise.all([owner.getState(), owner.getState(), owner.getState()]);
+    let closed = false;
+    const closing = owner.dispose().then(() => {
+      closed = true;
+    });
+    await new Promise(setImmediate);
+    assert.equal(calls.length, 1);
+    assert.equal(closed, false);
+    done.resolve();
+    await closing;
+    assert.deepEqual(await store.loadReservations(), []);
+  });
+}
