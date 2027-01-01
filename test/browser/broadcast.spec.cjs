@@ -1461,3 +1461,34 @@ test('saved connections can be erased with the broadcast switch off and no activ
   await expect(page.locator('dialog.broadcast')).toBeVisible();
   expect((await provider(page)).active).toEqual([]);
 });
+
+test('a delayed platform logout cannot close a room resumed for QR entry', async ({ page, context }) => {
+  await openSettings(page);
+  await setBroadcast(page, true);
+  await link(page, 'toonation');
+  await page.locator('.broadcast-x').click();
+  await setBroadcast(page, false);
+  await expect(page.locator('.paused-broadcast button')).toBeEnabled();
+
+  const forgetting = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  await page.route('**/broadcast/toonation/forget', async (route) => {
+    forgetting.resolve();
+    await resume.promise;
+    await route.continue();
+  });
+  await page.locator('.paused-broadcast button').click();
+  await forgetting.promise;
+  await setSharing(page, true);
+  const code = await page.locator('.shared-room-code').innerText();
+  const done = page.waitForResponse('**/broadcast/toonation/forget');
+  resume.resolve();
+  expect((await done).ok()).toBe(true);
+
+  const guest = await context.newPage();
+  await guest.goto(`/join?room=${code}`);
+  await guest.locator('#participant-display-name').fill('AfterLogout');
+  await guest.locator('button[type=submit]').click();
+  await expectRoster(page, 'AfterLogout');
+  await expect(page.locator('.shared-room-code')).toHaveText(code);
+});

@@ -54,7 +54,7 @@ export function InactiveRoom({
       </p>
       {waiting && snapshot?.mode === 'broadcast' ? (
         <div className="settings-sharing-actions">
-          <button type="button" disabled={disabled} onClick={onStop}>
+          <button type="button" disabled={disabled} onClick={() => onStop()}>
             {translate('Leave room')}
           </button>
         </div>
@@ -67,7 +67,7 @@ export function InactiveRoom({
           host={broadcast}
           disabled={disabled}
           onDisconnect={async () => {
-            if ((await broadcast.disconnectAll()) && snapshot?.mode === 'standby') onStop();
+            if ((await broadcast.disconnectAll()) && snapshot?.mode === 'standby') onStop(broadcast);
           }}
         />
       ) : null}

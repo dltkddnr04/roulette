@@ -643,9 +643,16 @@ export function App({ roulette }: { roulette: Roulette }) {
     }
   };
 
-  const handleStopSharedRoom = () => {
+  const handleStopSharedRoom = useStableEvent((standbyHost?: BroadcastHost) => {
     const sharedClient = roomClient;
-    if (!sharedClient || sharedClient.role !== 'host') return;
+    if (!mounted.current || sharedClient?.role !== 'host') return;
+    // A saved-login deletion can finish after the host has resumed QR sharing
+    // or opened a different room. Only release the original parked session.
+    if (
+      standbyHost &&
+      (standbyHost !== broadcast || pendingMode !== null || sharedClient.currentSnapshot?.mode !== 'standby')
+    )
+      return;
     requestedBroadcast.current = false;
     setRestoredHost(false);
     sharedStartRequestRef.current += 1;
@@ -683,7 +690,7 @@ export function App({ roulette }: { roulette: Roulette }) {
     } else {
       restoreLocalNamesIfSafe(true, true);
     }
-  };
+  });
 
   const handleRoomSource = (source: RoomSource, enabled: boolean) => {
     if (sharedControlsLocked) return;

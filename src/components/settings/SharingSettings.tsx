@@ -28,7 +28,7 @@ export type SharingSettingsProps = {
   onRosterAction: (action: RoomRosterAction) => void;
   error: string | null;
   onEnabled: (source: RoomSource, enabled: boolean) => void;
-  onStop: () => void;
+  onStop: (standbyHost?: BroadcastHost) => void;
   onJoinRoom: (roomCode: string) => void;
 };
 
@@ -115,7 +115,7 @@ export function SharingSettings({
       ) : unavailable ? (
         <div className="settings-sharing-actions">
           <span>{connectionLabel(connectionStatus)}</span>
-          <button type="button" onClick={onStop}>
+          <button type="button" onClick={() => onStop()}>
             {translate('Leave room')}
           </button>
         </div>
