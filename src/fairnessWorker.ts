@@ -1,43 +1,10 @@
+import type { WorkerMessage, WorkerResponse, WorkerSetup } from './fairness/workerProtocol';
 import {
   HeadlessSimulationCancelledError,
   type HeadlessSimulationRequest,
   simulateHeadlessRace,
 } from './headlessSimulation';
 import { RaceSimulation } from './raceSimulation';
-
-type HeadlessSimulationRequestWithoutSeed = Omit<HeadlessSimulationRequest, 'seed'>;
-
-type WorkerMessage =
-  | Readonly<{
-      type: 'configurePlan';
-      planId: string;
-      requestWithoutSeed: HeadlessSimulationRequestWithoutSeed;
-    }>
-  | Readonly<{
-      type: 'run';
-      jobId: string;
-      request: HeadlessSimulationRequest;
-      stepLimit: number;
-    }>
-  | Readonly<{
-      type: 'run';
-      jobId: string;
-      planId: string;
-      seed: HeadlessSimulationRequest['seed'];
-      attemptIndex?: number;
-      stepLimit: number;
-    }>
-  | Readonly<{ type: 'cancel'; jobId: string }>
-  | Readonly<{ type: 'dropPlan'; planId: string }>;
-
-type WorkerResponse =
-  | Readonly<{ type: 'ready' }>
-  | Readonly<{ type: 'initError'; message: string }>
-  | Readonly<{ type: 'planReady'; planId: string }>
-  | Readonly<{ type: 'result'; jobId: string; finishedMarbleIds: readonly number[] }>
-  | Readonly<{ type: 'cancelled'; jobId: string }>
-  | Readonly<{ type: 'simulationError'; jobId: string; message: string }>
-  | Readonly<{ type: 'fatal'; jobId?: string; message: string }>;
 
 type WorkerScope = {
   postMessage: (message: WorkerResponse) => void;
@@ -47,7 +14,7 @@ type WorkerScope = {
 const scope = globalThis as unknown as WorkerScope;
 const controllers = new Map<string, AbortController>();
 const queuedJobs = new Set<string>();
-const plans = new Map<string, HeadlessSimulationRequestWithoutSeed>();
+const plans = new Map<string, WorkerSetup>();
 
 let initializationError: Error | null = null;
 

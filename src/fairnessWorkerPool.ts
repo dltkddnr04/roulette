@@ -1,3 +1,9 @@
+import {
+  isWorkerResponse,
+  type WorkerJobResponse,
+  type WorkerMessage,
+  type WorkerSetup,
+} from './fairness/workerProtocol';
 import { HeadlessSimulationCancelledError, type HeadlessSimulationRequest } from './headlessSimulation';
 import type { Seed } from './utils/random';
 
@@ -8,17 +14,12 @@ const FAIRNESS_WORKER_WARMUP_DELAY_MS = 16;
 // by physics steps, never by wall time or device speed.
 const CONTROL_RESPONSE_TIMEOUT_MS = 30_000;
 
-export type FairnessWorkerPlan = Readonly<{
-  planId: string;
-  /** Optional caller-owned generation for replacing a plan with the same ID. */
-  generation?: number;
-  stage: HeadlessSimulationRequest['stage'];
-  participants: HeadlessSimulationRequest['participants'];
-  totalCount: HeadlessSimulationRequest['totalCount'];
-  spawnPositions: HeadlessSimulationRequest['spawnPositions'];
-  skillsEnabled: HeadlessSimulationRequest['skillsEnabled'];
-  targetRank: HeadlessSimulationRequest['targetRank'];
-}>;
+export type FairnessWorkerPlan = WorkerSetup &
+  Readonly<{
+    planId: string;
+    /** Optional caller-owned generation for replacing a plan with the same ID. */
+    generation?: number;
+  }>;
 
 export type FairnessWorkerPoolRunOptions = Readonly<{ signal?: AbortSignal; stepLimit: number }>;
 
@@ -47,48 +48,14 @@ export class WorkerPoolUnavailableError extends Error {
   }
 }
 
-type WorkerResponse =
-  | Readonly<{ type: 'ready' }>
-  | Readonly<{ type: 'initError'; message: string }>
-  | Readonly<{ type: 'planReady'; planId: string }>
-  | Readonly<{ type: 'result'; jobId: string; finishedMarbleIds: readonly number[] }>
-  | Readonly<{ type: 'cancelled'; jobId: string }>
-  | Readonly<{ type: 'simulationError'; jobId: string; message: string }>
-  | Readonly<{ type: 'fatal'; jobId?: string; message: string }>;
+type JobInput = FairnessWorkerPoolRunOptions &
+  (
+    | { request: HeadlessSimulationRequest; planId?: never }
+    | { planId: string; planVersion: number; seed: Seed; attemptIndex?: number }
+  );
 
-function isWorkerResponse(value: unknown): value is WorkerResponse {
-  if (typeof value !== 'object' || value === null || !('type' in value)) return false;
-  const type = (value as { type?: unknown }).type;
-  if (type === 'ready') return true;
-  if (type === 'initError') return typeof (value as { message?: unknown }).message === 'string';
-  if (type === 'planReady') return typeof (value as { planId?: unknown }).planId === 'string';
-  if (type === 'fatal') {
-    const jobId = (value as { jobId?: unknown }).jobId;
-    return (
-      (jobId === undefined || typeof jobId === 'string') && typeof (value as { message?: unknown }).message === 'string'
-    );
-  }
-  if (!('jobId' in value) || typeof (value as { jobId?: unknown }).jobId !== 'string') return false;
-  if (type === 'result') {
-    const finishedMarbleIds = (value as { finishedMarbleIds?: unknown }).finishedMarbleIds;
-    return (
-      Array.isArray(finishedMarbleIds) &&
-      finishedMarbleIds.every((id) => typeof id === 'number' && Number.isSafeInteger(id))
-    );
-  }
-  if (type === 'cancelled') return true;
-  return type === 'simulationError' && typeof (value as { message?: unknown }).message === 'string';
-}
-
-type Job = {
+type Job = JobInput & {
   id: string;
-  request?: HeadlessSimulationRequest;
-  planId?: string;
-  planVersion?: number;
-  seed?: Seed;
-  attemptIndex?: number;
-  stepLimit: number;
-  signal?: AbortSignal;
   resolve: (result: readonly number[]) => void;
   reject: (error: unknown) => void;
   slot: WorkerSlot | null;
@@ -98,9 +65,10 @@ type Job = {
 };
 
 type RegisteredPlan = {
-  plan: FairnessWorkerPlan;
+  planId: string;
   version: number;
-  fingerprint: string;
+  generation?: number;
+  setup: WorkerSetup;
 };
 
 type PendingPlanConfiguration = {
@@ -119,7 +87,9 @@ type ReadyConcurrencyWaiter = {
 };
 
 type WorkerSlot = {
-  worker: Worker;
+  worker: Pick<Worker, 'terminate' | 'onmessage' | 'onerror' | 'onmessageerror'> & {
+    postMessage(message: WorkerMessage): void;
+  };
   ready: boolean;
   alive: boolean;
   job: Job | null;
@@ -145,24 +115,15 @@ function workerCount(): number {
   return Math.min(DEFAULT_FAIRNESS_WORKERS, MAX_FAIRNESS_WORKERS, 3);
 }
 
-function planFingerprint(plan: FairnessWorkerPlan): string {
-  return JSON.stringify({
-    generation: plan.generation,
-    stage: plan.stage,
-    participants: plan.participants,
-    totalCount: plan.totalCount,
-    spawnPositions: plan.spawnPositions,
-    skillsEnabled: plan.skillsEnabled,
-    targetRank: plan.targetRank,
-  });
-}
-
-function requestWithoutSeed(plan: FairnessWorkerPlan): Omit<HeadlessSimulationRequest, 'seed'> {
+// Worker startup is asynchronous. Own one snapshot for early and late
+// slots, copying the participant and position lists only once.
+function snapshotSetup(plan: FairnessWorkerPlan): WorkerSetup {
   return {
-    stage: plan.stage,
-    participants: plan.participants,
+    ...(plan.rulesetVersion === undefined ? {} : { rulesetVersion: plan.rulesetVersion }),
+    stage: typeof structuredClone === 'function' ? structuredClone(plan.stage) : JSON.parse(JSON.stringify(plan.stage)),
+    participants: plan.participants.map((entry) => ({ ...entry })),
     totalCount: plan.totalCount,
-    spawnPositions: plan.spawnPositions,
+    spawnPositions: plan.spawnPositions.map((point) => ({ ...point })),
     skillsEnabled: plan.skillsEnabled,
     targetRank: plan.targetRank,
   };
@@ -253,15 +214,18 @@ export class FairnessWorkerPool {
       throw this.failPool(new WorkerPoolUnavailableError('Web Workers are unavailable'));
     }
 
-    const fingerprint = planFingerprint(plan);
-    let registered = this.plans.get(plan.planId);
-    if (!registered || registered.fingerprint !== fingerprint) {
-      registered = {
-        plan,
-        version: ++this.nextPlanVersion,
-        fingerprint,
-      };
-      this.plans.set(plan.planId, registered);
+    const { planId, generation } = plan;
+    const setup = snapshotSetup(plan);
+    let registered = this.plans.get(planId);
+    // The coordinator issues unique handles. Only legacy callers reusing a
+    // handle need a content comparison. Never pin a second serialized setup.
+    if (
+      !registered ||
+      registered.generation !== generation ||
+      JSON.stringify(registered.setup) !== JSON.stringify(setup)
+    ) {
+      registered = { planId, generation, setup, version: ++this.nextPlanVersion };
+      this.plans.set(planId, registered);
       this.planEpoch++;
       this.slots.forEach((slot) => {
         if (slot.ready && slot.alive) slot.plansSynchronized = false;
@@ -272,8 +236,8 @@ export class FairnessWorkerPool {
     if (this.failure) throw this.failure;
     await Promise.all(this.slots.filter((slot) => slot.ready && slot.alive).map((slot) => this.startPlanSync(slot)));
     if (this.failure) throw this.failure;
-    if (this.plans.get(plan.planId) !== registered) throw new HeadlessSimulationCancelledError();
-    return plan.planId;
+    if (this.plans.get(planId) !== registered) throw new HeadlessSimulationCancelledError();
+    return planId;
   }
 
   async runPlan(planId: string, seed: Seed, options: FairnessWorkerPoolPlanRunOptions): Promise<readonly number[]> {
@@ -311,7 +275,7 @@ export class FairnessWorkerPool {
         try {
           slot.worker.postMessage({ type: 'dropPlan', planId });
         } catch (error) {
-          this.handleWorkerFailure(slot, workerError(error, 'Fairness worker rejected plan removal'));
+          this.failPool(workerError(error, 'Fairness worker rejected plan removal'));
           return;
         }
         void this.startPlanSync(slot).catch(() => undefined);
@@ -329,25 +293,11 @@ export class FairnessWorkerPool {
     return this.enqueueJob({ request, stepLimit: options.stepLimit, signal });
   }
 
-  private enqueueJob(input: {
-    request?: HeadlessSimulationRequest;
-    planId?: string;
-    planVersion?: number;
-    seed?: Seed;
-    attemptIndex?: number;
-    stepLimit: number;
-    signal?: AbortSignal;
-  }): Promise<readonly number[]> {
+  private enqueueJob(input: JobInput): Promise<readonly number[]> {
     return new Promise<readonly number[]>((resolve, reject) => {
       const job: Job = {
+        ...input,
         id: `fairness-job-${this.nextJobId++}`,
-        request: input.request,
-        planId: input.planId,
-        planVersion: input.planVersion,
-        seed: input.seed,
-        attemptIndex: input.attemptIndex,
-        stepLimit: input.stepLimit,
-        signal: input.signal,
         resolve,
         reject,
         slot: null,
@@ -452,13 +402,12 @@ export class FairnessWorkerPool {
     this.updateControlTimeout(slot);
     worker.onmessage = (event: MessageEvent<unknown>) => this.handleMessage(slot, event.data);
     worker.onerror = () => {
-      this.handleWorkerFailure(
-        slot,
+      this.failPool(
         new WorkerPoolUnavailableError(slot.ready ? 'Fairness worker failed' : 'Fairness worker could not initialize')
       );
     };
     worker.onmessageerror = () => {
-      this.handleWorkerFailure(slot, new WorkerPoolUnavailableError('Fairness worker message could not be read'));
+      this.failPool(new WorkerPoolUnavailableError('Fairness worker message could not be read'));
     };
   }
 
@@ -470,10 +419,7 @@ export class FairnessWorkerPool {
     }
     if (waiting && slot.controlTimeout === null) {
       slot.controlTimeout = setTimeout(() => {
-        this.handleWorkerFailure(
-          slot,
-          new WorkerPoolUnavailableError('Fairness worker stopped acknowledging commands')
-        );
+        this.failPool(new WorkerPoolUnavailableError('Fairness worker stopped acknowledging commands'));
       }, CONTROL_RESPONSE_TIMEOUT_MS);
     }
   }
@@ -523,7 +469,7 @@ export class FairnessWorkerPool {
       },
       (error: unknown) => {
         slot.planSyncPromise = null;
-        if (!this.failure) this.handleWorkerFailure(slot, workerError(error, 'Fairness worker plan setup failed'));
+        if (!this.failure) this.failPool(workerError(error, 'Fairness worker plan setup failed'));
         throw this.failure ?? error;
       }
     );
@@ -547,13 +493,13 @@ export class FairnessWorkerPool {
   private ensurePlanForSlot(slot: WorkerSlot, registered: RegisteredPlan): Promise<void> {
     if (this.failure) return Promise.reject(this.failure);
     if (!slot.alive) return Promise.reject(new WorkerPoolUnavailableError('Fairness worker is unavailable'));
-    const current = this.plans.get(registered.plan.planId);
+    const current = this.plans.get(registered.planId);
     if (!current) return Promise.resolve();
     if (current.version !== registered.version) return this.ensurePlanForSlot(slot, current);
     if (!slot.ready) return slot.initialization.then(() => this.ensurePlanForSlot(slot, registered));
-    if (slot.configuredPlans.get(registered.plan.planId) === registered.version) return Promise.resolve();
+    if (slot.configuredPlans.get(registered.planId) === registered.version) return Promise.resolve();
 
-    const pending = slot.pendingPlans.get(registered.plan.planId);
+    const pending = slot.pendingPlans.get(registered.planId);
     if (pending) {
       if (pending.version === registered.version) return pending.promise;
       return pending.promise.then(() => this.ensurePlanForSlot(slot, registered));
@@ -566,16 +512,16 @@ export class FairnessWorkerPool {
       reject = promiseReject;
     });
     void promise.catch(() => undefined);
-    slot.pendingPlans.set(registered.plan.planId, { version: registered.version, promise, resolve, reject });
+    slot.pendingPlans.set(registered.planId, { version: registered.version, promise, resolve, reject });
     this.updateControlTimeout(slot);
     try {
       slot.worker.postMessage({
         type: 'configurePlan',
-        planId: registered.plan.planId,
-        requestWithoutSeed: requestWithoutSeed(registered.plan),
+        planId: registered.planId,
+        requestWithoutSeed: registered.setup,
       });
     } catch (error) {
-      this.handleWorkerFailure(slot, workerError(error, 'Fairness worker rejected plan setup'));
+      this.failPool(workerError(error, 'Fairness worker rejected plan setup'));
     }
     return promise;
   }
@@ -600,24 +546,18 @@ export class FairnessWorkerPool {
           type: 'run',
           jobId: job.id,
           planId: job.planId,
-          seed: job.seed as Seed,
+          seed: job.seed,
           stepLimit: job.stepLimit,
           ...(job.attemptIndex === undefined ? {} : { attemptIndex: job.attemptIndex }),
         });
         return;
       }
 
-      if (!job.request) {
-        this.releaseJob(slot, job);
-        this.finishJob(job, new WorkerPoolUnavailableError('Fairness worker job request is unavailable'));
-        this.pump();
-        return;
-      }
       job.dispatched = true;
       slot.worker.postMessage({ type: 'run', jobId: job.id, request: job.request, stepLimit: job.stepLimit });
     } catch (error) {
       if (this.failure || job.settled) return;
-      this.handleWorkerFailure(slot, workerError(error, 'Fairness worker rejected a job'));
+      this.failPool(workerError(error, 'Fairness worker rejected a job'));
     }
   }
 
@@ -665,7 +605,7 @@ export class FairnessWorkerPool {
         this.finishJob(job, new HeadlessSimulationCancelledError());
         this.updateControlTimeout(slot);
       } catch {
-        this.handleWorkerFailure(slot, new WorkerPoolUnavailableError('Fairness worker rejected cancellation'));
+        this.failPool(new WorkerPoolUnavailableError('Fairness worker rejected cancellation'));
       }
       return;
     }
@@ -677,69 +617,78 @@ export class FairnessWorkerPool {
   private handleMessage(slot: WorkerSlot, message: unknown): void {
     if (!slot.alive) return;
     if (!isWorkerResponse(message)) {
-      this.handleWorkerFailure(slot, new WorkerPoolUnavailableError('Fairness worker sent an invalid response'));
+      this.failPool(new WorkerPoolUnavailableError('Fairness worker sent an invalid response'));
       return;
     }
-    if (message.type === 'ready') {
-      if (slot.ready) return;
-      slot.ready = true;
-      this.updateControlTimeout(slot);
-      slot.resolveInitialization?.();
-      slot.resolveInitialization = null;
-      slot.rejectInitialization = null;
-      if (this.resolveReady) {
-        const resolve = this.resolveReady;
-        this.resolveReady = null;
-        this.rejectReady = null;
-        resolve();
-      }
-      if (this.plans.size > 0) void this.startPlanSync(slot).catch(() => undefined);
-      else slot.plansSynchronized = true;
-      this.notifyReadyConcurrencyWaiters();
-      this.scheduleAdditionalWorker();
+    switch (message.type) {
+      case 'ready':
+        this.markReady(slot);
+        break;
+      case 'initError':
+        this.failPool(new WorkerPoolUnavailableError(message.message));
+        break;
+      case 'fatal':
+        this.handleFatal(slot, message.jobId, message.message);
+        break;
+      case 'planReady':
+        this.acknowledgePlan(slot, message.planId);
+        break;
+      default:
+        this.completeJob(slot, message);
+    }
+  }
+
+  private markReady(slot: WorkerSlot): void {
+    if (slot.ready) return;
+    slot.ready = true;
+    this.updateControlTimeout(slot);
+    slot.resolveInitialization?.();
+    slot.resolveInitialization = null;
+    slot.rejectInitialization = null;
+    if (this.resolveReady) {
+      const resolve = this.resolveReady;
+      this.resolveReady = null;
+      this.rejectReady = null;
+      resolve();
+    }
+    if (this.plans.size > 0) void this.startPlanSync(slot).catch(() => undefined);
+    else slot.plansSynchronized = true;
+    this.notifyReadyConcurrencyWaiters();
+    this.scheduleAdditionalWorker();
+    this.pump();
+  }
+
+  private handleFatal(slot: WorkerSlot, jobId: string | undefined, message: string): void {
+    if (jobId && slot.job?.id !== jobId) return;
+    const job = jobId ? slot.job : null;
+    if (job?.signal?.aborted) {
+      this.releaseJob(slot, job);
+      this.finishJob(job, new HeadlessSimulationCancelledError());
       this.pump();
-      return;
+    } else {
+      this.failPool(new WorkerPoolUnavailableError(message));
     }
-    if (message.type === 'initError') {
-      this.handleWorkerFailure(slot, new WorkerPoolUnavailableError(message.message));
-      return;
-    }
-    if (message.type === 'fatal') {
-      if (message.jobId && slot.job?.id !== message.jobId) return;
-      const staleJob = message.jobId ? (slot.job?.id === message.jobId ? slot.job : null) : null;
-      if (staleJob?.signal?.aborted) {
-        this.releaseJob(slot, staleJob);
-        this.finishJob(staleJob, new HeadlessSimulationCancelledError());
-        this.pump();
-        return;
-      }
-      this.handleWorkerFailure(slot, new WorkerPoolUnavailableError(message.message));
-      return;
-    }
-    if (message.type === 'planReady') {
-      if (!slot.ready) {
-        this.handleWorkerFailure(
-          slot,
-          new WorkerPoolUnavailableError('Fairness worker sent a plan response before initialization')
-        );
-        return;
-      }
-      const pending = slot.pendingPlans.get(message.planId);
-      if (!pending) return;
-      slot.pendingPlans.delete(message.planId);
-      this.updateControlTimeout(slot);
-      const registered = this.plans.get(message.planId);
-      if (registered && registered.version === pending.version) {
-        slot.configuredPlans.set(message.planId, pending.version);
-      }
-      pending.resolve();
-      return;
-    }
+  }
+
+  private acknowledgePlan(slot: WorkerSlot, planId: string): void {
     if (!slot.ready) {
-      this.handleWorkerFailure(
-        slot,
-        new WorkerPoolUnavailableError('Fairness worker sent an invalid initialization response')
-      );
+      this.failPool(new WorkerPoolUnavailableError('Fairness worker sent a plan response before initialization'));
+      return;
+    }
+    const pending = slot.pendingPlans.get(planId);
+    if (!pending) return;
+    slot.pendingPlans.delete(planId);
+    this.updateControlTimeout(slot);
+    const registered = this.plans.get(planId);
+    if (registered && registered.version === pending.version) {
+      slot.configuredPlans.set(planId, pending.version);
+    }
+    pending.resolve();
+  }
+
+  private completeJob(slot: WorkerSlot, message: WorkerJobResponse): void {
+    if (!slot.ready) {
+      this.failPool(new WorkerPoolUnavailableError('Fairness worker sent an invalid initialization response'));
       return;
     }
     if (!slot.job || slot.job.id !== message.jobId) return;
@@ -753,10 +702,6 @@ export class FairnessWorkerPool {
       this.finishJob(job, new Error(message.message));
     }
     this.pump();
-  }
-
-  private handleWorkerFailure(_slot: WorkerSlot, error: WorkerPoolUnavailableError): void {
-    this.failPool(error);
   }
 
   private settleReadyConcurrencyWaiter(waiter: ReadyConcurrencyWaiter, error: unknown | null): void {

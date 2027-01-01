@@ -56,7 +56,7 @@ function constrainedReady(records) {
   });
 }
 
-test('a real fairness worker matches the serial headless replay for a fixed seed', async ({ page }) => {
+test('a real fairness worker matches serial replay for both physics rules and all winning ranks', async ({ page }) => {
   // Observe the production worker's setup. The worker used for the comparison
   // runs the same real bundle with an explicitly chosen seed.
   await page.addInitScript(() => {
@@ -84,7 +84,6 @@ test('a real fairness worker matches the serial headless replay for a fixed seed
   await page.waitForFunction(() => !!window.__fairWorkerSetup, undefined, { timeout: 45000 });
   const result = await page.evaluate(async () => {
     const { url, options, request } = window.__fairWorkerSetup;
-    const seed = 'fairness-worker-acceptance-1';
     const worker = new window.__nativeFairWorker(url, options);
     const wait = (type) =>
       new Promise((resolve, reject) => {
@@ -107,29 +106,49 @@ test('a real fairness worker matches the serial headless replay for a fixed seed
       });
     try {
       await wait('ready');
-      const configured = wait('planReady');
-      worker.postMessage({ type: 'configurePlan', planId: 'acceptance', requestWithoutSeed: request });
-      await configured;
-      const running = wait('result');
-      worker.postMessage({ type: 'run', jobId: 'acceptance', planId: 'acceptance', seed, stepLimit: 30000 });
-      const actual = (await running).finishedMarbleIds;
       const game = window.roulette;
-      const serial = await game.simulation.preview({
-        version: 1,
-        rulesetVersion: 2,
-        seed,
-        mapIndex: game.getCurrentMap().index,
-        participants: ['Alpha', 'Beta', 'Gamma'],
-        winnerRange: { start: 0, end: 0 },
-        skillsEnabled: game.getSkillsEnabled(),
-      });
-      return { actual, serial: serial.finished.map((entry) => entry.marbleId) };
+      const comparisons = [];
+      for (const rulesetVersion of [1, 2]) {
+        for (let rank = 0; rank < 3; rank++) {
+          const seed = ['fairness-worker-acceptance-1', 0, '고정시드-3'][rank];
+          const configured = wait('planReady');
+          worker.postMessage({
+            type: 'configurePlan',
+            planId: 'acceptance',
+            requestWithoutSeed: { ...request, rulesetVersion, targetRank: rank },
+          });
+          await configured;
+          const running = wait('result');
+          worker.postMessage({
+            type: 'run',
+            jobId: `${rulesetVersion}-${rank}`,
+            planId: 'acceptance',
+            seed,
+            stepLimit: 30000,
+          });
+          const actual = (await running).finishedMarbleIds;
+          const serial = await game.simulation.preview({
+            version: 1,
+            rulesetVersion,
+            seed,
+            mapIndex: game.getCurrentMap().index,
+            participants: ['Alpha', 'Beta', 'Gamma'],
+            winnerRange: { start: rank, end: rank },
+            skillsEnabled: game.getSkillsEnabled(),
+          });
+          comparisons.push({ rank, actual, serial: serial.finished.map((entry) => entry.marbleId) });
+        }
+      }
+      return comparisons;
     } finally {
       worker.terminate();
     }
   });
-  expect(result.actual.length).toBeGreaterThan(0);
-  expect(result.actual).toEqual(result.serial);
+  expect(result).toHaveLength(6);
+  for (const { rank, actual, serial } of result) {
+    expect(actual).toHaveLength(rank + 1);
+    expect(actual).toEqual(serial);
+  }
 });
 
 test('a ready constrained reservation survives reload and is used by the next start', async ({ page }) => {
@@ -271,4 +290,68 @@ test('resetting from the goal handler never voids an already completed Fair draw
   expect(result.winners[0]).not.toBe('Alpha');
   expect(result.draws).toEqual([{ status: 'confirmed', names: result.winners }]);
   expect(result.wins).toBe(1);
+});
+
+test('loss of a dispatched worker retries the same candidate on the main thread and keeps Fair enabled', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    window.__lostCandidates = [];
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      postMessage(message, ...rest) {
+        if (message.type === 'run' && message.planId !== undefined) {
+          window.__lostCandidates.push({ seed: message.seed, index: message.attemptIndex });
+          queueMicrotask(() =>
+            this.dispatchEvent(
+              new MessageEvent('message', {
+                data: { type: 'fatal', jobId: message.jobId, message: 'simulated worker failure' },
+              })
+            )
+          );
+          return;
+        }
+        return super.postMessage(message, ...rest);
+      }
+    };
+  });
+  await enableConstrainedFairness(page);
+  let ready;
+  await expect
+    .poll(
+      async () => {
+        ready = constrainedReady(await readReservations(page));
+        return ready?.reservationId;
+      },
+      { timeout: 45000 }
+    )
+    .toBeTruthy();
+  const replayed = await page.evaluate(async (seed) => {
+    const game = window.roulette;
+    const replay = async (value) => {
+      const result = await game.simulation.preview({
+        version: 1,
+        rulesetVersion: 2,
+        seed: value,
+        mapIndex: game.getCurrentMap().index,
+        participants: ['Alpha', 'Beta', 'Gamma'],
+        winnerRange: { start: 0, end: 0 },
+        skillsEnabled: game.getSkillsEnabled(),
+      });
+      return result.winners[0];
+    };
+    const candidates = window.__lostCandidates.toSorted((a, b) => a.index - b.index);
+    return {
+      retries: await Promise.all(candidates.map(async (entry) => ({ ...entry, winner: await replay(entry.seed) }))),
+      enabled: (await game.getFairnessState()).enabled,
+      selected: await replay(seed),
+    };
+  }, ready.seed);
+  expect(replayed.enabled).toBe(true);
+  expect(replayed.retries.length).toBeGreaterThan(0);
+  expect(replayed.retries[0].index).toBe(0);
+  const first = replayed.retries.find((candidate) => candidate.winner.name !== 'Alpha');
+  if (first) expect(ready.seed).toBe(first.seed);
+  expect(replayed.selected.name).not.toBe('Alpha');
+  expect(ready.winnerMarbleIds).toEqual([replayed.selected.marbleId]);
 });

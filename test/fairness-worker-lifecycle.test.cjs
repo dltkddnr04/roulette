@@ -307,3 +307,71 @@ test('coordinators at the same generation cannot overwrite or drop one anotherâ€
   assert.equal(run.planId, a.planId);
   assert.deepEqual(await first, [0]);
 });
+
+test('a worker plan keeps the requested physics rules and detects a rules-only replacement', async (t) => {
+  const { pool, workers } = setup(t);
+  t.after(() => pool.dispose());
+  const install = async (rulesetVersion) => {
+    const configured = pool.configurePlan({ ...plan, rulesetVersion });
+    const worker = workers[0];
+    worker.emit({ type: 'ready' });
+    await tick();
+    const setups = worker.messages.filter((m) => m.type === 'configurePlan');
+    worker.emit({ type: 'planReady', planId: plan.planId });
+    await configured;
+    assert.equal(setups.at(-1).requestWithoutSeed.rulesetVersion, rulesetVersion);
+    return setups.length;
+  };
+  assert.equal(await install(1), 1);
+  assert.equal(await install(1), 1);
+  assert.equal(await install(2), 2);
+});
+
+for (const [name, ids] of [
+  ['sparse', new Array(2)],
+  ['negative', [-1]],
+  ['fractional', [1.5]],
+]) {
+  test(`a ${name} worker result is an infrastructure failure, never a completed candidate`, async (t) => {
+    const { pool, workers } = setup(t);
+    t.after(() => pool.dispose());
+    const running = pool.run({}, { stepLimit: 1 });
+    const failure = assert.rejects(running, { name: 'WorkerPoolUnavailableError' });
+    workers[0].emit({ type: 'ready' });
+    await tick();
+    const { jobId } = workers[0].messages.find((m) => m.type === 'run');
+    workers[0].emit({ type: 'result', jobId, finishedMarbleIds: ids });
+    await failure;
+    assert.equal(workers[0].terminated, 1);
+  });
+}
+
+test('a plan is frozen at registration for workers that initialize after caller edits', async (t) => {
+  const { pool, workers } = setup(t);
+  t.after(() => pool.dispose());
+  const input = {
+    ...plan,
+    stage: { title: 'First', finish: { y: 100 } },
+    participants: [{ name: 'Jane', count: 1, weight: 1 }],
+    totalCount: 1,
+    spawnPositions: [{ x: 1, y: 2 }],
+  };
+  const expected = structuredClone(input);
+  delete expected.planId;
+  const registration = pool.configurePlan(input);
+  input.stage.finish.y = 200;
+  input.participants[0].name = 'Chris';
+  input.spawnPositions[0].y = 99;
+  workers[0].emit({ type: 'ready' });
+  await tick();
+  const configured = () => workers[0].messages.filter((message) => message.type === 'configurePlan');
+  workers[0].emit({ type: 'planReady', planId: input.planId });
+  await registration;
+  assert.deepEqual(configured()[0].requestWithoutSeed, expected);
+  const replacement = pool.configurePlan(input);
+  await tick();
+  workers[0].emit({ type: 'planReady', planId: input.planId });
+  await replacement;
+  assert.equal(configured().length, 2);
+  assert.equal(configured()[1].requestWithoutSeed.stage.finish.y, 200);
+});
