@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
+const { transactionSync } = require('./sqlite-transaction.cjs');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 const { parsePersistedState } = loadTypeScriptModule('src/room/server/stateCodec.ts');
 const { RoomStorage } = loadTypeScriptModule('src/room/server/storage.ts');
@@ -132,12 +133,12 @@ test('SQLite storage survives restart, isolates images, and rejects malformed JS
     },
   };
   try {
-    const storage = new RoomStorage(sql);
+    const storage = new RoomStorage({ sql, transactionSync: transactionSync(db) });
     assert.equal(storage.read(), null);
     storage.write(record());
     storage.storeAvatar(0, 'guest-1', 'photo', false);
     storage.storeAvatar(1, 'viewer', 'broadcast-photo', true);
-    const restarted = new RoomStorage(sql);
+    const restarted = new RoomStorage({ sql, transactionSync: transactionSync(db) });
     assert.deepEqual(restarted.read(), record());
     const reads = queries.filter((query) => query.startsWith('SELECT'));
     assert.ok(reads.every((query) => !query.includes('image')));
@@ -145,7 +146,7 @@ test('SQLite storage survives restart, isolates images, and rejects malformed JS
     restarted.clearAvatars(true);
     assert.deepEqual(restarted.readAvatars(-1, 2), [{ seq: 0, participantId: 'guest-1', image: 'photo' }]);
     db.prepare('UPDATE room_state SET value = ?').run('{broken');
-    assert.equal(new RoomStorage(sql).read(), null);
+    assert.equal(new RoomStorage({ sql, transactionSync: transactionSync(db) }).read(), null);
     restarted.delete();
     assert.equal(restarted.read(), null);
     assert.deepEqual(restarted.readAvatars(-1, 2), []);
@@ -189,7 +190,7 @@ test('a warm object owns one committed snapshot and never publishes a failed wri
       },
     });
     const expected = structuredClone(first);
-    const storage = new RoomStorage(sql);
+    const storage = new RoomStorage({ sql, transactionSync: transactionSync(db) });
     storage.write(first);
     first.participants.length = 0;
     first.scheduledRound.status = 'cancelled';
@@ -203,7 +204,7 @@ test('a warm object owns one committed snapshot and never publishes a failed wri
     assert.throws(() => storage.write(other), /write failed/);
     assert.deepEqual(storage.read(), expected);
     assert.equal(selects, 0);
-    const restarted = new RoomStorage(sql);
+    const restarted = new RoomStorage({ sql, transactionSync: transactionSync(db) });
     assert.deepEqual(restarted.read(), expected);
     assert.deepEqual(restarted.read(), expected);
     assert.equal(selects, 1);

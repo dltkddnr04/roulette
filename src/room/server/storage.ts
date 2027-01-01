@@ -10,6 +10,16 @@ export interface RoomSqlStorage {
   exec(query: string, ...bindings: unknown[]): unknown;
 }
 
+export interface RoomDatabase {
+  sql: RoomSqlStorage;
+  transactionSync<T>(run: () => T): T;
+}
+
+export type AvatarChange =
+  | { type: 'store'; order: number; participantId: string; image: string }
+  | { type: 'remove'; order: number }
+  | { type: 'reset'; broadcastOnly: boolean };
+
 export interface StoredAvatarRow {
   seq: number;
   participantId: string;
@@ -46,7 +56,11 @@ export class RoomStorage {
   // fresh instance decodes the authoritative row, including any migrations.
   private committed?: PersistedRoomState;
 
-  constructor(private readonly sql: RoomSqlStorage) {
+  private readonly sql: RoomSqlStorage;
+
+  constructor(private readonly database: RoomDatabase) {
+    const sql = database.sql;
+    this.sql = sql;
     sql.exec(`CREATE TABLE IF NOT EXISTS room_state (
       id INTEGER PRIMARY KEY CHECK(id = 1),
       value TEXT NOT NULL
@@ -73,20 +87,41 @@ export class RoomStorage {
     return state;
   }
 
-  write(state: PersistedRoomState): void {
+  write(state: PersistedRoomState, change?: AvatarChange): void {
+    // An exception in either statement must roll back both tables. Publish
+    // the in-memory snapshot only after transactionSync itself has succeeded.
+    if (change) {
+      this.database.transactionSync(() => {
+        this.writeRow(state);
+        switch (change.type) {
+          case 'store':
+            return this.storeAvatar(change.order, change.participantId, change.image, false);
+          case 'remove':
+            return this.deleteAvatar(change.order);
+          case 'reset':
+            return this.clearAvatars(change.broadcastOnly);
+        }
+      });
+    } else {
+      this.writeRow(state);
+    }
+    this.committed = forkRoom(state);
+  }
+
+  private writeRow(state: PersistedRoomState): void {
     this.sql.exec(
       `INSERT INTO room_state (id, value) VALUES (?, ?)
        ON CONFLICT(id) DO UPDATE SET value = excluded.value`,
       1,
       JSON.stringify(state)
     );
-    // Never publish speculative changes after a failed SQL write.
-    this.committed = forkRoom(state);
   }
 
   delete(): void {
-    this.clearAvatars();
-    this.sql.exec('DELETE FROM room_state WHERE id = ?', 1);
+    this.database.transactionSync(() => {
+      this.clearAvatars();
+      this.sql.exec('DELETE FROM room_state WHERE id = ?', 1);
+    });
     this.committed = undefined;
   }
 
@@ -121,7 +156,7 @@ export class RoomStorage {
     return avatars;
   }
 
-  deleteAvatar(seq: number): void {
+  private deleteAvatar(seq: number): void {
     this.sql.exec('DELETE FROM room_avatars WHERE seq = ?', seq);
   }
 

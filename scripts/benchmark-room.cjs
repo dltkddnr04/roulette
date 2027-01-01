@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
+const { transactionSync } = require('../test/sqlite-transaction.cjs');
 
 const rootIndex = process.argv.indexOf('--root');
 if (rootIndex >= 0) process.chdir(path.resolve(process.argv[rootIndex + 1]));
@@ -21,6 +22,7 @@ async function workload() {
   const calls = { selects: 0, changes: 0, setAlarm: 0, deliveries: 0, bytes: 0 };
   const state = {
     storage: {
+      transactionSync: transactionSync(db),
       sql: {
         exec(query, ...values) {
           if (/^\s*SELECT/i.test(query)) calls.selects++;

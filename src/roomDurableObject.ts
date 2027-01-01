@@ -5,15 +5,15 @@ import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
 import { isBoundedString, isFiniteNumber } from './room/protocol/guards';
 import { type AlarmStorage, RoomAlarms } from './room/server/alarms';
+import { avatarPage } from './room/server/avatarPage';
 import { decodeClientFrame } from './room/server/frame';
 import { type RoomConnections, RoomPeers, type RoomWebSocket, type SocketAttachment } from './room/server/peers';
 import { cloneResult, cloneRound, roomSnapshot, rosterUpdate } from './room/server/publicState';
 import { applyRosterCommand, needsEntryBoundary, type RosterCommand, type RosterEffect } from './room/server/roster';
 import { advanceScheduledRound, applyRoundCommand, type RoundChange, type RoundCommand } from './room/server/rounds';
 import type { PersistedRoomState, PersistedSyncRequest } from './room/server/stateCodec';
-import { type RoomSqlStorage, RoomStorage } from './room/server/storage';
+import { type AvatarChange, type RoomDatabase, RoomStorage } from './room/server/storage';
 import { checkSyncSample, enqueueSync } from './room/server/sync';
-import { AVATAR_PAGE_SIZE, type RoomAvatar } from './roomAvatar';
 import { equalSecrets, generateToken, hashSecret } from './server/credentials';
 import { jsonError, readJsonBody, reply } from './server/http';
 import {
@@ -25,7 +25,6 @@ import {
   normalizeRoomDisplayName,
   type RoomClientMessage,
   roomMarbles,
-  SHARED_ROOM_MAX_MESSAGE_BYTES,
   SHARED_ROOM_MAX_PARTICIPANTS,
   SHARED_ROOM_MAX_TOKEN_LENGTH,
   SHARED_ROOM_PROTOCOL_VERSION,
@@ -37,7 +36,7 @@ import {
 const HOST_DISCONNECT_GRACE_MS = 2500;
 const MAX_INTERNAL_CREATE_BODY_BYTES = 16 * 1024;
 interface DurableObjectStateLike extends RoomConnections {
-  storage: AlarmStorage & { sql: RoomSqlStorage };
+  storage: AlarmStorage & RoomDatabase;
 }
 
 function refreshRoomExpiry(state: PersistedRoomState, now: number): boolean {
@@ -60,7 +59,7 @@ export class RoomDurableObject {
     state: DurableObjectStateLike,
     private readonly env: BroadcastBindings = {}
   ) {
-    this.storage = new RoomStorage(state.storage.sql);
+    this.storage = new RoomStorage(state.storage);
     this.peers = new RoomPeers(state);
     this.alarms = new RoomAlarms(state.storage);
   }
@@ -189,8 +188,8 @@ export class RoomDurableObject {
     };
   }
 
-  private writeState(state: PersistedRoomState): void {
-    this.storage.write(state);
+  private writeState(state: PersistedRoomState, change?: AvatarChange): void {
+    this.storage.write(state, change);
     if (this.streams) this.updateAdmission(state);
   }
 
@@ -234,8 +233,7 @@ export class RoomDurableObject {
       nextParticipantOrder: 0,
       nextSequence: 0,
     };
-    this.storage.clearAvatars();
-    this.writeState(state);
+    this.writeState(state, { type: 'reset', broadcastOnly: false });
     await this.alarms.schedule(state);
     return reply(200, {
       protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
@@ -677,7 +675,10 @@ export class RoomDurableObject {
     )
       return;
     try {
-      this.writeState(state);
+      this.writeState(
+        state,
+        message.avatar ? { type: 'store', order: participant.order, participantId, image: message.avatar } : undefined
+      );
     } catch (error) {
       this.peers.setAttachment(socket, { role: 'unknown', authenticated: false });
       throw error;
@@ -685,7 +686,8 @@ export class RoomDurableObject {
     const snapshot = roomSnapshot(state);
     this.peers.send(socket, { type: 'joined', participantId, resumeToken, snapshot });
     this.peers.broadcast(rosterUpdate(state, [participant]), socket);
-    if (message.avatar) this.storeAvatar(participant, message.avatar);
+    if (message.avatar)
+      this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image: message.avatar }] });
     await this.alarms.schedule(state);
   }
 
@@ -707,22 +709,8 @@ export class RoomDurableObject {
         !room.participants.some((member) => member.participantId === attachment.participantId))
     )
       return;
-    const rows = this.storage.readAvatars(attachment.avatarCursor ?? -1, AVATAR_PAGE_SIZE + 1);
-    const images: RoomAvatar[] = [];
-    let bytes = 0;
-    let cursor = -1;
-    let more = false;
-    for (const row of rows) {
-      // Base64 data and our generated IDs are ASCII. Leave ample JSON overhead.
-      if (images.length === AVATAR_PAGE_SIZE || bytes + row.image.length > SHARED_ROOM_MAX_MESSAGE_BYTES - 16384) {
-        more = true;
-        break;
-      }
-      images.push({ participantId: row.participantId, image: row.image });
-      bytes += row.image.length;
-      cursor = row.seq;
-    }
-    this.peers.setAttachment(socket, { ...attachment, avatarCursor: more ? cursor : -1 });
+    const { images, more, cursor } = avatarPage(this.storage, room.participants, attachment.avatarCursor ?? -1);
+    if (!this.peers.setAttachment(socket, { ...attachment, avatarCursor: more ? cursor : -1 })) return;
     if (images.length) this.peers.send(socket, { type: 'room.avatars', images, ...(more && { more: true as const }) });
   }
 
@@ -837,12 +825,10 @@ export class RoomDurableObject {
         break;
       case 'remove':
         this.streams?.removeProfile(effect.participantId);
-        this.storage.deleteAvatar(effect.order);
         break;
       case 'reset':
         this.streams?.clear();
         if (!effect.broadcastOnly) this.peers.revokeGuests('roster_cleared');
-        this.storage.clearAvatars(effect.broadcastOnly);
         break;
       case 'save':
         break;
@@ -880,17 +866,17 @@ export class RoomDurableObject {
       this.peers.sendError(socket, decision.code, decision.message, requestId);
       return;
     }
-    this.saveRevision(state, now);
+    this.saveRevision(state, now, decision.type === 'remove' || decision.type === 'reset' ? decision : undefined);
     this.applyRosterEffect(decision);
     this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
     await this.alarms.schedule(state);
   }
 
-  private saveRevision(state: PersistedRoomState, now: number): void {
+  private saveRevision(state: PersistedRoomState, now: number, change?: AvatarChange): void {
     state.revision++;
     state.updatedAt = now;
     refreshRoomExpiry(state, now);
-    this.writeState(state);
+    this.writeState(state, change);
   }
 
   private async handleRound(socket: RoomWebSocket, command: RoundCommand): Promise<void> {
@@ -920,15 +906,17 @@ export class RoomDurableObject {
   }
 
   private async commitRound(state: PersistedRoomState, effect: RoundChange, now: number): Promise<void> {
+    let failed: PersistedSyncRequest[] = [];
     if (effect.type === 'finished' || effect.type === 'cancelled') {
       const id = effect.type === 'finished' ? effect.result.roundId : effect.roundId;
-      this.failPendingSyncRequests(state, (pending) => pending.roundId === id, 'round_not_running');
+      failed = this.takePendingSyncRequests(state, (pending) => pending.roundId === id);
     }
     // Starting is an alarm transition, not renewed host activity.
     state.revision++;
     state.updatedAt = now;
     if (effect.type !== 'started') refreshRoomExpiry(state, now);
     this.writeState(state);
+    for (const request of failed) this.failSyncRequest(request, 'round_not_running');
     await this.alarms.schedule(state);
 
     switch (effect.type) {
@@ -980,24 +968,25 @@ export class RoomDurableObject {
       return;
     }
 
-    this.storage.clearAvatars();
     this.closeRoomState(state, 'closed');
     await this.alarms.schedule(state);
     this.notifyClosed(state, 'host_closed');
   }
 
   private closeRoomState(state: PersistedRoomState, status: 'closed' | 'expired'): void {
-    this.disposeStreams();
     state.status = status;
     state.preparation = undefined;
     state.joinsOpen = false;
     const round = state.scheduledRound;
     if (round?.status === 'scheduled' || round?.status === 'running') round.status = 'cancelled';
-    this.failPendingSyncRequests(state, () => true, 'room_closed');
+    const pending = state.pendingSyncRequests;
+    state.pendingSyncRequests = [];
     state.revision++;
     state.updatedAt = Date.now();
     state.hostDisconnectCheckAt = undefined;
-    this.writeState(state);
+    this.writeState(state, status === 'closed' ? { type: 'reset', broadcastOnly: false } : undefined);
+    this.disposeStreams();
+    for (const request of pending) this.failSyncRequest(request, 'room_closed');
   }
 
   private notifyClosed(state: PersistedRoomState, reason: 'host_closed' | 'expired'): void {
@@ -1027,17 +1016,10 @@ export class RoomDurableObject {
       return;
     }
 
-    this.storage.deleteAvatar(state.participants[participantIndex].order);
-    state.participants.splice(participantIndex, 1);
-    this.failPendingSyncRequests(
-      state,
-      (pending) => pending.participantId === attachment.participantId,
-      'round_not_running'
-    );
-    state.revision += 1;
-    state.updatedAt = Date.now();
-    refreshRoomExpiry(state, state.updatedAt);
-    this.writeState(state);
+    const [removed] = state.participants.splice(participantIndex, 1);
+    const failed = this.takePendingSyncRequests(state, (pending) => pending.participantId === attachment.participantId);
+    this.saveRevision(state, Date.now(), { type: 'remove', order: removed.order });
+    for (const request of failed) this.failSyncRequest(request, 'round_not_running');
     await this.alarms.schedule(state);
     this.peers.setAttachment(socket, { role: 'guest', authenticated: false });
     this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
@@ -1055,15 +1037,13 @@ export class RoomDurableObject {
     await this.alarms.clear();
   }
 
-  private failPendingSyncRequests(
+  private takePendingSyncRequests(
     state: PersistedRoomState,
-    shouldFail: (pending: PersistedSyncRequest) => boolean,
-    reason: SharedRoomSyncFailureReason
-  ): void {
+    shouldFail: (pending: PersistedSyncRequest) => boolean
+  ): PersistedSyncRequest[] {
     const failed = state.pendingSyncRequests.filter(shouldFail);
-    if (failed.length === 0) return;
-    state.pendingSyncRequests = state.pendingSyncRequests.filter((pending) => !shouldFail(pending));
-    for (const pending of failed) this.failSyncRequest(pending, reason);
+    if (failed.length) state.pendingSyncRequests = state.pendingSyncRequests.filter((pending) => !shouldFail(pending));
+    return failed;
   }
 
   private failSyncRequest(pending: PersistedSyncRequest, reason: SharedRoomSyncFailureReason): void {

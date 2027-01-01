@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
+const { transactionSync } = require('./sqlite-transaction.cjs');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
 const { RoomDurableObject } = loadTypeScriptModule('src/roomDurableObject.ts');
@@ -14,10 +15,13 @@ const guestPhoto =
 function makeRoom(env = {}, alarmOverrides = {}) {
   const db = new DatabaseSync(':memory:');
   const sockets = [];
+  let failSql;
   const state = {
     storage: {
+      transactionSync: transactionSync(db),
       sql: {
         exec(query, ...bindings) {
+          if (failSql?.test(query)) throw new Error('injected SQL failure');
           return db.prepare(query).all(...bindings);
         },
       },
@@ -74,6 +78,9 @@ function makeRoom(env = {}, alarmOverrides = {}) {
     create,
     hello,
     state: () => JSON.parse(db.prepare('SELECT value FROM room_state').get()?.value),
+    failWrites(expression) {
+      failSql = expression;
+    },
     avatarCount: () => db.prepare('SELECT COUNT(*) AS n FROM room_avatars').get().n,
     persist(record) {
       db.prepare('UPDATE room_state SET value = ?').run(JSON.stringify(record));
@@ -1665,4 +1672,79 @@ test('late alarm cleanup failure never recreates expired data over a replacement
   assert.deepEqual(fixture.state(), replacement);
   await fixture.wake().alarm();
   assert.deepEqual(fixture.state(), replacement);
+});
+
+test('failed avatar deletion rolls back the roster before any guest or observer is notified', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  const guest = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  await fixture.hello(guest, { role: 'guest', displayName: 'Alice', avatar: guestPhoto });
+  const previous = fixture.state();
+  const notices = guest.messages.length;
+  fixture.failWrites(/^DELETE FROM room_avatars/);
+  await fixture.room.webSocketMessage(host, JSON.stringify({ type: 'host.roster', action: 'clear-all' }));
+  assert.equal(host.messages.at(-1).code, 'room_unavailable');
+  assert.deepEqual(fixture.state(), previous);
+  assert.equal(guest.messages.length, notices);
+  assert.equal(guest.attachment.authenticated, true);
+  assert.equal(fixture.avatarCount(), 1);
+  fixture.failWrites(null);
+  // A second command must see the previous revision in memory as well as on disk.
+  await fixture.room.webSocketMessage(
+    host,
+    JSON.stringify({ type: 'host.roster', action: 'clear-all', expectedRevision: previous.revision })
+  );
+  assert.equal(fixture.state().participants.length, 0);
+  assert.equal(fixture.avatarCount(), 0);
+  assert.equal(guest.closed, true);
+});
+
+test('failed photo insertion cannot acknowledge or persist a partial admission', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const guest = fixture.socket();
+  const count = host.messages.length;
+  fixture.failWrites(/INSERT OR REPLACE INTO room_avatars/);
+  await fixture.hello(guest, { role: 'guest', displayName: 'Alice', avatar: guestPhoto });
+  assert.equal(guest.attachment.authenticated, false);
+  assert.equal(
+    guest.messages.some((m) => m.type === 'joined'),
+    false
+  );
+  assert.equal(host.messages.length, count);
+  assert.equal(fixture.state().participants.length, 0);
+  assert.equal(fixture.avatarCount(), 0);
+  fixture.failWrites(null);
+  await fixture.hello(guest, { role: 'guest', displayName: 'Alice', avatar: guestPhoto });
+  assert.equal(fixture.state().participants.length, 1);
+  assert.equal(fixture.avatarCount(), 1);
+});
+
+test('legacy orphaned avatar rows never reach a new subscriber, even across a whole stale page', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  await entries(
+    fixture,
+    Array.from({ length: 26 }, (_, i) => entry(i, i, 'chat', 1, 1, `viewer${i}`))
+  );
+  const before = fixture.state();
+  for (const member of before.participants) fixture.room.storeAvatar(member, guestPhoto);
+  const retained = before.participants.slice(-2);
+  // Simulate an old partial write where a row belongs to a replaced participant.
+  retained[0] = { ...retained[0], participantId: 'replacement' };
+  fixture.persist({ ...before, participants: retained });
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  await fixture.room.webSocketMessage(host, JSON.stringify({ type: 'avatar.sync' }));
+  const page = host.messages.at(-1);
+  assert.equal(page.type, 'room.avatars');
+  assert.deepEqual(
+    page.images.map((r) => r.participantId),
+    [retained[1].participantId]
+  );
+  assert.equal(page.more, undefined);
 });
