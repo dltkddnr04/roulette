@@ -35,6 +35,7 @@ type SessionHooks = {
  */
 export class DurableFairnessSession {
   readonly store: FairnessEventStore;
+  readonly diagnostic: DiagnosticSink;
   readonly history = new FairnessJournal();
   readonly notifications: FairnessNotifications;
   readonly directory: ProfileDirectory;
@@ -57,6 +58,7 @@ export class DurableFairnessSession {
     readonly createId: (prefix: string) => string,
     private readonly hooks: SessionHooks
   ) {
+    this.diagnostic = hooks.diagnostic;
     this.store = store ?? new IndexedDbFairnessStore();
     this.ownsStore = !store;
     this.directory = new ProfileDirectory(this.store, this.now, this.createId);
@@ -155,14 +157,14 @@ export class DurableFairnessSession {
     details: Readonly<Record<string, unknown>> = {}
   ): Promise<FairnessDrawOwnership | null> {
     if (this.lock) return null;
-    this.hooks.diagnostic('fairness.draw-lock.acquire.start', { purpose, ...details });
+    this.diagnostic('fairness.draw-lock.acquire.start', { purpose, ...details });
     const result = await acquireFairnessDrawLock();
     if (result.status === 'acquired') {
       this.lock = result.ownership;
-      this.hooks.diagnostic('fairness.draw-lock.acquire.ready', { purpose, ...details });
+      this.diagnostic('fairness.draw-lock.acquire.ready', { purpose, ...details });
       return result.ownership;
     }
-    this.hooks.diagnostic(result.status === 'busy' ? 'fairness.draw-lock.busy' : 'fairness.draw-lock.unavailable', {
+    this.diagnostic(result.status === 'busy' ? 'fairness.draw-lock.busy' : 'fairness.draw-lock.unavailable', {
       purpose,
       ...details,
     });
@@ -178,7 +180,7 @@ export class DurableFairnessSession {
     ownership.release();
     await ownership.released;
     if (this.lock === ownership) this.lock = null;
-    this.hooks.diagnostic('fairness.draw-lock.release', { purpose, ...details });
+    this.diagnostic('fairness.draw-lock.release', { purpose, ...details });
     this.flushChanges();
   }
 
@@ -260,7 +262,7 @@ export class DurableFairnessSession {
     this.reservations.clear();
     this.installReservations(reservations);
     this.failure = null;
-    this.hooks.diagnostic('fairness.state-refresh', { eventCount: this.history.events.length });
+    this.diagnostic('fairness.state-refresh', { eventCount: this.history.events.length });
     return true;
   }
 
@@ -376,7 +378,7 @@ export class DurableFairnessSession {
           profile,
           this.now,
           this.createId,
-          this.hooks.diagnostic
+          this.diagnostic
         );
         if (changed) this.changed();
       } catch (error) {
