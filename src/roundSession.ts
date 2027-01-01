@@ -54,6 +54,8 @@ type DeferredSimulationCleanup = {
 
 export class RoundSession {
   private simulation: RaceSimulation;
+  private disposed = false;
+  private readonly preparingSimulations = new Set<RaceSimulation>();
   private simulationActive = false;
   private state: RoundState = 'initializing';
   private stage: StageDef | null = null;
@@ -134,14 +136,19 @@ export class RoundSession {
   }
 
   async init(): Promise<void> {
+    if (this.disposed) return;
     await this.simulation.init();
+    // Initialization may have completed after the owner was disposed.
+    if (this.disposed) this.simulation.dispose();
   }
 
   markReady(): void {
+    if (this.disposed) return;
     this.state = 'ready';
   }
 
   loadStage(stage: StageDef): void {
+    if (this.disposed) return;
     this.discardAuthoritativeStandby();
     if (this.hasDeferredCleanup(this.simulation) || this.simulation.getCount() > 0) this.clearCurrentMarbles();
     this.stage = stage;
@@ -154,6 +161,7 @@ export class RoundSession {
   }
 
   setSeed(seed: Seed): void {
+    if (this.disposed) return;
     this.discardAuthoritativeStandby();
     this.reservedNextRoundSeed = null;
     this.seed = seed;
@@ -162,6 +170,7 @@ export class RoundSession {
   }
 
   setRandomSeedMode(): void {
+    if (this.disposed) return;
     this.discardAuthoritativeStandby();
     this.reservedNextRoundSeed = null;
     this.simulation.setRandomSeedMode();
@@ -172,6 +181,7 @@ export class RoundSession {
   }
 
   setSkillsEnabled(enabled: boolean): boolean {
+    if (this.disposed) return false;
     if (this.simulation.getSkillsEnabled() === enabled) return false;
     this.discardAuthoritativeStandby();
     this.simulation.setSkillsEnabled(enabled);
@@ -183,6 +193,7 @@ export class RoundSession {
   }
 
   setWinnerRange(start: number, end: number): boolean {
+    if (this.disposed) return false;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return false;
     const nextRange = clipWinnerRange(start, end, this.getCount());
     if (nextRange.start === this.winnerRange.start && nextRange.end === this.winnerRange.end) return false;
@@ -280,6 +291,7 @@ export class RoundSession {
 
     const requestId = ++this.standbyRequestId;
     const simulation = new RaceSimulation(undefined, seed);
+    this.preparingSimulations.add(simulation);
     const spawnLayout = getMarbleSpawnLayout(setup.totalCount, stage.spawn);
     const promise = (async () => {
       try {
@@ -337,6 +349,8 @@ export class RoundSession {
       } catch {
         simulation.dispose();
         return null;
+      } finally {
+        this.preparingSimulations.delete(simulation);
       }
     })();
     let trackedPromise!: Promise<MarbleSpawnLayout | null>;
@@ -402,6 +416,32 @@ export class RoundSession {
     const standby = this.authoritativeStandby;
     this.authoritativeStandby = null;
     if (standby) this.retireSimulation(standby.simulation);
+  }
+
+  /** Retire every world owned by this session, including in-flight preparation. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.standbyRequestId++;
+    this.standbyPromise = null;
+    this.standbyPromiseSpec = null;
+    this.cancelDeferredCleanupSchedule();
+    const simulations = new Set<RaceSimulation>([this.simulation, ...this.preparingSimulations]);
+    if (this.authoritativeStandby) simulations.add(this.authoritativeStandby.simulation);
+    for (const cleanup of this.deferredCleanup) simulations.add(cleanup.simulation);
+    for (const simulation of simulations) simulation.dispose();
+    this.preparingSimulations.clear();
+    this.deferredCleanup = [];
+    this.authoritativeStandby = null;
+    this.stage = null;
+    this.participantInputs = [];
+    this.previewMarbles = [];
+    this.configuredCount = 0;
+    this.reservedNextRoundSeed = null;
+    this.simulationActive = false;
+    this.clearResults();
+    this.invalidateRound();
+    this.state = 'initializing';
   }
 
   setMap(stage: StageDef): MarbleSpawnLayout | null {

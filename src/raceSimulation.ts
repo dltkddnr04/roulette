@@ -3,12 +3,12 @@ import type { StageDef } from './data/maps';
 import type { IPhysics } from './IPhysics';
 import { Marble } from './marble';
 import { Box2dPhysics } from './physics-box2d';
+import { interpolateEntities, interpolateMarbles } from './simulation/renderSnapshots';
 import type { SimulationRuleset } from './simulationRules';
 import type { MapEntityRenderState } from './types/MapEntity.type';
 import type { MarblePresentationState, MarbleRenderState } from './types/MarbleRenderState.type';
 import type { VectorLike } from './types/VectorLike';
 import type { Transform } from './utils/interpolation';
-import { interpolateTransform } from './utils/interpolation';
 import { createRandomSeed, createSeededRandom, type Seed, type SeededRandomSource } from './utils/random';
 import { shuffle } from './utils/utils';
 
@@ -120,6 +120,9 @@ export class RaceSimulation {
   private elapsed = 0;
   private physicsDebt = 0;
   private physicsTick = 0;
+  // A yielded preparation may outlive the world or population it started
+  // with. Only the most recent mutation may resume writing to physics.
+  private preparationRevision = 0;
   private timeScale = 1;
   private skillsEnabled = true;
   private stage: StageDef | null = null;
@@ -202,6 +205,7 @@ export class RaceSimulation {
   }
 
   loadStage(stage: StageDef): void {
+    this.preparationRevision++;
     this.stage = stage;
     // Loading a stage replaces the physics world. The old Marble objects are
     // just as stale as their bodies, so clear the host-side collection before
@@ -222,35 +226,37 @@ export class RaceSimulation {
     shouldContinue: () => boolean = () => true
   ): Promise<boolean> {
     if (!shouldContinue()) return false;
+    const revision = ++this.preparationRevision;
+    const isCurrent = () => revision === this.preparationRevision && shouldContinue();
     this.stage = stage;
     this.clearMarbleStateForNewWorld();
     const beginStageLoad = this.physics.beginStageLoad;
     const loadStageEntityBatch = this.physics.loadStageEntityBatch;
     if (!beginStageLoad || !loadStageEntityBatch) {
       this.physics.loadStage(stage);
-      if (!shouldContinue()) return false;
+      if (!isCurrent()) return false;
       this.resetInterpolationSnapshots();
       return true;
     }
 
     beginStageLoad.call(this.physics, stage);
-    if (!shouldContinue()) return false;
+    if (!isCurrent()) return false;
     await yieldToHost();
-    if (!shouldContinue()) return false;
+    if (!isCurrent()) return false;
 
     const effectiveBatchSize = Math.max(1, Math.floor(batchSize));
     let complete = false;
     while (!complete) {
-      if (!shouldContinue()) return false;
+      if (!isCurrent()) return false;
       complete = loadStageEntityBatch.call(this.physics, effectiveBatchSize);
       if (complete) break;
-      if (!shouldContinue()) return false;
+      if (!isCurrent()) return false;
       await yieldToHost();
     }
 
-    if (!shouldContinue()) return false;
+    if (!isCurrent()) return false;
     this.resetInterpolationSnapshots();
-    return shouldContinue();
+    return isCurrent();
   }
 
   private beginMarbleReplacement(seed: Seed, clearExisting: boolean): void {
@@ -270,6 +276,7 @@ export class RaceSimulation {
     clearExisting = true
   ): void {
     this.beginMarbleReplacement(seed, clearExisting);
+    this.preparationRevision++;
 
     const orders = this.createMarbleOrders(totalCount);
     participants.forEach((participant) => {
@@ -297,33 +304,37 @@ export class RaceSimulation {
   ): Promise<boolean> {
     if (!shouldContinue()) return false;
     this.beginMarbleReplacement(seed, clearExisting);
+    const revision = ++this.preparationRevision;
+    const isCurrent = () => revision === this.preparationRevision && shouldContinue();
 
     const orders = this.createMarbleOrders(totalCount);
     const effectiveBatchSize = Math.max(1, Math.floor(batchSize));
     let createdSinceYield = 0;
     for (const participant of participants) {
       for (let i = 0; i < participant.count; i++) {
-        if (!shouldContinue()) return false;
+        if (!isCurrent()) return false;
         this.createMarble(participant, orders.pop() || 0, totalCount, spawnPositions);
         createdSinceYield++;
         if (createdSinceYield < effectiveBatchSize) continue;
-        if (!shouldContinue()) return false;
+        if (!isCurrent()) return false;
         createdSinceYield = 0;
         await yieldToHost();
-        if (!shouldContinue()) return false;
+        if (!isCurrent()) return false;
       }
     }
     this.resetInterpolationSnapshots();
-    return shouldContinue();
+    return isCurrent();
   }
 
   clearMarbles(): void {
+    this.preparationRevision++;
     this.physics.clearMarbles();
     this.clearMarbleStateForNewWorld();
   }
 
   /** Remove one bounded batch of marble bodies, retaining atomic compatibility. */
   clearMarblesBatch(limit: number): boolean {
+    this.preparationRevision++;
     const clearMarblesBatch = this.physics.clearMarblesBatch;
     if (!clearMarblesBatch) {
       this.clearMarbles();
@@ -358,8 +369,10 @@ export class RaceSimulation {
   }
 
   dispose(): void {
+    this.preparationRevision++;
     this.physics.dispose?.();
     this.clearMarbleStateForNewWorld();
+    this.stage = null;
     this.previousEntities = [];
     this.currentEntities = [];
   }
@@ -565,52 +578,25 @@ export class RaceSimulation {
   }
 
   private getMarbleRenderStates(alpha: number, borrow: boolean): MarbleRenderState[] {
-    const frames = borrow ? this.liveMarbles : [];
-    frames.length = this.marbles.length;
-    for (let i = 0; i < this.marbles.length; i++) {
-      const marble = this.marbles[i];
-      const current = this.currentMarbleTransforms[marble.id] ?? marble.getSimulationPosition();
-      const previous = this.previousMarbleTransforms[marble.id] ?? current;
-      frames[i] = borrow
-        ? marble.getLiveRenderState(previous, current, alpha)
-        : marble.getRenderState(interpolateTransform(previous, current, alpha));
-    }
-    return frames;
+    return interpolateMarbles(
+      this.marbles,
+      this.previousMarbleTransforms,
+      this.currentMarbleTransforms,
+      this.liveMarbles,
+      alpha,
+      borrow
+    );
   }
 
   private getInterpolatedEntities(alpha: number, borrow: boolean): MapEntityRenderState[] {
-    // Avoid rebuilding a map on every fixed step. Indices only move when an
-    // obstacle disappears, and only visible frames need the matching pair.
-    let byId: Map<number, Readonly<MapEntityRenderState>> | undefined;
-    const frames = borrow ? this.liveEntities : [];
-    frames.length = this.currentEntities.length;
-    for (let index = 0; index < this.currentEntities.length; index++) {
-      const entity = this.currentEntities[index];
-      let previous: Readonly<MapEntityRenderState> | undefined = this.previousEntities[index];
-      if (previous?.id !== entity.id) {
-        byId ??= new Map(this.previousEntities.map((item) => [item.id, item]));
-        previous = byId.get(entity.id);
-      }
-      if (
-        previous === entity ||
-        !previous ||
-        (previous.x === entity.x && previous.y === entity.y && previous.angle === entity.angle)
-      ) {
-        frames[index] = borrow ? entity : { ...entity };
-        continue;
-      }
-
-      // Keep writable interpolation buffers separate from frozen static
-      // physics snapshots. A breakable obstacle can shift the next index.
-      let frame = borrow ? this.movingEntities[index] : undefined;
-      if (!frame || frame.id !== entity.id || frame.shape !== entity.shape) {
-        frame = { ...entity };
-        if (borrow) this.movingEntities[index] = frame;
-      }
-      interpolateTransform(previous, entity, alpha, frame);
-      frames[index] = frame;
-    }
-    return frames;
+    return interpolateEntities(
+      this.previousEntities,
+      this.currentEntities,
+      this.liveEntities,
+      this.movingEntities,
+      alpha,
+      borrow
+    );
   }
 
   private createMarbleOrders(totalCount: number): number[] {

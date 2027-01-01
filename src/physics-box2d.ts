@@ -26,6 +26,7 @@ export class Box2dPhysics implements IPhysics {
   private Box2D!: Box2DModule;
   private world!: Box2D.b2World;
   private worldDestroyed = false;
+  private lifecycleRevision = 0;
   private preparedDelta?: number;
   private ruleset: SimulationRuleset = CURRENT_SIMULATION_RULESET;
 
@@ -33,7 +34,11 @@ export class Box2dPhysics implements IPhysics {
   // belong to Box2D, but their JS wrappers also need releasing on teardown.
   private borrowed!: Box2D.LeakMitigator;
   private scratch!: Box2D.b2Vec2;
-  private marbleMap: { body: Box2D.b2Body; position: Box2D.b2Vec2 }[] = [];
+  private marbleMap: {
+    body: Box2D.b2Body;
+    fixture: Box2D.b2Fixture;
+    position: Box2D.b2Vec2;
+  }[] = [];
   private marbleCleanupIds: number[] | null = null;
   private marbleCleanupIndex = 0;
   private entities: {
@@ -52,7 +57,10 @@ export class Box2dPhysics implements IPhysics {
   }
 
   async init(): Promise<void> {
-    this.Box2D = await loadBox2D();
+    const revision = this.lifecycleRevision;
+    const box2d = await loadBox2D();
+    if (revision !== this.lifecycleRevision) return;
+    this.Box2D = box2d;
     this.resetWorld();
   }
 
@@ -74,6 +82,7 @@ export class Box2dPhysics implements IPhysics {
       const marble = this.marbleMap[id];
       if (!marble) continue;
       this.world.DestroyBody(marble.body);
+      this.releaseMarbleWrappers(marble);
       delete this.marbleMap[id];
       removed++;
     }
@@ -93,6 +102,19 @@ export class Box2dPhysics implements IPhysics {
     this.marbleCleanupIndex = 0;
   }
 
+  private releaseMarbleWrappers(marble: {
+    body: Box2D.b2Body;
+    fixture: Box2D.b2Fixture;
+    position: Box2D.b2Vec2;
+  }): void {
+    // DestroyBody frees the native body and fixture. Their JS wrappers are
+    // separately cached by Emscripten and must be removed before pointers
+    // can be reused by another world.
+    this.Box2D.LeakMitigator.freeFromCache(marble.position);
+    this.Box2D.LeakMitigator.freeFromCache(marble.fixture);
+    this.Box2D.LeakMitigator.freeFromCache(marble.body);
+  }
+
   resetWorld(): void {
     this.dispose();
     this.borrowed = new this.Box2D.LeakMitigator();
@@ -102,12 +124,14 @@ export class Box2dPhysics implements IPhysics {
   }
 
   dispose(): void {
+    this.lifecycleRevision++;
     this.preparedDelta = undefined;
     const pending = this.stageLoadState?.pendingEntity;
     if (pending) this.Box2D.destroy(pending.fixtureDef);
     this.stageLoadState = null;
     this.marbleCleanupIds = null;
     this.marbleCleanupIndex = 0;
+    for (const marble of this.marbleMap) if (marble) this.releaseMarbleWrappers(marble);
     this.marbleMap = [];
     this.entities = [];
     this.deleteCandidates = [];
@@ -283,15 +307,15 @@ export class Box2dPhysics implements IPhysics {
     this.scratch.Set(x, y);
     bodyDef.set_position(this.scratch);
 
-    const body = this.borrowed.recordLeak(this.world.CreateBody(bodyDef));
+    const body = this.world.CreateBody(bodyDef);
     this.Box2D.destroy(bodyDef);
-    this.borrowed.recordLeak(body.CreateFixture(circleShape, 1 + this.randomSource.next()));
+    const fixture = body.CreateFixture(circleShape, 1 + this.randomSource.next());
     this.Box2D.destroy(circleShape);
     body.SetAwake(false);
     body.SetEnabled(false);
     // GetPosition returns a reference to the body's transform, valid for
     // the life of the body. Avoid wrapping the same pointer on every read.
-    this.marbleMap[id] = { body, position: this.borrowed.recordLeak(body.GetPosition()) };
+    this.marbleMap[id] = { body, fixture, position: body.GetPosition() };
   }
 
   shakeMarble(id: number): void {
@@ -306,6 +330,7 @@ export class Box2dPhysics implements IPhysics {
     const marble = this.marbleMap[id];
     if (marble) {
       this.world.DestroyBody(marble.body);
+      this.releaseMarbleWrappers(marble);
       delete this.marbleMap[id];
     }
   }

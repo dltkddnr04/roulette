@@ -32,6 +32,14 @@ const LIFT_MARGIN = MARBLE_RADIUS + 0.5;
 /** 튕겨 내는 장애물(탄성 1 초과) 표면에서 이 거리 안은 올라갈 수 있다고 본다 */
 const BOUNCE_RANGE = 1.5;
 
+// The eight neighbors are visited in this order. Preserve it when changing
+// propagation because the float32 distances are part of ranking behavior.
+const LEFT = 1;
+const RIGHT = 2;
+const UP = 4;
+const DOWN = 8;
+const NEIGHBOR_EDGES = [LEFT, RIGHT, UP, DOWN, LEFT | UP, RIGHT | UP, LEFT | DOWN, RIGHT | DOWN];
+
 /** Transfer format for an exactly computed progress grid. */
 export type ProgressGrid = {
   cols: number;
@@ -250,10 +258,8 @@ export class ProgressMap {
     return lift;
   }
 
-  // 결승선 아래의 칸부터 역방향으로 최단 거리를 구한다.
-  private propagate(goalY: number, lift: Uint8Array) {
+  private seedGoalDistances(goalY: number, heap: MinHeap): void {
     const { cols, rows, dist } = this;
-    const heap = new MinHeap(cols * 8);
     const goalRow = Math.max(0, Math.min(rows - 1, Math.ceil((goalY - this.minY) / CELL)));
     for (let r = goalRow; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
@@ -263,6 +269,13 @@ export class ProgressMap {
         heap.push(i, 0);
       }
     }
+  }
+
+  // 결승선 아래의 칸부터 역방향으로 최단 거리를 구한다.
+  private propagate(goalY: number, lift: Uint8Array) {
+    const { cols, rows, dist } = this;
+    const heap = new MinHeap(cols * 8);
+    this.seedGoalDistances(goalY, heap);
 
     const D = CELL * Math.SQRT2;
     // 좌, 우, 위, 아래, 좌상, 우상, 좌하, 우하 순서의 인덱스 차이.
@@ -274,11 +287,9 @@ export class ProgressMap {
       if (d > dist[i]) continue;
       const r = (i / cols) | 0;
       const c = i - r * cols;
+      const edges = (c > 0 ? LEFT : 0) | (c < cols - 1 ? RIGHT : 0) | (r > 0 ? UP : 0) | (r < rows - 1 ? DOWN : 0);
       for (let step = 0; step < 8; step++) {
-        if ((step === 0 || step === 4 || step === 6) && c === 0) continue;
-        if ((step === 1 || step === 5 || step === 7) && c === cols - 1) continue;
-        if ((step === 2 || step === 4 || step === 5) && r === 0) continue;
-        if ((step === 3 || step === 6 || step === 7) && r === rows - 1) continue;
+        if ((edges & NEIGHBOR_EDGES[step]) !== NEIGHBOR_EDGES[step]) continue;
         const j = i + offsets[step];
         const cur = dist[j];
         if (cur === BLOCKED) continue;
