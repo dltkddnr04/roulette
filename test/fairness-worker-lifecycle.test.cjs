@@ -38,9 +38,9 @@ function setup(t) {
   const previousIdle = globalThis.requestIdleCallback;
   const previousCancel = globalThis.cancelIdleCallback;
   globalThis.Worker = FakeWorker;
-  globalThis.requestIdleCallback = (fn) => {
+  globalThis.requestIdleCallback = (fn, options) => {
     const id = ++next;
-    scheduled.set(id, fn);
+    scheduled.set(id, { fn, options });
     return id;
   };
   globalThis.cancelIdleCallback = (id) => scheduled.delete(id);
@@ -140,6 +140,7 @@ test('disposal cancels scheduled warmup and ignores late messages', async (t) =>
   await warm;
   const lateMessage = workers[0].onmessage;
   assert.equal(scheduled.size, 1);
+  assert.equal(scheduled.values().next().value.options.timeout, 1000);
   pool.dispose();
   assert.equal(scheduled.size, 0);
   lateMessage({ data: { type: 'ready' } });

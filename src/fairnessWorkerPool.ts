@@ -492,11 +492,12 @@ export class FairnessWorkerPool {
     };
 
     const idle = globalThis as unknown as {
-      requestIdleCallback?: (callback: () => void) => number;
+      requestIdleCallback?: (callback: () => void, options: { timeout: number }) => number;
       cancelIdleCallback?: (id: number) => void;
     };
     if (typeof idle.requestIdleCallback === 'function') {
-      const id = idle.requestIdleCallback(spawn);
+      // A busy animation loop can otherwise defer extra slots indefinitely.
+      const id = idle.requestIdleCallback(spawn, { timeout: 1000 });
       this.cancelScheduledSpawn = () => idle.cancelIdleCallback?.(id);
     } else if (typeof setTimeout === 'function') {
       const id = setTimeout(spawn, FAIRNESS_WORKER_WARMUP_DELAY_MS);
