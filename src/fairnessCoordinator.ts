@@ -62,6 +62,7 @@ import {
   sameStrings,
 } from './fairness/roster';
 import { SearchCache, type SearchCandidate } from './fairness/searchCache';
+import { settleClaim } from './fairness/settlement';
 import { clone } from './fairness/storage/records';
 import { FairnessNotifications, SerialOperations } from './fairness/synchronization';
 import {
@@ -949,6 +950,7 @@ export class FairnessCoordinator {
       const event = this.createPreparedEventFromDraft(getDrawId(), candidate.draft);
       preparedEvent = event;
       await this.appendPreparedEventIfCurrent(context, token, event);
+      this.history.bindWinner(event.drawId, candidate.winnerMarbleIds[context.request.winnerRange.end]);
       return {
         drawId: event.drawId,
         seed,
@@ -987,11 +989,11 @@ export class FairnessCoordinator {
       const draw = this.history.draw(drawId);
       if (!draw || draw.status !== 'prepared') return { confirmed: false, reason: 'Fairness draw is not prepared' };
       if (token !== null && !this.isStartCurrent(token)) {
-        await this.finalizeClaimedReservation(drawId, {
+        await this.finalizeDraw(drawId, () => ({
           ...createBaseEvent('drawCancelled', this.now, this.createId),
           drawId,
           reason: 'Fairness draw was cancelled before confirmation',
-        });
+        }));
         return { confirmed: false, reason: 'Fairness draw was cancelled' };
       }
 
@@ -1001,21 +1003,22 @@ export class FairnessCoordinator {
         expectedWinnerEntryIds,
         expectedWinnerParticipantIds,
         expectedWinnerMarbleIds,
-        this.reservations.claimed.get(drawId)?.verifiedMarble
+        this.history.verifiedMarble(drawId)
       );
       if (reason) {
-        await this.finalizeClaimedReservation(drawId, {
+        await this.finalizeDraw(drawId, () => ({
           ...createBaseEvent('drawFailed', this.now, this.createId),
           drawId,
           reason,
-        });
+        }));
         return { confirmed: false, reason };
       }
-      await this.finalizeClaimedReservation(drawId, {
+      const committed = await this.finalizeDraw(drawId, () => ({
         ...createBaseEvent('drawConfirmed', this.now, this.createId),
         drawId,
         winners,
-      });
+      }));
+      if (!committed) return { confirmed: false, reason: 'Fairness draw is no longer prepared' };
       this.invalidateSearchState();
       return { confirmed: true };
     });
@@ -1027,11 +1030,11 @@ export class FairnessCoordinator {
     await this.mutations.run(async () => {
       const draw = this.history.draw(drawId);
       if (!draw || draw.status !== 'prepared') return;
-      await this.finalizeClaimedReservation(drawId, {
+      await this.finalizeDraw(drawId, () => ({
         ...createBaseEvent('drawCancelled', this.now, this.createId),
         drawId,
         reason,
-      });
+      }));
     });
   }
 
@@ -1070,6 +1073,7 @@ export class FairnessCoordinator {
       );
       await this.mutations.run(async () => {
         await this.appendEventDirect(preparedEvent);
+        this.history.bindWinner(preparedEvent.drawId, undefined);
       });
       return {
         drawId: preparedEvent.drawId,
@@ -1335,169 +1339,83 @@ export class FairnessCoordinator {
     return reservation ? { context, reservation } : null;
   }
 
-  private async cancelClaimedReservationBeforeStart(
+  private async cancelBeforeStart(
     context: FairnessSearchContext,
-    reservation: DurableFairnessReservation,
-    ownership: FairnessDrawOwnership
+    reservation: DurableFairnessReservation
   ): Promise<void> {
-    const preparedEvent = this.createPreparedEventFromDraft(reservation.drawId, reservation.draft);
-    const terminalEvent: FairnessDrawCancelledEvent = {
-      ...createBaseEvent('drawCancelled', this.now, this.createId),
-      drawId: reservation.drawId,
-      reason: 'Fairness draw was cancelled before start',
-    };
-    let finalized = false;
+    const { drawId, reservationId, seed } = reservation;
     try {
-      const finalizeReservation = this.store.finalizeReservation;
-      const recoverClaimedReservation = this.store.recoverClaimedReservation;
-      if (finalizeReservation) {
-        await finalizeReservation.call(
-          this.store,
-          reservation.reservationId,
-          preparedEvent,
-          terminalEvent,
-          getReservationIdentity(reservation)
-        );
-      } else if (recoverClaimedReservation) {
-        await recoverClaimedReservation.call(
-          this.store,
-          reservation.reservationId,
-          preparedEvent,
-          terminalEvent,
-          getReservationIdentity(reservation)
-        );
-      } else {
-        throw new Error('Fairness reservation cancellation is unavailable');
-      }
-      finalized = true;
       await this.mutations.run(async () => {
-        const preparedInstalled = this.history.prepared(terminalEvent.drawId);
-        // A cancellation can observe invalidation after ready -> claimed but
-        // before materialization. Apply the prepared snapshot in that narrow
-        // case; normal cached Start has already installed it and only needs
-        // the terminal event.
-        this.applyAlreadyPersistedEvents(preparedInstalled ? [terminalEvent] : [preparedEvent, terminalEvent]);
+        const prepared =
+          this.reservations.claimed.get(drawId)?.event ?? this.createPreparedEventFromDraft(drawId, reservation.draft);
+        const terminal: FairnessDrawCancelledEvent = {
+          ...createBaseEvent('drawCancelled', this.now, this.createId),
+          drawId,
+          reason: 'Fairness draw was cancelled before start',
+        };
+        const revision = await settleClaim(this.store, getReservationIdentity(reservation), prepared, terminal);
+        this.applyAlreadyPersistedEvents(this.history.prepared(drawId) ? [terminal] : [prepared, terminal], revision);
+      });
+      this.recordDiagnostic('reservation.cancelled-before-start', {
+        generation: context.generation,
+        key: context.key,
+        seed,
+        reservationId,
       });
     } catch (error) {
+      // Leave the durable claim for the next owner's interrupted-draw recovery.
       this.markUnavailable(error);
-      throw error;
     } finally {
-      // This operation owns the claim even when the terminal transaction
-      // fails. Keep the durable claimed record for later crash recovery, but
-      // never leave this tab's lock or in-memory ownership stuck forever.
-      this.reservations.claimed.delete(reservation.drawId);
-      await this.releaseFairnessDrawOwnership(ownership, 'cancel-before-start', {
-        drawId: reservation.drawId,
-        reservationId: reservation.reservationId,
-        finalized,
-      });
+      this.reservations.claimed.delete(drawId);
     }
-    this.recordDiagnostic('reservation.cancelled-before-start', {
-      generation: context.generation,
-      key: context.key,
-      seed: reservation.seed,
-      reservationId: reservation.reservationId,
-    });
   }
 
   private claimCachedPreparedDraw(
-    cachedReservation: { context: FairnessSearchContext; reservation: DurableFairnessReservation },
+    { context, reservation }: { context: FairnessSearchContext; reservation: DurableFairnessReservation },
     token: number,
     includeEvent: boolean
   ): Promise<FairnessPreparedDraw> {
-    const { context, reservation } = cachedReservation;
-    const claimReservation = this.store.claimReservation;
-    if (!claimReservation) {
-      return Promise.resolve(this.claimDurableReservation(context, reservation, token, includeEvent));
-    }
-
+    const claim = this.store.claimReservation;
+    if (!claim) return Promise.resolve(this.claimDurableReservation(context, reservation, token, includeEvent));
+    const { generation, key } = context;
+    const { reservationId, seed } = reservation;
+    const details = { generation, key, reservationId, seed };
     return this.durable.run(async () => {
-      this.search.assertCurrent(context.generation);
+      this.search.assertCurrent(generation);
       this.assertCurrent(token);
       if (this.reservations.ownsDraw) throw new FairnessStateBusyError();
-      const ownership = await this.acquireFairnessDrawOwnership('start', {
-        key: context.key,
-        generation: context.generation,
-        seed: reservation.seed,
-        reservationId: reservation.reservationId,
-      });
+      const ownership = await this.acquireFairnessDrawOwnership('start', details);
       if (!ownership) throw new FairnessCancelledError();
 
-      // The cache belongs to this tab, while the event log is shared by every
-      // tab. Re-check the durable history while the draw lock is held, before
-      // changing ready -> claimed. A stale tab must cancel and refresh rather
-      // than claiming a reservation prepared from an older projection.
+      // The lock belongs to this operation until it is handed to a complete,
+      // live draw. Every earlier exit releases it, even if cleanup fails.
+      let transferred = false;
+      let phase = 'freshness-failed';
       try {
         if (await this.refreshDurableHistoryIfStale()) throw new FairnessStaleStateError();
         await this.recoverClaimedReservationsWhileOwned(ownership);
         if (this.foreignActiveDraw) throw new FairnessStateBusyError();
-        this.search.assertCurrent(context.generation);
+        this.search.assertCurrent(generation);
         this.assertCurrent(token);
+        phase = 'claim-failed';
+        const status = await claim.call(this.store, reservationId, getReservationIdentity(reservation));
+        this.reservations.remove(reservationId);
+        if (status !== 'claimed') {
+          phase = 'claim-conflict';
+          this.recordDiagnostic('reservation.claim-conflict', { ...details, status });
+          throw new FairnessCancelledError();
+        }
+        phase = 'cancel-before-start';
+        this.notifications.publish();
+        const prepared = this.claimDurableReservation(context, reservation, token, includeEvent, ownership);
+        transferred = true;
+        return prepared;
       } catch (error) {
-        await this.releaseFairnessDrawOwnership(
-          ownership,
-          error instanceof FairnessStaleStateError ? 'stale-state' : 'freshness-failed',
-          {
-            key: context.key,
-            generation: context.generation,
-            reservationId: reservation.reservationId,
-          }
-        );
+        if (phase === 'cancel-before-start') await this.cancelBeforeStart(context, reservation);
+        else if (phase === 'claim-failed' && !isCancellationError(error)) this.markUnavailable(error);
         throw error;
-      }
-
-      let status: Awaited<ReturnType<NonNullable<typeof claimReservation>>>;
-      try {
-        status = await claimReservation.call(
-          this.store,
-          reservation.reservationId,
-          getReservationIdentity(reservation)
-        );
-      } catch (error) {
-        await this.releaseFairnessDrawOwnership(ownership, 'claim-failed', {
-          key: context.key,
-          generation: context.generation,
-          reservationId: reservation.reservationId,
-        });
-        if (isCancellationError(error)) throw error;
-        this.markUnavailable(error);
-        throw error;
-      }
-
-      if (status !== 'claimed') {
-        await this.releaseFairnessDrawOwnership(ownership, 'claim-conflict', {
-          generation: context.generation,
-          key: context.key,
-          seed: reservation.seed,
-          reservationId: reservation.reservationId,
-          status,
-        });
-        this.reservations.remove(reservation.reservationId);
-        this.recordDiagnostic('reservation.claim-conflict', {
-          generation: context.generation,
-          key: context.key,
-          seed: reservation.seed,
-          reservationId: reservation.reservationId,
-          status,
-        });
-        throw new FairnessCancelledError();
-      }
-      this.reservations.remove(reservation.reservationId);
-      // Publish the private ready -> claimed transition immediately. Peers
-      // must stop treating this reservation as reusable while the active draw
-      // continues to hold the long-lived origin lock.
-      this.notifications.publish();
-      try {
-        this.search.assertCurrent(context.generation);
-        this.assertCurrent(token);
-        return this.claimDurableReservation(context, reservation, token, includeEvent, ownership);
-      } catch (error) {
-        // The claim is already durable. Whether invalidation or a
-        // materialization error caused the failure, this operation is the
-        // owner and must terminalize the pre-start draw before releasing the
-        // origin lock; otherwise a claimed record can linger until reload.
-        await this.cancelClaimedReservationBeforeStart(context, reservation, ownership).catch(() => undefined);
-        throw error;
+      } finally {
+        if (!transferred) await this.releaseFairnessDrawOwnership(ownership, phase, details);
       }
     });
   }
@@ -1633,13 +1551,12 @@ export class FairnessCoordinator {
     // as the in-memory history record and only clone the public return value;
     // this removes a second full snapshot copy from the prepared Start path.
     this.history.claim(event);
+    this.history.bindWinner(event.drawId, reservation.winnerMarbleIds[context.request.winnerRange.end]);
     this.reservations.remove(reservation.reservationId);
     this.reservations.claimed.set(event.drawId, {
       reservationId: reservation.reservationId,
       identity: getReservationIdentity(reservation),
       event,
-      persisted: false,
-      verifiedMarble: reservation.winnerMarbleIds[context.request.winnerRange.end],
       ...(ownership ? { ownership } : {}),
     });
     this.recordDiagnostic('reservation.claim', {
@@ -1660,101 +1577,41 @@ export class FairnessCoordinator {
     };
   }
 
-  private async finalizeClaimedReservation(
-    drawId: string,
-    terminalEvent: FairnessReservationTerminalEvent
-  ): Promise<void> {
-    const claimed = this.reservations.claimed.get(drawId);
-    if (!claimed) {
-      await this.finalizeUnclaimedDraw(drawId, terminalEvent);
-      return;
-    }
-
-    const finalizeReservation = this.store.finalizeReservation;
-    if (finalizeReservation) {
-      this.recordDiagnostic('draw.finalize.start', {
-        drawId,
-        reservationId: claimed.reservationId,
-      });
-      try {
-        await finalizeReservation.call(
-          this.store,
-          claimed.reservationId,
-          claimed.event,
-          terminalEvent,
-          claimed.identity
-        );
-      } catch (error) {
-        // The transaction is all-or-nothing. If it failed, the durable
-        // claimed record remains available for a later interrupted recovery,
-        // but this document must not retain a lock that can block the origin
-        // forever.
-        this.reservations.claimed.delete(drawId);
-        await this.releaseFairnessDrawOwnership(claimed.ownership, 'finalize-failed', {
-          drawId,
-          reservationId: claimed.reservationId,
-        });
-        this.markUnavailable(error);
-        throw error;
-      }
-      try {
-        this.applyAlreadyPersistedEvents([terminalEvent]);
-      } finally {
-        claimed.persisted = true;
-        this.reservations.claimed.delete(drawId);
-        await this.releaseFairnessDrawOwnership(claimed.ownership, 'finalize', {
-          drawId,
-          reservationId: claimed.reservationId,
-        });
-      }
-      this.recordDiagnostic('draw.finalize.ready', {
-        drawId,
-        reservationId: claimed.reservationId,
-      });
-      return;
-    }
-
-    let finalized = false;
+  /** The matching terminal transaction is the only commit point for a claim. */
+  private async finalizeDraw(drawId: string, terminal: () => FairnessReservationTerminalEvent): Promise<boolean> {
+    const claim = this.reservations.claimed.get(drawId);
+    if (!claim) return this.finalizeUnclaimedDraw(drawId, terminal());
+    const details = { drawId, reservationId: claim.reservationId };
+    let committed = false;
+    this.recordDiagnostic('draw.finalize.start', details);
     try {
-      if (!claimed.persisted) {
-        await this.store.append(claimed.event, this.directory.activeId);
-        claimed.persisted = true;
-      }
-      await this.appendEventDirect(terminalEvent);
-      await this.store.removeReservation?.(claimed.reservationId);
-      finalized = true;
+      const event = terminal();
+      const revision = await settleClaim(this.store, claim.identity, claim.event, event);
+      this.applyAlreadyPersistedEvents([event], revision);
+      committed = true;
+      this.recordDiagnostic('draw.finalize.ready', details);
+      return true;
     } catch (error) {
       this.markUnavailable(error);
       throw error;
     } finally {
-      // The fallback is retained for injected/legacy stores. Release local
-      // ownership after any attempted terminalization so a storage failure
-      // cannot strand this document's origin lock.
       this.reservations.claimed.delete(drawId);
-      await this.releaseFairnessDrawOwnership(claimed.ownership, finalized ? 'finalize' : 'finalize-failed', {
-        drawId,
-        reservationId: claimed.reservationId,
-        finalized,
-      });
+      await this.releaseFairnessDrawOwnership(claim.ownership, committed ? 'finalize' : 'finalize-failed', details);
     }
   }
 
-  /**
-   * A terminal callback can arrive after another document has finalized the
-   * same prepared draw. Re-check the durable history while holding the origin
-   * lock before appending a non-reservation terminal event, rather than
-   * trusting this document's possibly stale projection.
-   */
-  private async finalizeUnclaimedDraw(drawId: string, terminalEvent: FairnessReservationTerminalEvent): Promise<void> {
+  private async finalizeUnclaimedDraw(drawId: string, terminal: FairnessReservationTerminalEvent): Promise<boolean> {
+    const prepared = this.history.prepared(drawId);
+    if (!prepared) return false;
     const ownership = await this.acquireFairnessDrawOwnership('draw-finalize', { drawId });
     if (!ownership) throw new FairnessStateBusyError();
     try {
       this.recordDiagnostic('draw.finalize.start', { drawId });
       await this.refreshDurableHistoryIfStale();
-      const draw = this.history.draw(drawId);
-      if (!draw || draw.status !== 'prepared') return;
-      await this.appendEventDirect(terminalEvent);
+      if (!this.history.canSettle(drawId, prepared)) return false;
+      await this.appendEventDirect(terminal);
       this.recordDiagnostic('draw.finalize.ready', { drawId });
+      return true;
     } finally {
       await this.releaseFairnessDrawOwnership(ownership, 'finalize', { drawId });
     }
@@ -1768,11 +1625,11 @@ export class FairnessCoordinator {
     if (!this.available) return;
     await this.mutations.run(async () => {
       if (this.reservations.claimed.has(drawId)) {
-        await this.finalizeClaimedReservation(drawId, {
+        await this.finalizeDraw(drawId, () => ({
           ...createBaseEvent('drawFailed', this.now, this.createId),
           drawId,
           reason,
-        });
+        }));
         return;
       }
       await this.recordStandaloneFailedDraw(drawId, reason, preparedEvent);
@@ -1793,13 +1650,15 @@ export class FairnessCoordinator {
     if (!ownership) throw new FairnessStateBusyError();
     try {
       await this.refreshDurableHistoryIfStale();
-      let draw = this.history.draw(drawId);
-      if (!draw && preparedEvent) {
-        await this.appendEventDirect(preparedEvent);
-        draw = this.history.draw(drawId);
-      }
+      const draw = this.history.draw(drawId);
       if (draw && draw.status !== 'prepared') return;
-      await this.appendEventDirect({ ...createBaseEvent('drawFailed', this.now, this.createId), drawId, reason });
+      if (!draw && !preparedEvent) return;
+      const failed: FairnessReservationTerminalEvent = {
+        ...createBaseEvent('drawFailed', this.now, this.createId),
+        drawId,
+        reason,
+      };
+      await this.appendEventsDirect(!draw && preparedEvent ? [preparedEvent, failed] : [failed]);
     } finally {
       await this.releaseFairnessDrawOwnership(ownership, 'failure', { drawId });
     }

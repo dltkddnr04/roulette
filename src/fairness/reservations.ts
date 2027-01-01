@@ -24,8 +24,6 @@ export type ClaimedFairnessReservation = {
   reservationId: string;
   identity: FairnessReservationIdentity;
   event: FairnessDrawPreparedEvent;
-  persisted: boolean;
-  verifiedMarble?: number;
   ownership?: FairnessDrawOwnership;
 };
 

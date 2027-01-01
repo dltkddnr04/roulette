@@ -1,5 +1,6 @@
 import type { FairnessDrawPreparedEvent, FairnessEvent, FairnessProjectedDraw, FairnessProjection } from './model';
 import { IndexedFairnessProjection } from './projection';
+import { matchesPreparation } from './settlement';
 import type { FairnessEventStore, FairnessHistoryStamp } from './storage/types';
 
 export type HistorySnapshot = { events: FairnessEvent[]; historyStamp: FairnessHistoryStamp | null };
@@ -34,6 +35,9 @@ export class FairnessJournal {
   private log: FairnessEvent[] = [];
   private stamp: FairnessHistoryStamp | null = null;
   private readonly eventIds = new Set<string>();
+  // Only live, local callbacks need this fence. Do not retain another copy
+  // of the roster. A refresh can replace a prepared draw under the same ID.
+  private readonly pending = new Map<string, number | 'unconstrained' | 'replaced'>();
   private readonly aliases = new Map<string, string>();
   private view = new IndexedFairnessProjection([], { reusePreparedSnapshotArrays: true });
   private revision = 0;
@@ -62,7 +66,21 @@ export class FairnessJournal {
     return draw !== undefined && draw.status !== 'prepared';
   }
 
+  bindWinner(drawId: string, marbleId: number | undefined): void {
+    this.pending.set(drawId, marbleId ?? 'unconstrained');
+  }
+
+  verifiedMarble(drawId: string): number | undefined {
+    const local = this.pending.get(drawId);
+    return typeof local === 'number' ? local : undefined;
+  }
+
+  canSettle(drawId: string, expected: FairnessProjectedDraw | undefined): boolean {
+    return this.pending.get(drawId) !== 'replaced' && matchesPreparation(expected, this.prepared(drawId));
+  }
+
   private index(event: FairnessEvent) {
+    if ('drawId' in event && event.type !== 'drawPrepared') this.pending.delete(event.drawId);
     this.eventIds.add(event.eventId);
     if (event.type === 'participantRenamed' && event.rawInput !== undefined)
       this.aliases.set(event.participantId, event.rawInput);
@@ -73,6 +91,11 @@ export class FairnessJournal {
     // copies on demand. Do not keep a second deep copy of every large roster.
     const view = new IndexedFairnessProjection(snapshot.events, { reusePreparedSnapshotArrays: true });
     this.log = snapshot.events.slice();
+    for (const id of this.pending.keys()) {
+      const current = view.draw(id);
+      if (current?.status !== 'prepared') this.pending.delete(id);
+      else if (!matchesPreparation(this.prepared(id), current)) this.pending.set(id, 'replaced');
+    }
     this.view = view;
     this.stamp = snapshot.historyStamp;
     this.eventIds.clear();
