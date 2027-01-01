@@ -23,7 +23,7 @@ async function build(shouldDisableCache = false) {
   const bundles = bundleGraph.getBundles();
   // Keep the browser graph independent of all provider and credential code.
   // Check the dependency graph before minification can hide an accidental import.
-  const serverRoot = resolve('src/broadcast/server') + sep;
+  const serverRoots = ['src/server', 'src/room/server', 'src/broadcast/server'].map((dir) => resolve(dir) + sep);
   const experiments = resolve('experiments') + sep;
   const serverFiles = new Set([
     resolve('src/cloudflare.ts'),
@@ -34,7 +34,7 @@ async function build(shouldDisableCache = false) {
     bundle.traverseAssets((asset) => {
       if (asset.filePath.startsWith(experiments))
         throw new Error(`Experiment in browser build: ${relative(process.cwd(), asset.filePath)}`);
-      if (asset.filePath.startsWith(serverRoot) || serverFiles.has(asset.filePath))
+      if (serverRoots.some((dir) => asset.filePath.startsWith(dir)) || serverFiles.has(asset.filePath))
         throw new Error(`Server module in browser build: ${relative(process.cwd(), asset.filePath)}`);
     });
   }

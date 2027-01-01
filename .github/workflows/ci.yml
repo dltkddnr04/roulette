@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  verify:
+    name: Verify with Node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ["22.19.0", "26.x"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: true
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run check
+      - name: Test Workers, Durable Objects and simulated providers
+        run: pnpm run test:worker
+      - name: Record complexity and workload measurements
+        if: matrix.node == '26.x'
+        run: |
+          pnpm run complexity
+          pnpm run benchmark:fairness
+          pnpm run benchmark:room
+      - name: Install browser engines
+        if: matrix.node == '26.x'
+        run: pnpm exec playwright install --with-deps chromium webkit
+      - name: Build and exercise the app against local workerd
+        if: matrix.node == '26.x'
+        run: pnpm run test:browser
+      - name: Check the Worker and assets without deploying
+        if: matrix.node == '26.x'
+        run: pnpm run check:bundle
+      - name: Save browser failure evidence
+        if: failure() && matrix.node == '26.x'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-failures
+          path: .wrangler/test-results/
+          if-no-files-found: ignore
+          retention-days: 5
