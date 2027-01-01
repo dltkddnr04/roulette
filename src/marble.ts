@@ -61,8 +61,8 @@ export class Marble {
     physics.createMarble(order, spawnPosition.x, spawnPosition.y);
   }
 
-  getSimulationPosition(target?: Transform): Transform {
-    return this.requirePosition(target);
+  getSimulationPosition(target?: Transform, readAngle = true): Transform {
+    return this.requirePosition(target, readAngle);
   }
 
   getRenderState(position: Transform): MarbleRenderState {
@@ -99,8 +99,8 @@ export class Marble {
     };
   }
 
-  private requirePosition(target?: Transform): Transform {
-    const position = this.physics.getMarblePosition(this.id, target);
+  private requirePosition(target?: Transform, readAngle = true): Transform {
+    const position = this.physics.getMarblePosition(this.id, target, readAngle);
     if (!position) {
       throw new Error(`Marble ${this.id} has no physics body`);
     }

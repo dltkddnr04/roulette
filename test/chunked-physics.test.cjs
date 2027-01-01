@@ -879,3 +879,46 @@ test('synchronous frame reuse matches independent snapshots and never changes a 
     }
   });
 });
+
+test('headless ticks skip rotation reads and restore the last published angle before solver lookahead', async () => {
+  await withNodeBox2d(async () => {
+    const engine = new Box2dPhysics(createSeededRandom('rotate'));
+    const race = new RaceSimulation(engine, 'rotate');
+    await race.init();
+    try {
+      race.loadStage(chunkedEquivalenceStage());
+      race.replaceMarbles([{ name: 'A', weight: 1, count: 1 }], 1, [{ x: 10, y: 1 }]);
+      race.start();
+      const body = engine.marbleMap[0].body;
+      body.SetAngularVelocity(3);
+      const angle = body.GetAngle.bind(body);
+      let reads = 0;
+      body.GetAngle = () => {
+        reads++;
+        return angle();
+      };
+      const quiet = {
+        onImpact() {},
+        onFinish() {},
+        afterStep: () => 1,
+        onStepComplete() {},
+        captureRenderState: false,
+      };
+      race.advanceExactSteps(8, quiet);
+      assert.ok(angle() > 0);
+      assert.equal(reads, 0);
+      race.resetInterpolationSnapshots();
+      assert.equal(race.getRenderStates(1).marbles[0].position.angle, angle());
+      race.advanceExactSteps(8, quiet);
+      const published = angle();
+      race.prepareNextStep();
+      assert.notEqual(angle(), published);
+      race.resetInterpolationSnapshots();
+      assert.equal(race.getRenderStates(1).marbles[0].position.angle, published);
+      race.advanceExactSteps(1, { ...quiet, captureRenderState: true });
+      assert.equal(race.getRenderStates(1).marbles[0].position.angle, angle());
+    } finally {
+      race.dispose();
+    }
+  });
+});

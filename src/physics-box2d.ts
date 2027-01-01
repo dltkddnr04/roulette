@@ -329,14 +329,14 @@ export class Box2dPhysics implements IPhysics {
     }
   }
 
-  getMarblePosition(id: number, target?: Transform): Transform | undefined {
+  getMarblePosition(id: number, target?: Transform, readAngle = true): Transform | undefined {
     const marble = this.marbleMap[id];
     if (!marble) return undefined;
 
     const out = target ?? { x: 0, y: 0, angle: 0 };
     out.x = marble.position.x;
     out.y = marble.position.y;
-    out.angle = marble.body.GetAngle();
+    out.angle = readAngle ? marble.body.GetAngle() : 0;
     return out;
   }
 

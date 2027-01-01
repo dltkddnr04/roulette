@@ -29,8 +29,9 @@ export interface IPhysics {
 
   removeMarble(id: number): void;
 
-  /** A fresh position unless the caller supplies its own scratch transform. */
-  getMarblePosition(id: number, target?: Transform): Transform | undefined;
+  /** A fresh transform unless a scratch buffer is supplied. Center-only
+   * physics consumers can opt out of reading rotation (angle is then zero). */
+  getMarblePosition(id: number, target?: Transform, readAngle?: boolean): Transform | undefined;
 
   /** A transform snapshot that remains valid after later physics steps. */
   getEntityRenderStates(): readonly Readonly<MapEntityRenderState>[];

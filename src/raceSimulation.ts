@@ -133,6 +133,7 @@ export class RaceSimulation {
   // Marble IDs are the dense, shuffled spawn indices. A single position
   // sample per step serves ranking, skills, finish checks and interpolation.
   private readonly stepPositions: Transform[] = [];
+  private sampledRotation = true;
   private readonly liveMarbles: MarbleRenderState[] = [];
   private readonly liveEntities: MapEntityRenderState[] = [];
   private readonly movingEntities: MapEntityRenderState[] = [];
@@ -396,7 +397,11 @@ export class RaceSimulation {
 
   /** Do only the fixed solver work. Time, snapshots, skills and events wait for advance(). */
   prepareNextStep(): void {
-    if (this.marbles.length > 0) this.physics.prepareStep?.(FIXED_PHYSICS_INTERVAL / 1000);
+    if (!this.marbles.length || !this.physics.prepareStep) return;
+    // A guest may move directly from catch-up to predictive stepping. Save
+    // the last committed pose before advancing the only native world.
+    if (!this.sampledRotation) this.resetInterpolationSnapshots();
+    this.physics.prepareStep(FIXED_PHYSICS_INTERVAL / 1000);
   }
 
   advance(frameDelta: number, speed: number, fastForwardSpeed: number, callbacks: SimulationStepCallbacks): number {
@@ -474,7 +479,7 @@ export class RaceSimulation {
     if (captureRenderState) this.capturePreviousTransforms();
     this.physics.step(FIXED_PHYSICS_INTERVAL / 1000);
     this.physicsTick++;
-    this.samplePositions();
+    this.samplePositions(captureRenderState);
     if (this.marbles.length > 1) this.sortByHeight();
     if (captureRenderState) {
       this.currentEntities = this.physics.getEntityRenderStates();
@@ -544,9 +549,10 @@ export class RaceSimulation {
     this.previousEntities = this.currentEntities;
   }
 
-  private samplePositions(): void {
+  private samplePositions(readAngle = true): void {
+    this.sampledRotation = readAngle;
     for (const marble of this.marbles) {
-      this.stepPositions[marble.id] = marble.getSimulationPosition(this.stepPositions[marble.id]);
+      this.stepPositions[marble.id] = marble.getSimulationPosition(this.stepPositions[marble.id], readAngle);
     }
   }
 
