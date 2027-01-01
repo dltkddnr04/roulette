@@ -1,5 +1,5 @@
 import type { FairnessDrawEntrySnapshot, FairnessDrawPreparedEvent, FairnessMemberSnapshot } from './model';
-import { sameStrings } from './roster';
+import { sameRosterEntry, sameStrings } from './roster';
 
 type Roster = Pick<FairnessDrawPreparedEvent, 'members' | 'entries' | 'rawParticipantInputs'>;
 
@@ -28,15 +28,7 @@ function member(before: FairnessMemberSnapshot, next: FairnessMemberSnapshot) {
 }
 
 function entry(before: FairnessDrawEntrySnapshot, next: FairnessDrawEntrySnapshot) {
-  if (
-    before.entryId !== next.entryId ||
-    before.weight !== next.weight ||
-    before.count !== next.count ||
-    before.displayName !== next.displayName ||
-    before.rawInput !== next.rawInput ||
-    !sameStrings(before.memberIds, next.memberIds)
-  )
-    return next;
+  if (!sameRosterEntry(before, next)) return next;
   // The team usually stays the same while the physical permutation changes.
   if (before.marbleIds.length === next.marbleIds.length && before.marbleIds.every((id, i) => id === next.marbleIds[i]))
     return before;

@@ -4,7 +4,7 @@ import type { FairnessSearchContext } from './context';
 import type { PreparedDrawDraft } from './draw';
 import { consumeFinishOrder, type SearchResult } from './eligibility';
 import type { FairnessJournal } from './journal';
-import { sameStrings } from './roster';
+import { sameRosterEntry, sameStrings } from './roster';
 
 // Call only after the v2 shape and the exact policy key have been checked.
 // This validates the persisted snapshot against the physical permutation,
@@ -36,15 +36,7 @@ export function reservationMatchesDraw(
   for (let i = 0; i < syncedInputs.length; i++) {
     const row = syncedInputs[i];
     const entry = draft.entries[i];
-    if (
-      entry.entryId !== row.entryId ||
-      entry.rawInput !== row.rawInput ||
-      entry.displayName !== row.displayName ||
-      entry.weight !== row.weight ||
-      entry.count !== row.count ||
-      !sameStrings(entry.memberIds, row.memberIds)
-    )
-      return false;
+    if (!sameRosterEntry(entry, row)) return false;
     for (const id of row.memberIds) included.add(id);
     for (const marble of entry.marbleIds) {
       if (marble !== order.pop()) return false;

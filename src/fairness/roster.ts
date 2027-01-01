@@ -1,16 +1,21 @@
 import type { FairnessEvent, FairnessProjection } from '../fairness';
 import { parseName } from '../utils/utils';
 import { createBaseEvent } from './events';
-import { FAIRNESS_MAX_INPUT_LENGTH, FAIRNESS_MAX_NAME_LENGTH } from './model';
+import { FAIRNESS_MAX_INPUT_LENGTH, FAIRNESS_MAX_NAME_LENGTH, type FairnessDrawEntrySnapshot } from './model';
 
-export type SyncedEntry = Readonly<{
-  entryId: string;
-  memberIds: readonly string[];
-  rawInput: string;
-  displayName: string;
-  weight: number;
-  count: number;
-}>;
+// A synced entry is the part of a draw that is independent of its seed.
+export type SyncedEntry = Omit<FairnessDrawEntrySnapshot, 'marbleIds'>;
+
+export function sameRosterEntry(left: SyncedEntry, right: SyncedEntry): boolean {
+  return (
+    left.entryId === right.entryId &&
+    left.weight === right.weight &&
+    left.count === right.count &&
+    left.displayName === right.displayName &&
+    left.rawInput === right.rawInput &&
+    sameStrings(left.memberIds, right.memberIds)
+  );
+}
 
 export function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
