@@ -1098,13 +1098,15 @@ export class FairnessCoordinator {
         this.foreignActiveDraw = review.blocked;
         this.reservations.reconcile(review);
         if (review.interrupted.length) await this.tryRecoverAtStartup(review.interrupted.length);
+        // The selected profile and journal must be initialized together. A
+        // failed first read must never enable writes against the fallback ID.
+        this.loaded = true;
         this.available = true;
         this.error = null;
       } catch (error) {
         this.markUnavailable(error);
         throw error;
       } finally {
-        this.loaded = true;
         this.loadingPromise = null;
       }
     })();

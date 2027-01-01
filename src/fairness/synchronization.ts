@@ -104,7 +104,12 @@ export class FairnessNotifications {
         // Fallback for a channel that closed while a write was pending.
       }
     }
-    if (!this.closed) writeLocalStorage(STORAGE_KEY, this.storageNonce());
+    if (this.closed) return;
+    try {
+      writeLocalStorage(STORAGE_KEY, this.storageNonce());
+    } catch {
+      // A failed nonce source cannot roll back the committed write either.
+    }
   }
 
   async close(): Promise<void> {

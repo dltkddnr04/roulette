@@ -108,3 +108,60 @@ for (const terminal of ['confirm', 'cancel']) {
     assert.equal(history.events.at(-1).type, terminal === 'confirm' ? 'drawConfirmed' : 'drawCancelled');
   });
 }
+
+test('retrying a failed first read initializes the real profile before any roster write', async (t) => {
+  const store = new InMemoryFairnessStore();
+  await store.saveProfile({ id: 'only', name: 'Only', createdAt: 1, updatedAt: 1 });
+  const profiles = store.loadProfiles.bind(store);
+  let fail = true;
+  store.loadProfiles = async () => {
+    if (fail) {
+      fail = false;
+      throw new Error('transient read failure');
+    }
+    // A migrated store can contain no profile matching this document's default.
+    return (await profiles()).filter((row) => row.id === 'only');
+  };
+  const owner = new FairnessCoordinator({ store });
+  t.after(() => owner.dispose());
+  owner.setCurrentParticipantInputs(request.participantInputs);
+  assert.equal((await owner.getState()).available, false);
+  await owner.setEnabled(true);
+  const state = await owner.getState();
+  assert.equal(state.activeProfileId, 'only');
+  assert.deepEqual(
+    (await store.load('only')).filter((event) => event.type === 'participantDiscovered').map((e) => e.displayName),
+    ['Alice', 'Bob']
+  );
+  assert.deepEqual(await store.load('default'), []);
+});
+
+test('failed profile reads stay unavailable even after a second attempt to enable Fair', async (t) => {
+  const store = new InMemoryFairnessStore();
+  store.loadProfiles = async () => {
+    throw new Error('cannot read profiles');
+  };
+  const owner = new FairnessCoordinator({ store });
+  t.after(() => owner.dispose());
+  owner.setCurrentParticipantInputs(request.participantInputs);
+  assert.equal((await owner.getState()).available, false);
+  await assert.rejects(owner.setEnabled(true), /cannot read profiles/);
+  assert.deepEqual(await store.load('default'), []);
+});
+
+test('a broken notification fallback cannot turn a committed write into a failed operation', async (t) => {
+  let sequence = 0;
+  const { owner, store } = await fixture(t, {
+    createId(prefix) {
+      if (prefix === 'state') throw new Error('notification error');
+      return `${prefix}-${++sequence}`;
+    },
+  });
+  const state = await owner.getState();
+  assert.equal(state.enabled, true);
+  assert.equal(state.error, null);
+  assert.deepEqual(
+    (await store.load('default')).filter((e) => e.type === 'participantDiscovered').map((e) => e.displayName),
+    ['Alice', 'Bob']
+  );
+});
