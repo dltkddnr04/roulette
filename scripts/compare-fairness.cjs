@@ -2,6 +2,7 @@
 // Usage: node scripts/compare-fairness.cjs --root /path/to/baseline
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { IDBFactory, IDBKeyRange } = require('fake-indexeddb');
 const { loadTypeScriptModule: load } = require('../test/load-typescript.cjs');
 
 const at = process.argv.indexOf('--root');
@@ -238,8 +239,87 @@ async function runScenario(version, caseNumber, parallel) {
   }
 }
 
+// Both snapshots of the application open the same v3 database. This
+// exercises a rolling upgrade and a rollback, including a crashed owner.
+async function compareStoredHistory(writer, reader, interrupted) {
+  globalThis.indexedDB = new IDBFactory();
+  globalThis.IDBKeyRange = IDBKeyRange;
+  let nonce = 0;
+  let simulations = 0;
+  const request = {
+    stage: load(path.join(roots[1], 'src/data/maps.ts')).stages[0],
+    mapIndex: 0,
+    participantInputs: ['A', 'B+C*2', 'D'],
+    winnerRange: { start: 1, end: 1 },
+    skillsEnabled: false,
+    currentSeed: 'before-reload',
+  };
+  const options = {
+    now: () => ++nonce,
+    createId: (prefix) => `${prefix}-${++nonce}`,
+    createCandidateSeed: () => `candidate-${++nonce}`,
+    headlessRunner: async ({ seed, totalCount }) => {
+      simulations++;
+      return physicalOrder(`finish:${seed}`, totalCount).slice(0, 2);
+    },
+  };
+  const source = new writer.store.IndexedDbFairnessStore();
+  const target = new reader.store.IndexedDbFairnessStore();
+  const owner = new writer.coordinator.FairnessCoordinator({ ...options, store: source });
+  const peer = new reader.coordinator.FairnessCoordinator({ ...options, store: target });
+  try {
+    owner.setCurrentParticipantInputs(request.participantInputs);
+    await owner.setEnabled(true);
+    await owner.setParticipantExcluded((await owner.getState()).participants[0].id, true);
+    const plan = await owner.precompute(request);
+    const [record] = await source.loadReservations();
+    assert.equal(plan.reservationId, record.reservationId);
+    assert.ok(record.winnerMarbleIds.length >= 2);
+    const beforeReload = simulations;
+    if (interrupted) assert.equal(await source.claimReservation(record.reservationId, record), 'claimed');
+    peer.setCurrentParticipantInputs(request.participantInputs);
+    await peer.setEnabled(true);
+    if (!interrupted) {
+      const draw = await peer.prepareDraw(request, peer.beginStart());
+      assert.equal(draw.seed, plan.seed);
+      assert.equal(draw.reservationId, record.reservationId);
+      assert.deepEqual(draw.expectedWinnerMarbleIds, [record.winnerMarbleIds[1]]);
+      assert.ok((await peer.confirmDraw(draw.drawId, draw.expectedWinnerMarbleIds, draw.operationToken)).confirmed);
+    }
+    assert.equal(simulations, beforeReload);
+    assert.deepEqual(await target.loadReservations(), []);
+    const events = await source.load();
+    assert.equal(events.at(-1).type, interrupted ? 'drawCancelled' : 'drawConfirmed');
+    assert.deepEqual(events, await target.load());
+    assert.deepEqual(await source.loadHistoryStamp(), await target.loadHistoryStamp());
+    assert.deepEqual(writer.fair.projectFairnessEvents(events), reader.fair.projectFairnessEvents(events));
+    await source.appendMany(
+      Array.from({ length: 257 }, (_, i) => ({
+        version: 2,
+        type: 'epochStarted',
+        epochId: `epoch-new-${i}`,
+        eventId: `event-new-${i}`,
+        timestamp: ++nonce,
+      })),
+      'other'
+    );
+    assert.deepEqual(await target.load('other'), await source.load('other'));
+    assert.deepEqual(await target.load(), events);
+  } finally {
+    await owner.dispose?.();
+    await peer.dispose?.();
+    source.close?.();
+    target.close?.();
+  }
+}
+
 async function main() {
   comparePolicies();
+  for (const interrupted of [false, true]) {
+    await compareStoredHistory(versions[0], versions[1], interrupted);
+    await compareStoredHistory(versions[1], versions[0], interrupted);
+  }
+  console.log('Matched IndexedDB history, claims, interruption recovery and prepared seeds in both directions.');
   let correctedFastPaths = 0;
   for (let n = 0; n < 16; n++) {
     const serial = [];
