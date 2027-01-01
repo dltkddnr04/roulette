@@ -8,6 +8,12 @@ import { createMarbleOrder } from './utils/utils';
 
 export const DEFAULT_HEADLESS_STEP_LIMIT = 30000;
 
+// One historical advance is 80 ms at unit speed. Rank selection and the
+// step limit always observe full groups of eight 10 ms physics ticks.
+const TICKS_PER_ADVANCE = 8;
+const MAX_UNINTERRUPTED_TICKS = 16 * TICKS_PER_ADVANCE;
+const MAIN_THREAD_SLICE_MS = 4;
+
 export type HeadlessSimulationRequest = Readonly<{
   rulesetVersion?: SimulationRuleset;
   seed: Seed;
@@ -88,14 +94,25 @@ export async function simulateHeadlessRace(
       },
       captureRenderState: false,
     };
+    // Wall time controls only when to yield the UI thread. Worker runs
+    // keep their original cadence. Both paths use the same fixed solver.
+    const foreground = typeof document !== 'undefined';
+    const batch = foreground && request.totalCount >= 128 ? 1 : TICKS_PER_ADVANCE;
+    let remaining = MAX_UNINTERRUPTED_TICKS;
+    let deadline = foreground ? performance.now() + MAIN_THREAD_SLICE_MS : 0;
     while (finishedMarbleIds.length <= request.targetRank && advances < stepLimit) {
-      simulation.advance(80, 1, 1, callbacks);
-      throwIfAborted(signal);
-      advances++;
-      if (advances % 16 === 0) {
-        await yieldToHost();
+      for (let tick = 0; tick < TICKS_PER_ADVANCE; tick += batch) {
+        simulation.advanceExactSteps(batch, callbacks);
         throwIfAborted(signal);
+        remaining -= batch;
+        if (remaining === 0 || (foreground && performance.now() >= deadline)) {
+          await yieldToHost();
+          throwIfAborted(signal);
+          remaining = MAX_UNINTERRUPTED_TICKS;
+          if (foreground) deadline = performance.now() + MAIN_THREAD_SLICE_MS;
+        }
       }
+      advances++;
     }
 
     if (finishedMarbleIds.length <= request.targetRank) {
