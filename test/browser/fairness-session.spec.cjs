@@ -190,3 +190,35 @@ test('a peer leaves a live claim untouched and recovers exactly once when the ow
     )
   ).toBe(true);
 });
+
+test('an open Fair panel coalesces history notifications and releases its reader when switching tabs', async ({
+  page,
+}) => {
+  await page.goto('/');
+  await page.waitForFunction(() => window.roulette?.isReady);
+  const toggle = page.locator('.btn-toggle-settings');
+  if ((await toggle.isVisible()) && (await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+  await page.locator('#settings-tabs-tab-fairness').click();
+  await expect(page.locator('#chkFairness')).toBeEnabled();
+  await page.evaluate(() => {
+    const game = window.roulette;
+    window.panelReads = 0;
+    const read = game.getFairnessState.bind(game);
+    game.getFairnessState = async (options) => {
+      window.panelReads++;
+      return read(options);
+    };
+    for (let i = 0; i < 100; i++) game.dispatchEvent(new Event('fairness'));
+  });
+  await expect.poll(() => page.evaluate(() => window.panelReads)).toBe(1);
+  await page.locator('#settings-tabs-tab-general').click();
+  await expect(page.locator('#chkFairness')).toHaveCount(0);
+  await page.evaluate(async () => {
+    for (let i = 0; i < 100; i++) window.roulette.dispatchEvent(new Event('fairness'));
+    await new Promise(requestAnimationFrame);
+  });
+  expect(await page.evaluate(() => window.panelReads)).toBe(1);
+  await page.locator('#settings-tabs-tab-fairness').click();
+  await expect(page.locator('#chkFairness')).toBeEnabled();
+  expect(await page.evaluate(() => window.panelReads)).toBe(2);
+});

@@ -198,31 +198,11 @@ export function App({ roulette }: { roulette: Roulette }) {
       showToast,
     });
 
-  const {
-    sponsorState,
-    fairnessState,
-    refreshFairness,
-    handleSettingsTab,
-    handleSponsorUpload,
-    handleSponsorSelect,
-    handleSponsorEnabled,
-    handleSponsorDelete,
-    handleFairnessEnabled,
-    handleFairnessMode,
-    handleFairnessProfileSelect,
-    handleFairnessProfileCreate,
-    handleFairnessProfileRename,
-    handleFairnessProfileDuplicate,
-    handleFairnessAddParticipant,
-    handleFairnessRename,
-    handleFairnessExcluded,
-    handleFairnessActive,
-    handleFairnessNewEpoch,
-    handleFairnessVoid,
-    handleFairnessExport,
-    handleFairnessImport,
-    handleFairnessDelete,
-  } = useManagementSettings(roulette, guestMode, showToast);
+  const { brandingSettings, fairnessSettings, refreshFairness, handleSettingsTab } = useManagementSettings(
+    roulette,
+    guestMode,
+    showToast
+  );
 
   const requestSharedPlaybackControl = useCallback(
     (playback: SharedPlaybackPatch): void => {
@@ -740,32 +720,8 @@ export function App({ roulette }: { roulette: Roulette }) {
             onToggle={() => setCollapsed((value) => !value)}
             generalSettings={{ ...generalSettings, disabled: sharedControlsLocked }}
             environmentSettings={{ ...environmentSettings, disabled: sharedControlsLocked }}
-            brandingSettings={{
-              state: sponsorState,
-              onUpload: handleSponsorUpload,
-              onSelect: handleSponsorSelect,
-              onEnabled: handleSponsorEnabled,
-              onDelete: handleSponsorDelete,
-            }}
-            fairnessSettings={{
-              disabled: sharedControlsLocked,
-              state: fairnessState,
-              onEnabled: (value) => void handleFairnessEnabled(value),
-              onModeChange: (value) => void handleFairnessMode(value),
-              onProfileSelect: (profileId) => void handleFairnessProfileSelect(profileId),
-              onProfileCreate: () => void handleFairnessProfileCreate(),
-              onProfileRename: () => void handleFairnessProfileRename(),
-              onProfileDuplicate: () => void handleFairnessProfileDuplicate(),
-              onAddParticipant: (name) => void handleFairnessAddParticipant(name),
-              onRename: (participantId, currentName) => void handleFairnessRename(participantId, currentName),
-              onActive: (participantId, active) => void handleFairnessActive(participantId, active),
-              onExcluded: (participantId, excluded) => void handleFairnessExcluded(participantId, excluded),
-              onNewEpoch: () => void handleFairnessNewEpoch(),
-              onVoid: (drawId) => void handleFairnessVoid(drawId),
-              onExport: () => void handleFairnessExport(),
-              onImport: (value) => void handleFairnessImport(value),
-              onDelete: () => void handleFairnessDelete(),
-            }}
+            brandingSettings={brandingSettings}
+            fairnessSettings={{ ...fairnessSettings, disabled: sharedControlsLocked }}
             sharingSettings={{
               disabled: sharedControlsLocked || (!sharedClient && roulette.roundState === 'running'),
               creating: sharedCreating,

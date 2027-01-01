@@ -1,73 +1,48 @@
-import type { ChangeEvent } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useState } from 'react';
+import type { BrandingSettingsProps } from '../components/settings/BrandingSettings';
+import type { FairnessSettingsProps } from '../components/settings/FairnessSettings';
 import type { FairnessState } from '../fairness';
 import { translate } from '../localization';
 import type { Roulette } from '../roulette';
 import type { SponsorState } from '../sponsorStore';
-import { useStableEvent } from './useStableEvent';
+import { PanelReader } from './panelReader';
 
 export function useManagementSettings(roulette: Roulette, guestMode: boolean, showToast: (message: string) => void) {
   const [sponsorState, setSponsorState] = useState<SponsorState | null>(null);
   const [fairnessState, setFairnessState] = useState<FairnessState | null>(null);
-  const mounted = useRef(false);
-  const sponsorRefresh = useRef(0);
-  const refreshSponsors = useStableEvent(async () => {
-    if (!mounted.current) return;
-    const request = ++sponsorRefresh.current;
-    try {
-      const next = await roulette.getSponsorState();
-      if (mounted.current && request === sponsorRefresh.current) setSponsorState(next);
-    } catch (error) {
-      console.warn('Sponsor controls unavailable', error);
-    }
-  });
+  const [tab, handleSettingsTab] = useState('general');
 
-  const settingsTab = useRef('general');
-  const fairnessRefresh = useRef(0);
-  const refreshFairness = useStableEvent(async () => {
-    if (!mounted.current || guestMode || settingsTab.current !== 'fairness') return;
-    const request = ++fairnessRefresh.current;
-    try {
-      const next = await roulette.getFairnessState({ deferDrawDetails: true });
-      if (request === fairnessRefresh.current) setFairnessState(next);
-    } catch (error) {
-      console.warn('Fairness controls unavailable', error);
-    }
-  });
-
-  // A full history snapshot can include many rounds and member lists.
-  // Only the open settings tab needs a UI copy of this data.
-  const handleSettingsTab = useCallback(
-    (id: string) => {
-      settingsTab.current = id;
-      if (id === 'fairness') {
-        void refreshFairness();
-      } else {
-        fairnessRefresh.current++;
-        setFairnessState(null);
-      }
-      if (id === 'branding') void refreshSponsors();
-    },
-    [refreshFairness, refreshSponsors]
+  const sponsors = useMemo(
+    () =>
+      new PanelReader(
+        () => roulette.getSponsorState(),
+        setSponsorState,
+        (error) => console.warn('Sponsor controls unavailable', error)
+      ),
+    [roulette]
+  );
+  const fairness = useMemo(
+    () =>
+      new PanelReader(
+        () => roulette.getFairnessState({ deferDrawDetails: true }),
+        setFairnessState,
+        (error) => console.warn('Fairness controls unavailable', error)
+      ),
+    [roulette]
   );
 
-  useEffect(() => {
-    mounted.current = true;
+  useLayoutEffect(() => {
+    if (guestMode || tab !== 'fairness') setFairnessState(null);
+    if (guestMode) return;
+    if (tab === 'fairness') void fairness.open();
+    if (tab === 'branding') void sponsors.open();
     return () => {
-      mounted.current = false;
-      fairnessRefresh.current++;
-      sponsorRefresh.current++;
+      fairness.close();
+      sponsors.close();
     };
-  }, []);
+  }, [guestMode, tab, fairness, sponsors]);
 
-  useEffect(() => {
-    if (guestMode) setFairnessState(null);
-    return () => {
-      fairnessRefresh.current++;
-    };
-  }, [guestMode]);
-
-  const handleSponsorUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+  const handleSponsorUpload: BrandingSettingsProps['onUpload'] = async (event) => {
     const files = event.currentTarget.files ? Array.from(event.currentTarget.files) : [];
     event.currentTarget.value = '';
     for (const file of files) {
@@ -78,13 +53,13 @@ export function useManagementSettings(roulette: Roulette, guestMode: boolean, sh
         showToast('Unable to save sponsor image');
       }
     }
-    await refreshSponsors();
+    await sponsors.refresh();
   };
 
   const handleSponsorSelect = async (assetId: string | null) => {
     try {
       await roulette.selectSponsorAsset(assetId);
-      await refreshSponsors();
+      await sponsors.refresh();
     } catch (error) {
       console.warn('Sponsor selection failed', error);
     }
@@ -93,10 +68,10 @@ export function useManagementSettings(roulette: Roulette, guestMode: boolean, sh
   const handleSponsorEnabled = async (enabled: boolean) => {
     try {
       await roulette.setSponsorsEnabled(enabled);
-      await refreshSponsors();
+      await sponsors.refresh();
     } catch (error) {
       console.warn('Sponsor setting failed', error);
-      await refreshSponsors();
+      await sponsors.refresh();
     }
   };
 
@@ -105,196 +80,112 @@ export function useManagementSettings(roulette: Roulette, guestMode: boolean, sh
     if (!assetId) return;
     try {
       await roulette.deleteSponsorAsset(assetId);
-      await refreshSponsors();
+      await sponsors.refresh();
     } catch (error) {
       console.warn('Sponsor deletion failed', error);
     }
   };
 
-  const handleFairnessEnabled = async (enabled: boolean) => {
-    try {
-      await roulette.setFairnessEnabled(enabled);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness is unavailable');
-      await refreshFairness();
-    }
+  const brandingSettings: BrandingSettingsProps = {
+    state: sponsorState,
+    onUpload: handleSponsorUpload,
+    onSelect: handleSponsorSelect,
+    onEnabled: handleSponsorEnabled,
+    onDelete: handleSponsorDelete,
   };
 
-  const handleFairnessMode = async (mode: FairnessState['mode']) => {
+  // Always reconcile after a write. An IndexedDB failure may be reported
+  // after a different tab has already committed a newer profile revision.
+  async function updateFairness(fallback: string, change: () => Promise<unknown>) {
     try {
-      await roulette.setFairnessMode(mode);
-      await refreshFairness();
+      await change();
     } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness mode could not be changed');
+      showToast(error instanceof Error ? error.message : fallback);
+    } finally {
+      await fairness.refresh();
     }
-  };
+  }
 
-  const handleFairnessProfileSelect = async (profileId: string) => {
-    try {
-      await roulette.selectFairnessProfile(profileId);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness profile could not be selected');
-      await refreshFairness();
-    }
+  const profile = fairnessState?.profiles.find((candidate) => candidate.id === fairnessState.activeProfileId);
+  const fairnessSettings: FairnessSettingsProps = {
+    state: fairnessState,
+    onEnabled: (enabled) => void updateFairness('Fairness is unavailable', () => roulette.setFairnessEnabled(enabled)),
+    onModeChange: (mode) =>
+      void updateFairness('Fairness mode could not be changed', () => roulette.setFairnessMode(mode)),
+    onProfileSelect: (id) =>
+      void updateFairness('Fairness profile could not be selected', () => roulette.selectFairnessProfile(id)),
+    onProfileCreate: () => {
+      const name = window.prompt(translate('New fairness profile name'), translate('New profile'));
+      if (name === null) return;
+      void updateFairness('Fairness profile could not be created', async () => {
+        const created = await roulette.createFairnessProfile(name);
+        await roulette.selectFairnessProfile(created.id);
+      });
+    },
+    onProfileRename: () => {
+      if (!profile) return;
+      const name = window.prompt(translate('Rename fairness profile'), profile.name);
+      if (name === null) return;
+      void updateFairness('Fairness profile could not be renamed', () =>
+        roulette.renameFairnessProfile(profile.id, name)
+      );
+    },
+    onProfileDuplicate: () => {
+      if (!profile) return;
+      const name = window.prompt(translate('Duplicate fairness profile'), `${profile.name} copy`);
+      if (name === null) return;
+      void updateFairness('Fairness profile could not be duplicated', async () => {
+        const duplicate = await roulette.duplicateFairnessProfile(profile.id, name);
+        await roulette.selectFairnessProfile(duplicate.id);
+      });
+    },
+    onAddParticipant: (name) =>
+      void updateFairness('Participant could not be added', () => roulette.addFairnessParticipant(name)),
+    onRename: (id, currentName) => {
+      const next = window.prompt(translate('Rename fairness participant'), currentName);
+      if (next === null) return;
+      void updateFairness('Participant could not be renamed', () => roulette.renameFairParticipant(id, next));
+    },
+    onExcluded: (id, excluded) =>
+      void updateFairness('Participant exclusion could not be changed', () =>
+        roulette.setFairnessParticipantExcluded(id, excluded)
+      ),
+    onActive: (id, active) =>
+      void updateFairness('Participant activity could not be changed', () =>
+        roulette.setFairnessParticipantActive(id, active)
+      ),
+    onNewEpoch: () =>
+      void updateFairness('Fairness epoch could not be started', () => roulette.startNewFairnessEpoch()),
+    onVoid: (drawId) => {
+      if (!window.confirm(translate('Void this fairness draw?'))) return;
+      void updateFairness('Fairness draw could not be voided', () => roulette.voidFairnessDraw(drawId));
+    },
+    onExport: async () => {
+      try {
+        const data = await roulette.exportFairnessData();
+        const objectUrl = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+        try {
+          const anchor = document.createElement('a');
+          anchor.href = objectUrl;
+          anchor.download = 'marble-roulette-fairness.json';
+          anchor.click();
+        } finally {
+          window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        }
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : 'Fairness data could not be exported');
+      }
+    },
+    onImport: (file) => {
+      if (!window.confirm(translate('Import this fairness data as a new profile?'))) return;
+      void updateFairness('Fairness data could not be imported', async () =>
+        roulette.importFairnessData(await file.text())
+      );
+    },
+    onDelete: () => {
+      if (!window.confirm(translate('Delete fairness history for this profile?'))) return;
+      void updateFairness('Fairness history could not be deleted', () => roulette.deleteFairnessData());
+    },
   };
-
-  const handleFairnessProfileCreate = async () => {
-    const name = window.prompt(translate('New fairness profile name'), translate('New profile'));
-    if (name === null) return;
-    try {
-      const profile = await roulette.createFairnessProfile(name);
-      await roulette.selectFairnessProfile(profile.id);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness profile could not be created');
-    }
-  };
-
-  const handleFairnessProfileRename = async () => {
-    const profile = fairnessState?.profiles.find((candidate) => candidate.id === fairnessState.activeProfileId);
-    if (!profile) return;
-    const name = window.prompt(translate('Rename fairness profile'), profile.name);
-    if (name === null) return;
-    try {
-      await roulette.renameFairnessProfile(profile.id, name);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness profile could not be renamed');
-    }
-  };
-
-  const handleFairnessProfileDuplicate = async () => {
-    const profile = fairnessState?.profiles.find((candidate) => candidate.id === fairnessState.activeProfileId);
-    if (!profile) return;
-    const name = window.prompt(translate('Duplicate fairness profile'), `${profile.name} copy`);
-    if (name === null) return;
-    try {
-      const duplicate = await roulette.duplicateFairnessProfile(profile.id, name);
-      await roulette.selectFairnessProfile(duplicate.id);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness profile could not be duplicated');
-    }
-  };
-
-  const handleFairnessAddParticipant = async (name: string) => {
-    try {
-      await roulette.addFairnessParticipant(name);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Participant could not be added');
-    }
-  };
-
-  const handleFairnessRename = async (participantId: string, currentName: string) => {
-    const nextName = window.prompt(translate('Rename fairness participant'), currentName);
-    if (nextName === null) return;
-    try {
-      await roulette.renameFairParticipant(participantId, nextName);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Participant could not be renamed');
-    }
-  };
-
-  const handleFairnessExcluded = async (participantId: string, excluded: boolean) => {
-    try {
-      await roulette.setFairnessParticipantExcluded(participantId, excluded);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Participant exclusion could not be changed');
-      await refreshFairness();
-    }
-  };
-
-  const handleFairnessActive = async (participantId: string, active: boolean) => {
-    try {
-      await roulette.setFairnessParticipantActive(participantId, active);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Participant activity could not be changed');
-      await refreshFairness();
-    }
-  };
-
-  const handleFairnessNewEpoch = async () => {
-    try {
-      await roulette.startNewFairnessEpoch();
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness epoch could not be started');
-    }
-  };
-
-  const handleFairnessVoid = async (drawId: string) => {
-    if (!window.confirm(translate('Void this fairness draw?'))) return;
-    try {
-      await roulette.voidFairnessDraw(drawId);
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness draw could not be voided');
-    }
-  };
-
-  const handleFairnessExport = async () => {
-    try {
-      const data = await roulette.exportFairnessData();
-      const objectUrl = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-      const anchor = document.createElement('a');
-      anchor.href = objectUrl;
-      anchor.download = 'marble-roulette-fairness.json';
-      anchor.click();
-      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness data could not be exported');
-    }
-  };
-
-  const handleFairnessImport = async (file: File) => {
-    if (!window.confirm(translate('Import this fairness data as a new profile?'))) return;
-    try {
-      await roulette.importFairnessData(await file.text());
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness data could not be imported');
-    }
-  };
-
-  const handleFairnessDelete = async () => {
-    if (!window.confirm(translate('Delete fairness history for this profile?'))) return;
-    try {
-      await roulette.deleteFairnessData();
-      await refreshFairness();
-    } catch (error) {
-      showToast(error instanceof Error ? error.message : 'Fairness history could not be deleted');
-    }
-  };
-
-  return {
-    sponsorState,
-    fairnessState,
-    refreshFairness,
-    handleSettingsTab,
-    handleSponsorUpload,
-    handleSponsorSelect,
-    handleSponsorEnabled,
-    handleSponsorDelete,
-    handleFairnessEnabled,
-    handleFairnessMode,
-    handleFairnessProfileSelect,
-    handleFairnessProfileCreate,
-    handleFairnessProfileRename,
-    handleFairnessProfileDuplicate,
-    handleFairnessAddParticipant,
-    handleFairnessRename,
-    handleFairnessExcluded,
-    handleFairnessActive,
-    handleFairnessNewEpoch,
-    handleFairnessVoid,
-    handleFairnessExport,
-    handleFairnessImport,
-    handleFairnessDelete,
-  };
+  return { brandingSettings, fairnessSettings, refreshFairness: fairness.refresh, handleSettingsTab };
 }

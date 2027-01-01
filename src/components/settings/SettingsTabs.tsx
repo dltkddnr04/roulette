@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type ReactNode, useEffect, useState } from 'react';
+import { type KeyboardEvent, type ReactNode, useEffect, useLayoutEffect, useState } from 'react';
 import { translate } from '../../localization';
 
 export type SettingsTabDefinition = {
@@ -33,7 +33,8 @@ export function SettingsTabs({
     if (!tabs.some((tab) => tab.id === activeTabId)) setActiveTabId(firstTabId);
   }, [activeTabId, firstTabId, tabs]);
 
-  useEffect(() => {
+  // Update panel subscriptions before a newly visible tab can receive input.
+  useLayoutEffect(() => {
     if (activeTabId) onTabChange?.(activeTabId);
   }, [activeTabId, onTabChange]);
 
