@@ -279,3 +279,51 @@ test('a failed older alarm request cannot invalidate a later one', async () => {
   await alarms.schedule(state);
   assert.deepEqual(calls, [state.expiresAt, state.hostDisconnectCheckAt]);
 });
+
+test('a delayed successful alarm write cannot displace a newer start deadline or cancel it after recreation', async () => {
+  const now = Date.now();
+  const initial = record({ expiresAt: now + 100000 });
+  const scheduled = record({
+    expiresAt: initial.expiresAt,
+    scheduledRound: { status: 'scheduled', startAt: now + 1000 },
+  });
+  for (const stale of ['late-expiry', 'late-delete', 'late-start']) {
+    let stored = null;
+    const gate = Promise.withResolvers();
+    let writes = 0;
+    const write = async (value) => {
+      if (++writes === 1) await gate.promise;
+      stored = value;
+    };
+    const alarms = new RoomAlarms({ setAlarm: write, deleteAlarm: () => write(null) });
+    const first = stale === 'late-delete' ? alarms.clear() : alarms.schedule(initial);
+    const removing = stale === 'late-start';
+    if (removing) await alarms.clear();
+    else await alarms.schedule(scheduled);
+    gate.resolve();
+    await first;
+    if (!removing) await alarms.schedule(scheduled);
+    assert.equal(stored, removing ? null : scheduled.scheduledRound.startAt, stale);
+    assert.equal(writes, 3, stale);
+  }
+});
+
+test('ordered or coalesced alarm effects incur no corrective writes', async () => {
+  const at = Date.now() + 10000;
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  const calls = [];
+  const alarms = new RoomAlarms({
+    setAlarm(time) {
+      calls.push(time);
+      return gates[calls.length - 1].promise;
+    },
+  });
+  const first = alarms.schedule(record({ expiresAt: at + 20 }));
+  const second = alarms.schedule(record({ expiresAt: at }));
+  const duplicate = alarms.schedule(record({ expiresAt: at }));
+  gates[0].resolve();
+  await first;
+  gates[1].resolve();
+  await Promise.all([second, duplicate]);
+  assert.deepEqual(calls, [at + 20, at]);
+});
