@@ -31,7 +31,7 @@ function makeRoom(env = {}) {
       return sockets.filter((socket) => !socket.closed);
     },
   };
-  const room = new RoomDurableObject(state, env);
+  let room = new RoomDurableObject(state, env);
   function socket() {
     const socket = {
       messages: [],
@@ -66,7 +66,9 @@ function makeRoom(env = {}) {
     );
   }
   return {
-    room,
+    get room() {
+      return room;
+    },
     socket,
     create,
     hello,
@@ -74,6 +76,8 @@ function makeRoom(env = {}) {
     avatarCount: () => db.prepare('SELECT COUNT(*) AS n FROM room_avatars').get().n,
     persist(record) {
       db.prepare('UPDATE room_state SET value = ?').run(JSON.stringify(record));
+      // Only a fresh instance can observe a fixture imported outside the DO.
+      room = new RoomDurableObject(state, env);
     },
     wake() {
       return new RoomDurableObject(state, env);

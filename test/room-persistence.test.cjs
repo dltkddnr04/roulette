@@ -145,11 +145,136 @@ test('SQLite storage survives restart, isolates images, and rejects malformed JS
     restarted.clearAvatars(true);
     assert.deepEqual(restarted.readAvatars(-1, 2), [{ seq: 0, participantId: 'guest-1', image: 'photo' }]);
     db.prepare('UPDATE room_state SET value = ?').run('{broken');
-    assert.equal(restarted.read(), null);
+    assert.equal(new RoomStorage(sql).read(), null);
     restarted.delete();
     assert.equal(restarted.read(), null);
     assert.deepEqual(restarted.readAvatars(-1, 2), []);
   } finally {
     db.close();
   }
+});
+
+test('a warm object owns one committed snapshot and never publishes a failed write', () => {
+  const db = new DatabaseSync(':memory:');
+  let selects = 0;
+  let rejectWrites = false;
+  const sql = {
+    exec(query, ...bindings) {
+      if (query.startsWith('SELECT')) selects++;
+      if (rejectWrites && query.startsWith('INSERT')) throw new Error('write failed');
+      return db.prepare(query).all(...bindings);
+    },
+  };
+  try {
+    const first = record({
+      pendingSyncRequests: [
+        { requestId: 'r', participantId: 'guest-1', roundId: 'round', createdAt: 100, expiresAt: 200 },
+      ],
+      scheduledRound: {
+        roundId: 'round',
+        sequence: 1,
+        startAt: 200,
+        status: 'running',
+        playback: { speed: 1, fastForward: false },
+        playbackEffectiveAt: 200,
+        playbackSequence: 0,
+        replay: {
+          version: 1,
+          seed: '1',
+          mapIndex: 0,
+          participants: ['Alice'],
+          winnerRange: { start: 0, end: 0 },
+          skillsEnabled: false,
+        },
+      },
+    });
+    const expected = structuredClone(first);
+    const storage = new RoomStorage(sql);
+    storage.write(first);
+    first.participants.length = 0;
+    first.scheduledRound.status = 'cancelled';
+    const other = storage.read();
+    other.participants.length = 0;
+    other.pendingSyncRequests.pop();
+    other.donationIds.push(hash);
+    other.chatIds.push(hash);
+    other.scheduledRound.status = 'finished';
+    rejectWrites = true;
+    assert.throws(() => storage.write(other), /write failed/);
+    assert.deepEqual(storage.read(), expected);
+    assert.equal(selects, 0);
+    const restarted = new RoomStorage(sql);
+    assert.deepEqual(restarted.read(), expected);
+    assert.deepEqual(restarted.read(), expected);
+    assert.equal(selects, 1);
+    restarted.delete();
+    assert.equal(restarted.read(), null);
+  } finally {
+    db.close();
+  }
+});
+
+const { RoomAlarms, nextRoomDeadline } = loadTypeScriptModule('src/room/server/alarms.ts');
+
+test('alarm scheduling selects the earliest deadline and re-arms after firing or failed writes', async () => {
+  const at = Date.now() + 10000;
+  const order = [];
+  let fail = true;
+  const alarms = new RoomAlarms({
+    async setAlarm(when) {
+      order.push(when);
+      if (fail) throw new Error('quota');
+    },
+    deleteAlarm() {
+      order.push('deleted');
+    },
+  });
+  const state = record({
+    expiresAt: at + 10,
+    scheduledRound: { status: 'scheduled', startAt: at + 3 },
+    preparation: { expiresAt: at + 4 },
+    hostDisconnectCheckAt: at + 2,
+    pendingSyncRequests: [{ expiresAt: at + 1 }, { expiresAt: at }],
+  });
+  assert.equal(nextRoomDeadline(state), at);
+  await assert.rejects(alarms.schedule(state), /quota/);
+  fail = false;
+  await Promise.all([alarms.schedule(state), alarms.schedule(state)]);
+  await alarms.schedule(state);
+  alarms.fired();
+  await alarms.schedule(state);
+  state.pendingSyncRequests = [];
+  await alarms.schedule(state);
+  state.hostDisconnectCheckAt = undefined;
+  await alarms.schedule(state);
+  state.scheduledRound.status = 'running';
+  await alarms.schedule(state);
+  state.preparation = undefined;
+  await alarms.schedule(state);
+  await alarms.clear();
+  await alarms.schedule(state);
+  assert.deepEqual(order, [at, at, at, at + 2, at + 3, at + 4, at + 10, 'deleted', at + 10]);
+});
+
+test('a failed older alarm request cannot invalidate a later one', async () => {
+  let rejectFirst;
+  const calls = [];
+  const alarms = new RoomAlarms({
+    setAlarm(when) {
+      calls.push(when);
+      if (calls.length === 1)
+        return new Promise((_, reject) => {
+          rejectFirst = reject;
+        });
+    },
+  });
+  const state = record({ expiresAt: Date.now() + 10000 });
+  const first = alarms.schedule(state);
+  const duplicate = alarms.schedule(state);
+  state.hostDisconnectCheckAt = state.expiresAt - 200;
+  await alarms.schedule(state);
+  rejectFirst(new Error('older'));
+  await Promise.all([assert.rejects(first, /older/), assert.rejects(duplicate, /older/)]);
+  await alarms.schedule(state);
+  assert.deepEqual(calls, [state.expiresAt, state.hostDisconnectCheckAt]);
 });

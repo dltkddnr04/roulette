@@ -8,11 +8,13 @@ import { isPlatform, type Platform, platforms } from '../platforms';
 import type { BroadcastEntry, EntryAward } from './entries';
 
 // A retired source is valid only for saved rooms. Never use it to authorize an entry.
-export type StoredMember = Omit<RoomParticipant, 'source'> &
-  (
-    | { source?: undefined; resumeTokenHash: string }
-    | { source: Platform | 'soop'; marbles: number; identity: string; chatJoined: boolean; donationCredit?: number }
-  );
+export type StoredMember = Readonly<
+  Omit<RoomParticipant, 'source'> &
+    (
+      | { source?: undefined; resumeTokenHash: string }
+      | { source: Platform | 'soop'; marbles: number; identity: string; chatJoined: boolean; donationCredit?: number }
+    )
+>;
 
 type Enrollment = {
   participants: StoredMember[];

@@ -33,13 +33,13 @@ import {
 
 export type PersistedScheduledRound = { -readonly [K in keyof ScheduledRound]: ScheduledRound[K] };
 
-export type PersistedSyncRequest = {
+export type PersistedSyncRequest = Readonly<{
   requestId: string;
   participantId: string;
   roundId: string;
   createdAt: number;
   expiresAt: number;
-};
+}>;
 
 export type PersistedRoomState = {
   protocolVersion: typeof SHARED_ROOM_PROTOCOL_VERSION;
@@ -53,7 +53,7 @@ export type PersistedRoomState = {
   joinsOpen: boolean;
   qrPaused: boolean;
   roundEntryPolicy: RoundEntryPolicy;
-  preparation?: { id: string; expiresAt: number; roster: string[] };
+  preparation?: Readonly<{ id: string; expiresAt: number; roster: readonly string[] }>;
   participants: StoredMember[];
   donationIds: string[];
   chatIds: string[];

@@ -6,6 +6,7 @@ import { reply } from './broadcast/server/http';
 import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
 import { isBoundedString, isFiniteNumber, isRecord } from './room/protocol/guards';
+import { type AlarmStorage, RoomAlarms } from './room/server/alarms';
 import { type RoomConnections, RoomPeers, type RoomWebSocket, type SocketAttachment } from './room/server/peers';
 import type { PersistedRoomState, PersistedScheduledRound, PersistedSyncRequest } from './room/server/stateCodec';
 import { type RoomSqlStorage, RoomStorage } from './room/server/storage';
@@ -51,14 +52,8 @@ const SYNC_SAMPLE_MAX_FUTURE_MS = 2_000;
 const MAX_INTERNAL_CREATE_BODY_BYTES = 16 * 1024;
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
-interface DurableObjectStorageLike {
-  sql: RoomSqlStorage;
-  setAlarm(timestamp: number): Promise<void> | void;
-  deleteAlarm?: () => Promise<void> | void;
-}
-
 interface DurableObjectStateLike extends RoomConnections {
-  storage: DurableObjectStorageLike;
+  storage: AlarmStorage & { sql: RoomSqlStorage };
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -181,17 +176,19 @@ function messageByteLength(value: string): number {
 export class RoomDurableObject {
   private readonly storage: RoomStorage;
   private readonly peers: RoomPeers;
+  private readonly alarms: RoomAlarms;
 
   private streams?: RoomStreams;
   private admission: EntryTarget['currentSnapshot'] = null;
   private profileTargets?: { expiresAt: number; viewers: Map<string, StoredMember> };
 
   constructor(
-    private readonly state: DurableObjectStateLike,
+    state: DurableObjectStateLike,
     private readonly env: BroadcastBindings = {}
   ) {
     this.storage = new RoomStorage(state.storage.sql);
     this.peers = new RoomPeers(state);
+    this.alarms = new RoomAlarms(state.storage);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -206,7 +203,7 @@ export class RoomDurableObject {
         if (!data) return reply(400);
         const token = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{1,256})$/)?.[1];
         const digest = action !== 'callback' && token ? await hashSecret(token) : null;
-        const state = this.readState();
+        const state = this.storage.read();
         const tab = this.peers.hostTab();
         if (
           !state ||
@@ -230,7 +227,8 @@ export class RoomDurableObject {
   }
 
   async alarm(): Promise<void> {
-    const state = this.readState();
+    this.alarms.fired();
+    const state = this.storage.read();
     if (!state) return;
 
     const now = Date.now();
@@ -259,14 +257,14 @@ export class RoomDurableObject {
     const scheduledRound = state.scheduledRound;
     if (scheduledRound?.status === 'scheduled') {
       if (now < scheduledRound.startAt) {
-        await this.scheduleAlarm(state);
+        await this.alarms.schedule(state);
         return;
       }
       await this.startScheduledRoundIfDue(state, now);
       return;
     }
 
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
   }
 
   async webSocketMessage(webSocket: WebSocket, message: string | ArrayBuffer): Promise<void> {
@@ -322,7 +320,7 @@ export class RoomDurableObject {
     if (!attachment.authenticated || attachment.role !== 'host' || this.peers.isHostConnected()) return;
     this.streams?.disconnected(() => this.disposeStreams());
 
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) return;
     if (state.preparation) this.releasePreparation(state);
     if (state.pendingSyncRequests.length > 0) {
@@ -334,15 +332,11 @@ export class RoomDurableObject {
     if (state.status !== 'open' || state.scheduledRound?.status !== 'scheduled') return;
     state.hostDisconnectCheckAt = Date.now() + HOST_DISCONNECT_GRACE_MS;
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
   }
 
   async webSocketError(webSocket: WebSocket): Promise<void> {
     await this.webSocketClose(webSocket);
-  }
-
-  private readState(): PersistedRoomState | null {
-    return this.storage.read();
   }
 
   private updateAdmission(state: PersistedRoomState) {
@@ -367,10 +361,6 @@ export class RoomDurableObject {
     if (this.streams) this.updateAdmission(state);
   }
 
-  private deleteState(): void {
-    this.storage.delete();
-  }
-
   private async handleCreate(request: Request): Promise<Response> {
     if (request.method !== 'POST') return jsonError('method_not_allowed', 'Room creation requires POST', 405);
     const body = await this.readJsonBody(request, MAX_INTERNAL_CREATE_BODY_BYTES);
@@ -383,7 +373,7 @@ export class RoomDurableObject {
     }
 
     const hostTokenHash = await hashSecret(body.hostToken);
-    const existing = this.readState();
+    const existing = this.storage.read();
     if (existing) return jsonError('room_exists', 'Room already exists', 409);
 
     const now = Date.now();
@@ -413,7 +403,7 @@ export class RoomDurableObject {
     };
     this.storage.clearAvatars();
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     return jsonResponse({
       protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
       roomCode: state.roomCode,
@@ -427,7 +417,7 @@ export class RoomDurableObject {
       return jsonError('upgrade_required', 'A WebSocket upgrade is required', 426);
     }
 
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) return jsonError('room_not_found', 'Room was not found', 404);
     if (Date.now() >= state.expiresAt) {
       await this.expireRoom(state);
@@ -490,7 +480,7 @@ export class RoomDurableObject {
       this.syncAvatars(socket, attachment);
     } else if (message.type === 'host.broadcast') {
       if (!this.peers.requireHost(socket, attachment) || !attachment.broadcastSession) return;
-      const state = this.readState();
+      const state = this.storage.read();
       if (!state || state.status !== 'open' || state.expiresAt <= Date.now()) {
         this.peers.sendError(socket, 'room_closed', 'Room is closed');
         return;
@@ -539,7 +529,7 @@ export class RoomDurableObject {
       return;
     }
 
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) {
       this.sendCatchupFailed(socket, message.requestId, message.roundId, 'room_closed');
       return;
@@ -595,7 +585,7 @@ export class RoomDurableObject {
       expiresAt: now + SYNC_REQUEST_TIMEOUT_MS,
     });
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     this.peers.send(hostSocket, {
       type: 'round.sync-request',
       requestId: message.requestId,
@@ -615,7 +605,7 @@ export class RoomDurableObject {
       return;
     }
 
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) return;
     const pendingIndex = state.pendingSyncRequests.findIndex((pending) => pending.requestId === message.requestId);
     if (pendingIndex < 0) return;
@@ -630,14 +620,14 @@ export class RoomDurableObject {
     if (now >= pending.expiresAt) {
       state.pendingSyncRequests.splice(pendingIndex, 1);
       this.writeState(state);
-      await this.scheduleAlarm(state);
+      await this.alarms.schedule(state);
       this.failSyncRequest(pending, 'timeout');
       return;
     }
     if (state.status !== 'open') {
       state.pendingSyncRequests.splice(pendingIndex, 1);
       this.writeState(state);
-      await this.scheduleAlarm(state);
+      await this.alarms.schedule(state);
       this.failSyncRequest(pending, 'room_closed');
       return;
     }
@@ -651,7 +641,7 @@ export class RoomDurableObject {
     ) {
       state.pendingSyncRequests.splice(pendingIndex, 1);
       this.writeState(state);
-      await this.scheduleAlarm(state);
+      await this.alarms.schedule(state);
       this.failSyncRequest(pending, 'round_not_running');
       return;
     }
@@ -662,7 +652,7 @@ export class RoomDurableObject {
     ) {
       state.pendingSyncRequests.splice(pendingIndex, 1);
       this.writeState(state);
-      await this.scheduleAlarm(state);
+      await this.alarms.schedule(state);
       this.failSyncRequest(pending, 'invalid_sample');
       return;
     }
@@ -673,7 +663,7 @@ export class RoomDurableObject {
     if (!participantExists) {
       state.pendingSyncRequests.splice(pendingIndex, 1);
       this.writeState(state);
-      await this.scheduleAlarm(state);
+      await this.alarms.schedule(state);
       return;
     }
     const guestSocket = this.peers.findGuestSocket(pending.participantId);
@@ -681,7 +671,7 @@ export class RoomDurableObject {
 
     state.pendingSyncRequests.splice(pendingIndex, 1);
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     this.peers.send(guestSocket, {
       type: 'round.catchup',
       requestId: pending.requestId,
@@ -717,7 +707,7 @@ export class RoomDurableObject {
       this.peers.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
       return;
     }
-    let state = this.readState();
+    let state = this.storage.read();
     if (!state) {
       this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
@@ -735,7 +725,7 @@ export class RoomDurableObject {
       Date.now() >= state.scheduledRound.startAt
     ) {
       await this.startScheduledRoundIfDue(state, Date.now());
-      state = this.readState();
+      state = this.storage.read();
       if (!state || !this.peers.liveSockets().includes(socket)) return;
       if (this.peers.getAttachment(socket).authenticated) {
         this.peers.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
@@ -812,10 +802,10 @@ export class RoomDurableObject {
       state.revision += 1;
       state.updatedAt = now;
       this.writeState(state);
-      await this.scheduleAlarm(state);
+      await this.alarms.schedule(state);
     } else if (expiryRefreshed) {
       this.writeState(state);
-      await this.scheduleAlarm(state);
+      await this.alarms.schedule(state);
     }
     this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
   }
@@ -860,7 +850,7 @@ export class RoomDurableObject {
             state.revision += 1;
             state.updatedAt = now;
             this.writeState(state);
-            await this.scheduleAlarm(state);
+            await this.alarms.schedule(state);
           }
           this.peers.send(socket, {
             type: 'joined',
@@ -931,7 +921,7 @@ export class RoomDurableObject {
     this.peers.send(socket, { type: 'joined', participantId, resumeToken, snapshot });
     this.broadcastRoster(state, [participant], socket);
     if (message.avatar) this.storeAvatar(participant, message.avatar);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
   }
 
   private storeAvatar(member: StoredMember, image: string): void {
@@ -944,7 +934,7 @@ export class RoomDurableObject {
     // The cursor belongs to the authenticated socket, not the request. A
     // subscriber cannot repeatedly request the same large initial page.
     if (!attachment.authenticated || attachment.avatarCursor === -1) return;
-    const room = this.readState();
+    const room = this.storage.read();
     if (!room || room.status !== 'open' || room.expiresAt <= Date.now()) return;
     if (
       attachment.role === 'guest' &&
@@ -1027,7 +1017,7 @@ export class RoomDurableObject {
     admitted?: (index: number, participantId: string) => void,
     awarded?: EntryAward
   ) {
-    const state = this.readState();
+    const state = this.storage.read();
     const now = Date.now();
     if (
       !state ||
@@ -1063,7 +1053,7 @@ export class RoomDurableObject {
           if (index !== undefined) admitted(index, member.participantId);
         }
       }
-      await this.scheduleAlarm(state);
+      await this.alarms.schedule(state);
     } else if (hasReceipt) {
       // A zero grant only updates the bounded receipt history.
       this.writeState(state);
@@ -1112,7 +1102,7 @@ export class RoomDurableObject {
       )
         return;
     }
-    const state = this.readState();
+    const state = this.storage.read();
     const now = Date.now();
     if (!state || state.status !== 'open' || now >= state.expiresAt) {
       this.peers.sendError(socket, 'room_closed', 'Room is closed', requestId);
@@ -1210,7 +1200,7 @@ export class RoomDurableObject {
       this.saveRoster(state, now);
       this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
     }
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
   }
 
   private saveRoster(state: PersistedRoomState, now: number): void {
@@ -1226,7 +1216,7 @@ export class RoomDurableObject {
     message: Extract<RoomClientMessage, { type: 'host.schedule' }>
   ): Promise<void> {
     if (!this.peers.requireHost(socket, attachment, message.requestId)) return;
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) {
       this.peers.sendError(socket, 'room_not_found', 'Room was not found', message.requestId);
       return;
@@ -1287,7 +1277,7 @@ export class RoomDurableObject {
     refreshRoomExpiry(state, now);
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
 
     this.peers.broadcast({ type: 'round.scheduled', requestId: message.requestId, round: cloneRound(round) });
     this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
@@ -1299,7 +1289,7 @@ export class RoomDurableObject {
     message: Extract<RoomClientMessage, { type: 'host.playback-control' }>
   ): Promise<void> {
     if (!this.peers.requireHost(socket, attachment)) return;
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) {
       this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
@@ -1336,7 +1326,7 @@ export class RoomDurableObject {
     state.updatedAt = now;
     refreshRoomExpiry(state, now);
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     this.peers.broadcast({
       type: 'round.playback-control',
       roundId: round.roundId,
@@ -1352,7 +1342,7 @@ export class RoomDurableObject {
     message: Extract<RoomClientMessage, { type: 'host.result' }>
   ): Promise<void> {
     if (!this.peers.requireHost(socket, attachment, message.requestId)) return;
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) {
       this.peers.sendError(socket, 'room_not_found', 'Room was not found', message.requestId);
       return;
@@ -1394,7 +1384,7 @@ export class RoomDurableObject {
     refreshRoomExpiry(state, result.reportedAt);
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     this.peers.broadcast({ type: 'round.result', result: cloneResult(result), snapshot: this.snapshot(state) });
   }
 
@@ -1404,7 +1394,7 @@ export class RoomDurableObject {
     message: Extract<RoomClientMessage, { type: 'host.cancel' }>
   ): Promise<void> {
     if (!this.peers.requireHost(socket, attachment)) return;
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) {
       this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
@@ -1431,7 +1421,7 @@ export class RoomDurableObject {
 
   private async handleClose(socket: RoomWebSocket, attachment: SocketAttachment): Promise<void> {
     if (!this.peers.requireHost(socket, attachment)) return;
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) {
       this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
@@ -1459,7 +1449,7 @@ export class RoomDurableObject {
     state.updatedAt = now;
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     this.peers.broadcast({ type: 'room.closed', reason: 'host_closed', snapshot: this.snapshot(state) });
     for (const connectedSocket of this.peers.liveSockets()) this.peers.safeClose(connectedSocket, 4002, 'room closed');
   }
@@ -1469,7 +1459,7 @@ export class RoomDurableObject {
       this.peers.sendError(socket, 'not_authenticated', 'Guest authentication is required');
       return;
     }
-    const state = this.readState();
+    const state = this.storage.read();
     if (!state) {
       this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
@@ -1494,7 +1484,7 @@ export class RoomDurableObject {
     state.updatedAt = Date.now();
     refreshRoomExpiry(state, state.updatedAt);
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     this.peers.setAttachment(socket, { role: 'guest', authenticated: false });
     this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
     this.peers.safeClose(socket, 1000, 'left');
@@ -1512,7 +1502,7 @@ export class RoomDurableObject {
     refreshRoomExpiry(state, state.updatedAt);
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     this.peers.broadcast({
       type: 'round.cancelled',
       roundId,
@@ -1539,8 +1529,8 @@ export class RoomDurableObject {
     for (const connectedSocket of this.peers.liveSockets()) this.peers.safeClose(connectedSocket, 4002, 'room expired');
 
     try {
-      this.deleteState();
-      if (this.state.storage.deleteAlarm) await this.state.storage.deleteAlarm();
+      this.storage.delete();
+      await this.alarms.clear();
     } catch {
       this.writeState(state);
     }
@@ -1582,17 +1572,6 @@ export class RoomDurableObject {
     this.peers.send(socket, { type: 'round.catchup-failed', requestId, roundId, reason });
   }
 
-  private async scheduleAlarm(state: PersistedRoomState): Promise<void> {
-    const alarmTimes = [state.expiresAt];
-    if (state.preparation) alarmTimes.push(state.preparation.expiresAt);
-    if (state.scheduledRound?.status === 'scheduled') alarmTimes.push(state.scheduledRound.startAt);
-    if (state.hostDisconnectCheckAt !== undefined) alarmTimes.push(state.hostDisconnectCheckAt);
-    for (const pending of state.pendingSyncRequests) alarmTimes.push(pending.expiresAt);
-
-    const nextAlarm = Math.min(...alarmTimes);
-    await this.state.storage.setAlarm(Math.max(Date.now() + 1, nextAlarm));
-  }
-
   private async startScheduledRoundIfDue(state: PersistedRoomState, now: number): Promise<void> {
     const round = state.scheduledRound;
     if (!round || round.status !== 'scheduled' || now < round.startAt) return;
@@ -1606,7 +1585,7 @@ export class RoomDurableObject {
     state.updatedAt = now;
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    await this.scheduleAlarm(state);
+    await this.alarms.schedule(state);
     this.peers.broadcast({ type: 'round.started', round: cloneRound(round) });
     this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
   }

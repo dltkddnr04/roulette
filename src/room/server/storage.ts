@@ -25,9 +25,27 @@ function rowsFromSqlResult(result: unknown): unknown[] {
   return [];
 }
 
+// Each event owns the collections it may mutate. Participant records, replay
+// data, results, preparation and sync requests are readonly and replaced whole.
+// One committed snapshot is enough for a warm object, even during a join burst.
+function forkRoom(state: PersistedRoomState): PersistedRoomState {
+  return {
+    ...state,
+    participants: state.participants.slice(),
+    donationIds: state.donationIds.slice(),
+    chatIds: state.chatIds.slice(),
+    pendingSyncRequests: state.pendingSyncRequests.slice(),
+    ...(state.scheduledRound && { scheduledRound: { ...state.scheduledRound } }),
+  };
+}
+
 // SQLite is synchronous in Durable Objects. Keep the persisted JSON format and
 // avatar table independent so ordinary room updates never read image payloads.
 export class RoomStorage {
+  // This object is the sole writer. Hibernation discards this cache and a
+  // fresh instance decodes the authoritative row, including any migrations.
+  private committed?: PersistedRoomState;
+
   constructor(private readonly sql: RoomSqlStorage) {
     sql.exec(`CREATE TABLE IF NOT EXISTS room_state (
       id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -39,15 +57,20 @@ export class RoomStorage {
   }
 
   read(): PersistedRoomState | null {
+    if (this.committed) return forkRoom(this.committed);
     const rows = rowsFromSqlResult(this.sql.exec('SELECT value FROM room_state WHERE id = ?', 1));
     const row = rows[0];
     const serialized = typeof row === 'string' ? row : isRecord(row) ? row.value : undefined;
     if (typeof serialized !== 'string') return null;
+    let value: unknown;
     try {
-      return parsePersistedState(JSON.parse(serialized) as unknown);
+      value = JSON.parse(serialized);
     } catch {
       return null;
     }
+    const state = parsePersistedState(value);
+    if (state) this.committed = forkRoom(state);
+    return state;
   }
 
   write(state: PersistedRoomState): void {
@@ -57,11 +80,14 @@ export class RoomStorage {
       1,
       JSON.stringify(state)
     );
+    // Never publish speculative changes after a failed SQL write.
+    this.committed = forkRoom(state);
   }
 
   delete(): void {
     this.clearAvatars();
     this.sql.exec('DELETE FROM room_state WHERE id = ?', 1);
+    this.committed = undefined;
   }
 
   storeAvatar(seq: number, participantId: string, image: string, broadcast: boolean): void {
