@@ -50,3 +50,4 @@ export function isPlatform(value: unknown): value is Platform {
 }
 
 export const MAX_ENTRY_BATCH = 64;
+export const REMEMBER_SECONDS = 30 * 24 * 60 * 60;

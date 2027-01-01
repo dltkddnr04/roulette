@@ -68,7 +68,7 @@ test('Japanese covers application labels and interpolation falls back safely', (
   const { Translations } = loadTypeScriptModule('src/data/languages.ts');
   assert.deepEqual(Object.keys(Translations.ja).sort(), Object.keys(Translations.ko).sort());
   locale.setLocale('JA-jp');
-  for (const key of ['General', 'Branding & Sponsors', 'Cumulative fairness', 'Join the shared roulette', 'Active']) {
+  for (const key of ['Game', 'Branding & Sponsors', 'Cumulative fairness', 'Join the shared roulette', 'Active']) {
     assert.notEqual(locale.translate(key), key);
   }
   assert.equal(locale.translate('winnerCount', { count: 3 }), '当選者 3人');

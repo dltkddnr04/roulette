@@ -9,6 +9,7 @@ import {
   type Platform,
   platforms,
 } from '../../broadcast/platforms';
+import { readBadgeHints } from '../../broadcast/remembered';
 import { parseCommands, validWonRate } from '../../broadcast/rules';
 import { active, type SessionStatus } from '../../broadcast/session';
 import { translate as t } from '../../localization';
@@ -53,7 +54,7 @@ type BroadcastSettingsProps = {
   host: BroadcastHost | null;
   snapshot: RoomSnapshot | null;
   starting: boolean;
-  saved: readonly Platform[];
+  saved: readonly Platform[] | null;
   locked: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -72,15 +73,19 @@ export function BroadcastSettings({
   const state = useSyncExternalStore(store.subscribe, store.snapshot);
   const open = !starting && (manual || state?.setup);
   const restoring = starting || state?.activation !== 'ready';
+  const [hints] = useState(readBadgeHints);
   const [selected, select] = useState<string>(displayPlatforms[0]);
   const [confirmClear, setConfirmClear] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const visible = badges.filter(({ id }) => {
     const connection = state?.connections[id];
     if (connection?.forgetting) return false;
-    if (connection && ['live', 'connecting', 'retrying'].includes(connection.status)) return true;
-    return restoring && (connection?.saved ?? saved.includes(id)) && (state?.available?.includes(id) ?? true);
+    if (connection && active(connection.status)) return true;
+    return (
+      restoring && (connection?.saved ?? (saved ?? hints).includes(id)) && (state?.available?.includes(id) ?? true)
+    );
   });
+  const waitingForNames = restoring && !visible.length;
   const hasViewers = snapshot?.participants.some((member) => member.source);
   const onTabChange = useCallback((next: string) => {
     select(next);
@@ -101,10 +106,8 @@ export function BroadcastSettings({
         onClick={() => onOpenChange(true)}
         aria-haspopup="dialog"
       >
-        <Radio size={16} aria-hidden="true" />
-        {t(
-          restoring && !visible.length ? (host ? 'Reconnecting…' : 'Starting broadcast mode…') : 'Stream integrations'
-        )}
+        <Radio className={waitingForNames ? 'broadcast-connecting' : undefined} size={16} aria-hidden="true" />
+        {t(waitingForNames ? (host ? 'Reconnecting…' : 'Starting broadcast mode…') : 'Stream integrations')}
         {visible.map(({ id, style }) => {
           const status = state?.connections[id].status;
           const pending = starting || status !== 'live';
@@ -114,7 +117,7 @@ export function BroadcastSettings({
               key={id}
               style={style}
               aria-busy={pending}
-              title={t(pending ? (status === 'retrying' ? 'Reconnecting…' : 'Connecting…') : 'Connected')}
+              title={t(status && active(status) && !starting ? labels[status] : labels.connecting)}
             >
               {t(platforms[id].label)}
             </span>

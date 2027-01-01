@@ -40,15 +40,15 @@ export type SharingSettingsProps = {
 // Keep only the provider names from the preflight while the room starts.
 // The host still checks the server before attempting to restore any link.
 function useSavedPlatforms(enabled: boolean) {
-  const [saved, setSaved] = useState<Platform[]>([]);
+  const [saved, setSaved] = useState<Platform[] | null>(null);
   useEffect(() => {
     if (!enabled) return;
-    setSaved([]);
+    setSaved(null);
     const controller = new AbortController();
     const removed = new Set<Platform>();
     onPlatformDisconnect(controller.signal, (source) => {
       removed.add(source);
-      setSaved((current) => current.filter((id) => id !== source));
+      setSaved((current) => current?.filter((id) => id !== source) ?? null);
     });
     void platformStatus(controller.signal).then(
       ({ saved }) => {
@@ -313,7 +313,7 @@ export function SharingSettings({
             </div>
           ) : null}
           {!sharing && !broadcast ? (
-            <SavedPlatforms saved={saved} onChange={setSaved} disabled={disabled || creating} />
+            <SavedPlatforms saved={saved ?? []} onChange={setSaved} disabled={disabled || creating} />
           ) : null}
           {!sharing && broadcast ? (
             <PausedBroadcast

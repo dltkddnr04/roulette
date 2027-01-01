@@ -4,7 +4,8 @@ const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
 const { readBroadcastPreferences, saveBroadcastPreferences } = loadTypeScriptModule('src/broadcast/preferences.ts');
 const { DEFAULT_COMMANDS, validWonRate } = loadTypeScriptModule('src/broadcast/rules.ts');
-const { platforms } = loadTypeScriptModule('src/broadcast/platforms.ts');
+const { platforms, REMEMBER_SECONDS } = loadTypeScriptModule('src/broadcast/platforms.ts');
+const { platformStatus, readBadgeHints, rememberBadge } = loadTypeScriptModule('src/broadcast/remembered.ts');
 
 const defaults = {
   chat: true,
@@ -92,7 +93,41 @@ test('rate precision is bounded to hundredths and storage denial leaves usable s
     },
   });
   assert.deepEqual(readBroadcastPreferences(), defaults);
+  rememberBadge('twitch');
+  assert.deepEqual(readBadgeHints(), []);
   const changed = saveBroadcastPreferences({ ...defaults, step: 2000 });
   assert.equal(changed.step, 2000);
   assert.deepEqual(readBroadcastPreferences(), defaults);
+});
+
+test('badge expiry is bounded and a delayed status check cannot undo a later change', async (t) => {
+  const entries = new Map();
+  installWindow(t, {
+    localStorage: {
+      getItem: (key) => entries.get(key) ?? null,
+      setItem: (key, value) => entries.set(key, value),
+      removeItem: (key) => entries.delete(key),
+    },
+  });
+  const now = Date.now();
+  const clock = t.mock.method(Date, 'now', () => now);
+  const gate = Promise.withResolvers();
+  t.mock.method(globalThis, 'fetch', async () => {
+    await gate.promise;
+    return Response.json({ available: ['chzzk', 'twitch'], saved: ['chzzk', 'other'] });
+  });
+
+  rememberBadge('chzzk');
+  const expiry = now + REMEMBER_SECONDS * 1000;
+  assert.deepEqual([...entries], [['mbr_broadcast_badge_chzzk', String(expiry)]]);
+  clock.mock.mockImplementation(() => now + 1000);
+  const result = platformStatus(new AbortController().signal);
+  rememberBadge('twitch');
+  gate.resolve();
+  assert.deepEqual((await result).saved, ['chzzk']);
+  assert.deepEqual(readBadgeHints(), ['chzzk', 'twitch']);
+  clock.mock.mockImplementation(() => expiry);
+  assert.deepEqual(readBadgeHints(), ['twitch']);
+  clock.mock.mockImplementation(() => expiry + 1000);
+  assert.deepEqual(readBadgeHints(), []);
 });

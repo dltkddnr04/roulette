@@ -6,10 +6,11 @@ export function readLocalStorage(key: string): string | null {
   }
 }
 
-export function writeLocalStorage(key: string, value: string): boolean {
+export function writeLocalStorage(key: string, value: string | null): boolean {
   try {
     if (typeof window === 'undefined') return false;
-    window.localStorage.setItem(key, value);
+    if (value === null) window.localStorage.removeItem(key);
+    else window.localStorage.setItem(key, value);
     return true;
   } catch {
     return false;

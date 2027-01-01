@@ -4,7 +4,7 @@ import type { StreamSettings } from './control';
 import { LoginFailure, login } from './login';
 import { type Platform, platformIds, platforms } from './platforms';
 import { type BroadcastPreferences, readBroadcastPreferences, saveBroadcastPreferences } from './preferences';
-import { forgetPlatform, onPlatformDisconnect, platformStatus } from './remembered';
+import { forgetPlatform, onPlatformDisconnect, platformStatus, rememberBadge } from './remembered';
 import { active, type SessionStatus } from './session';
 
 type Connection = {
@@ -162,6 +162,7 @@ export class BroadcastHost {
         () => false
       )
       .then((saved) => {
+        if (saved) rememberBadge(source);
         if (this.links.get(source) === link) {
           this.change(source, { saved, saving: false, storageError: saved ? undefined : 'save' });
         }

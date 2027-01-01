@@ -679,7 +679,9 @@ test('a blocked, mismatched or cancelled OAuth login never exchanges a code or s
   await dialog.locator('.broadcast-connect').click();
   const login = await popup;
   await expect(login.locator('body')).toContainText('Waiting for user');
+  await expect(page.locator('.broadcast-platform[aria-busy=true]')).toHaveText('트위치');
   await dialog.locator('.broadcast-stop').click();
+  await expect(page.locator('.broadcast-platform')).toHaveCount(0);
   await expect.poll(() => login.isClosed()).toBe(true);
   await expect(dialog.locator('output')).toHaveText('연결 안 됨');
   expect((await provider(page)).exchanges).toBe(baseline.exchanges);
@@ -1153,12 +1155,22 @@ test('a returning host receives paged photos once and resumes saved links only b
   await expect.poll(allPhotos, { timeout: 20000 }).toBe(true);
   expect(pages).toEqual([20, 20, 5]);
   await expect(page.locator('.roster-portrait canvas')).toHaveCount(30);
-  await page.locator('#settings-tabs-tab-broadcast').click();
-  await expect(page.locator('.broadcast-platform, dialog.broadcast')).toHaveCount(0);
-  await expect.poll(async () => (await provider(page)).active).toEqual([]);
-  await expect(page.locator('#chkBroadcast')).not.toBeChecked();
-  await setBroadcast(page, true);
-  await expect(page.locator('.broadcast-platform')).toHaveText(['트위치']);
+  const check = Promise.withResolvers();
+  await page.route('**/api/broadcast/platforms', async (route) => {
+    await check.promise;
+    await route.continue();
+  });
+  try {
+    await page.locator('#settings-tabs-tab-broadcast').click();
+    await expect(page.locator('.broadcast-platform, dialog.broadcast')).toHaveCount(0);
+    await expect.poll(async () => (await provider(page)).active).toEqual([]);
+    await expect(page.locator('#chkBroadcast')).not.toBeChecked();
+    await setBroadcast(page, true);
+    await expect(page.locator('.broadcast-platform[aria-busy=true]')).toHaveText(['트위치']);
+  } finally {
+    check.resolve();
+  }
+  await expect(page.locator('.broadcast-platform[aria-busy=false]')).toHaveText(['트위치']);
   await expect(page.locator('.roster-portrait canvas')).toHaveCount(30);
   await page.locator('#show-member-photos').uncheck();
   await expect(page.locator('.roster-portrait canvas')).toHaveCount(0);
@@ -1300,14 +1312,9 @@ test('saved badges pulse before room creation and settle independently as provid
   await page.close();
 
   const next = await context.newPage();
-  await openSettings(next);
-  await next.locator('#settings-tabs-tab-broadcast').click();
-  await expect(next.locator('.saved-broadcast')).toContainText('치지직, 트위치, 투네이션');
-  const badges = next.locator('.broadcast-platform');
+  const badges = next.locator('.broadcast-open .broadcast-platform');
   const pending = next.locator('.broadcast-platform[aria-busy=true]');
   const live = next.locator('.broadcast-platform[aria-busy=false]');
-  await expect(badges).toHaveCount(0);
-
   const room = Promise.withResolvers();
   const check = Promise.withResolvers();
   const twitch = Promise.withResolvers();
@@ -1320,6 +1327,12 @@ test('saved badges pulse before room creation and settle independently as provid
   await next.route('**/broadcast/twitch/restore', hold(twitch));
   await next.route('**/broadcast/toonation/restore', (route) => route.fulfill({ status: 401 }));
   try {
+    const preflight = next.waitForRequest('**/api/broadcast/platforms');
+    await openSettings(next);
+    await next.locator('#settings-tabs-tab-broadcast').click();
+    await preflight;
+    await expect(badges).toHaveCount(0);
+    await expect(next.locator('.saved-broadcast')).toHaveCount(0);
     await next.locator('#chkBroadcast').check();
     await expect(pending).toHaveText(platformNames('ko'));
     await expect(next.locator('#in_names')).toBeVisible();
@@ -1334,18 +1347,43 @@ test('saved badges pulse before room creation and settle independently as provid
     await expect(live).toHaveText(['치지직']);
     await expect(live).toHaveCSS('opacity', '1');
     await expect(live).toHaveCSS('animation-name', 'none');
+    await expect(live).toHaveCSS('filter', 'none');
+    await expect(live).toHaveCSS('transform', 'none');
     await expect(pending).toHaveText(['트위치']);
     await expect(pending).toHaveAttribute('title', '연결 중…');
     await expect(badges).toHaveText(['치지직', '트위치']);
     expect(await pending.evaluate((node, previous) => node === previous, badge)).toBe(true);
-    const initial = await pending.evaluate((node) => getComputedStyle(node).opacity);
-    await expect.poll(() => pending.evaluate((node) => getComputedStyle(node).opacity)).not.toBe(initial);
+    const cycle = await pending.evaluate((node) => {
+      const [pulse] = node.getAnimations();
+      const duration = pulse.effect.getTiming().duration;
+      pulse.pause();
+      const frames = [0, 0.5, 1].map((phase) => {
+        pulse.currentTime = duration * phase;
+        const { filter, opacity, transform } = getComputedStyle(node);
+        const scale = new DOMMatrixReadOnly(transform).a;
+        const { x, width } = node.getBoundingClientRect();
+        return { filter, opacity, scale, center: x + width / 2, buttonWidth: node.parentElement.offsetWidth };
+      });
+      pulse.play();
+      return frames;
+    });
+    expect(cycle.map((frame) => frame.filter)).toEqual(['brightness(0.75)', 'brightness(1)', 'brightness(0.75)']);
+    expect(cycle.map((frame) => frame.opacity)).toEqual(['1', '1', '1']);
+    for (const [index, frame] of cycle.entries()) {
+      expect(frame.scale).toBeCloseTo(index === 1 ? 1 : 0.9);
+      expect(frame.center).toBeCloseTo(cycle[0].center, 1);
+      expect(frame.buttonWidth).toBe(cycle[0].buttonWidth);
+    }
     await next.emulateMedia({ reducedMotion: 'reduce' });
     await expect(pending).toHaveCSS('animation-name', 'none');
-    await expect(pending).toHaveCSS('opacity', '0.65');
+    await expect(pending).toHaveCSS('opacity', '1');
+    await expect(pending).toHaveCSS('filter', 'brightness(0.8)');
+    await expect(pending).toHaveCSS('transform', 'none');
     twitch.resolve();
     await expect(live).toHaveText(['치지직', '트위치']);
     await expect(live.last()).toHaveCSS('opacity', '1');
+    await expect(live.last()).toHaveCSS('filter', 'none');
+    await expect(live.last()).toHaveCSS('transform', 'none');
     await expect(pending).toHaveCount(0);
     await expect(next.locator('dialog.broadcast')).toHaveCount(0);
     await setBroadcast(next, false);
@@ -1357,6 +1395,39 @@ test('saved badges pulse before room creation and settle independently as provid
   }
 });
 
+test('badge hints never grant a login and are cleared when the server has no saved links', async ({ page }) => {
+  await openSettings(page);
+  await page.evaluate(() => {
+    localStorage.setItem('mbr_broadcast_badge_twitch', String(Date.now() + 60000));
+    localStorage.setItem('mbr_broadcast_badge_chzzk', String(Date.now() - 1000));
+    localStorage.setItem('mbr_broadcast_badge_toonation', 'invalid');
+  });
+  const restores = [];
+  page.on('request', (request) => {
+    if (request.url().endsWith('/restore')) restores.push(request.url());
+  });
+  const check = Promise.withResolvers();
+  await page.route('**/api/broadcast/platforms', async (route) => {
+    await check.promise;
+    await route.continue();
+  });
+  try {
+    await setBroadcast(page, true);
+    await expect(page.locator('.broadcast-platform')).toHaveText(['트위치']);
+    await expect(page.locator('.broadcast-platform')).toHaveAttribute('aria-busy', 'true');
+    await expect(page.locator('.saved-broadcast')).toHaveCount(0);
+  } finally {
+    check.resolve();
+  }
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
+  await expect(page.locator('.broadcast-platform')).toHaveCount(0);
+  expect(
+    await page.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith('mbr_broadcast_badge_')))
+  ).toEqual([]);
+  expect(restores).toEqual([]);
+  expect((await provider(page)).active).toEqual([]);
+});
+
 test('saved connections can be erased with the broadcast switch off and no active room', async ({ page, context }) => {
   await openSettings(page);
   await setBroadcast(page, true);
@@ -1365,15 +1436,21 @@ test('saved connections can be erased with the broadcast switch off and no activ
   await setBroadcast(page, false);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
   await expect(page.locator('.paused-broadcast')).toBeVisible();
+  // A login saved by an earlier version has its cookie but no local badge hint.
+  await page.evaluate(() => localStorage.removeItem('mbr_broadcast_badge_toonation'));
   const next = await context.newPage();
   const requests = [];
   next.on('request', (request) => requests.push(new URL(request.url()).pathname));
   await openSettings(next);
   await next.locator('#settings-tabs-tab-broadcast').click();
   await expect(next.locator('.saved-broadcast')).toContainText('투네이션');
+  expect(await next.evaluate(() => Number(localStorage.getItem('mbr_broadcast_badge_toonation')) > Date.now())).toBe(
+    true
+  );
   await expect(next.locator('#chkBroadcast')).not.toBeChecked();
   await next.locator('.saved-broadcast button').click();
   await expect(next.locator('.saved-broadcast')).toHaveCount(0);
+  expect(await next.evaluate(() => localStorage.getItem('mbr_broadcast_badge_toonation'))).toBeNull();
   expect(requests).not.toContain('/api/rooms');
   expect(requests.some((path) => path.endsWith('/restore'))).toBe(false);
   expect((await context.cookies()).filter((cookie) => cookie.name.includes('mr_saved_'))).toHaveLength(0);

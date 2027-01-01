@@ -109,7 +109,7 @@ test('name and winner sections stay distinct and usable in compact settings', as
 test('input validation, keyboard tabs and local sponsor persistence', async ({ page }) => {
   await page.goto('/');
   await openSettings(page);
-  await expect(page.getByRole('tab', { name: '일반' })).toHaveAttribute('aria-selected', 'true');
+  await expect(page.getByRole('tab', { name: '게임', exact: true })).toHaveAttribute('aria-selected', 'true');
   for (const invalid of ['가온,나리*0', '가온*1001']) {
     await setNames(page, invalid);
     await expect(page.locator('#btnStart')).toBeDisabled();

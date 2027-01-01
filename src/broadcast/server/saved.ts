@@ -1,7 +1,6 @@
-import type { Platform } from '../platforms';
+import { type Platform, REMEMBER_SECONDS } from '../platforms';
 import type { BroadcastBindings } from './authorization';
 
-export const REMEMBER_SECONDS = 30 * 24 * 60 * 60;
 const name = (source: Platform, secure: boolean) => `${secure ? '__Host-' : ''}mr_saved_${source}`;
 
 export function readSavedCookie(request: Request, source: Platform, secure: boolean): string | undefined {

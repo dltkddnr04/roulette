@@ -34,7 +34,7 @@ export function SettingsPanel({
   const tabs: readonly SettingsTabDefinition[] = [
     {
       id: 'general',
-      label: 'General',
+      label: 'Game',
       content: <GeneralSettings {...generalSettings} />,
     },
     {

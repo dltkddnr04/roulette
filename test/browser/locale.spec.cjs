@@ -14,19 +14,25 @@ async function environmentSettings(page) {
 test('language selection preserves participant input and survives reload', async ({ page }) => {
   await page.goto('/');
   const picker = await environmentSettings(page);
+  const game = page.locator('#settings-tabs-tab-general');
+  await expect(game).toHaveAccessibleName('게임');
   await expect(picker).toHaveAccessibleName('언어');
   await expect(picker.locator('option')).toHaveCount(4);
   const names = page.locator('#in_names');
   await names.fill('Alpha,Beta');
   await picker.selectOption('ja');
   await expect(page.locator('html')).toHaveAttribute('lang', 'ja');
+  await expect(game).toHaveAccessibleName('ゲーム');
   await expect(names).toHaveValue('Alpha,Beta');
   await expect(page.getByRole('button', { name: '開始', exact: true })).toBeVisible();
   await page.reload();
   await environmentSettings(page);
   await expect(page.locator('html')).toHaveAttribute('lang', 'ja');
   await expect(picker).toHaveValue('ja');
+  await picker.selectOption('en');
+  await expect(game).toHaveAccessibleName('Game');
   await picker.selectOption('ko');
+  await expect(game).toHaveAccessibleName('게임');
   await expect(page.getByRole('button', { name: '시작', exact: true })).toBeVisible();
   await picker.selectOption('auto');
   await expect(page.locator('html')).toHaveAttribute('lang', 'ko');

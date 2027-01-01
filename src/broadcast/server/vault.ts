@@ -1,9 +1,8 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Platform } from '../platforms';
+import { type Platform, REMEMBER_SECONDS } from '../platforms';
 import { type BroadcastBindings, type Credentials, GrantError } from './authorization';
 import { field } from './http';
 import { isOAuth, oauth } from './routes';
-import { REMEMBER_SECONDS } from './saved';
 import { alertboxUrl } from './toonation';
 
 type Sealed = { expires: number; iv: ArrayBuffer; ciphertext: ArrayBuffer };
