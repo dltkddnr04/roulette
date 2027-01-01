@@ -70,3 +70,34 @@ test('an active claim keeps its profile until the terminal transaction finishes'
   assert.equal((await store.load()).at(-1).type, 'drawCancelled');
   await owner.dispose();
 });
+
+test('an empty first read in a late tab cannot overwrite the default profile renamed by another tab', async (t) => {
+  const { IDBFactory } = require('fake-indexeddb');
+  const { IndexedDbFairnessStore } = load('src/fairnessStore.ts');
+  globalThis.indexedDB = new IDBFactory();
+  const first = new IndexedDbFairnessStore();
+  const late = new IndexedDbFairnessStore();
+  t.after(() => {
+    first.close();
+    late.close();
+  });
+  const read = late.request.bind(late);
+  const paused = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  late.request = async (...args) => {
+    const rows = await read(...args);
+    if (args[0] === 'readonly' && args[2] === 'profiles' && rows.length === 0) {
+      paused.resolve();
+      await release.promise;
+    }
+    return rows;
+  };
+  const pending = late.loadProfiles();
+  await paused.promise;
+  const [profile] = await first.loadProfiles();
+  const renamed = { ...profile, name: 'League', updatedAt: profile.updatedAt + 5 };
+  await first.saveProfile(renamed);
+  release.resolve();
+  assert.deepEqual(await pending, [renamed]);
+  assert.deepEqual(await first.loadProfiles(), [renamed]);
+});

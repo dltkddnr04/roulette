@@ -126,6 +126,18 @@ export function validateProfile(value: unknown): FairnessProfile {
   };
 }
 
+export function readProfiles(records: readonly unknown[]): FairnessProfile[] {
+  const profiles: FairnessProfile[] = [];
+  for (const record of records) {
+    try {
+      profiles.push(validateProfile(record));
+    } catch {
+      // Bad metadata never prevents recovery of unrelated event histories.
+    }
+  }
+  return profiles.sort(profileOrder);
+}
+
 export function profileOrder(left: FairnessProfile, right: FairnessProfile): number {
   return left.createdAt - right.createdAt || left.id.localeCompare(right.id);
 }

@@ -30,6 +30,7 @@ import {
   profileIdOrDefault,
   profileMatches,
   profileOrder,
+  readProfiles,
   storageUnavailable,
   validateProfile,
   validateReservation,
@@ -274,27 +275,31 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
 
   async loadProfiles(): Promise<FairnessProfile[]> {
     const records = await this.request<unknown[]>('readonly', (store) => store.getAll(), PROFILE_STORE_NAME);
-    const profiles: FairnessProfile[] = [];
-    records.forEach((record) => {
-      try {
-        profiles.push(validateProfile(record));
-      } catch {
-        // Ignore malformed metadata. The event log remains recoverable and a
-        // fresh default profile is created below when no valid profile exists.
-      }
+    const profiles = readProfiles(records);
+    if (profiles.some((profile) => profile.id === DEFAULT_FAIRNESS_PROFILE_ID)) return profiles;
+
+    // A first visit can race another tab's bootstrap and rename. Recheck
+    // inside a write transaction so an earlier empty read cannot undo it.
+    const database = await this.open();
+    return runTransaction<FairnessProfile[]>(database, PROFILE_STORE_NAME, 'readwrite', (scope) => {
+      const store = scope.store(PROFILE_STORE_NAME);
+      scope.onSuccess(store.getAll(), (records) => {
+        const current = readProfiles(records);
+        if (!current.some((profile) => profile.id === DEFAULT_FAIRNESS_PROFILE_ID)) {
+          const now = Date.now();
+          const profile = {
+            id: DEFAULT_FAIRNESS_PROFILE_ID,
+            name: DEFAULT_FAIRNESS_PROFILE_NAME,
+            createdAt: now,
+            updatedAt: now,
+          };
+          store.put(profile);
+          current.push(profile);
+          current.sort(profileOrder);
+        }
+        scope.result(current);
+      });
     });
-    if (!profiles.some((profile) => profile.id === DEFAULT_FAIRNESS_PROFILE_ID)) {
-      const now = Date.now();
-      const profile: FairnessProfile = {
-        id: DEFAULT_FAIRNESS_PROFILE_ID,
-        name: DEFAULT_FAIRNESS_PROFILE_NAME,
-        createdAt: now,
-        updatedAt: now,
-      };
-      await this.saveProfile(profile);
-      profiles.push(profile);
-    }
-    return profiles.sort(profileOrder);
   }
 
   async saveProfile(profile: FairnessProfile): Promise<void> {
