@@ -4,35 +4,21 @@ import { useGameSettings } from './app/useGameSettings';
 import { useGuestCatchUp } from './app/useGuestCatchUp';
 import { useManagementSettings } from './app/useManagementSettings';
 import { useParticipantEditor } from './app/useParticipantEditor';
+import { useRoomSession } from './app/useRoomSession';
 import { useRouletteEvents } from './app/useRouletteEvents';
 import { useSharedPlayback } from './app/useSharedPlayback';
 import { useStableEvent } from './app/useStableEvent';
-import { BroadcastHost } from './broadcast/host';
 import { LanguagePicker, useLocale } from './components/LanguagePicker';
 import { RoomNotifications } from './components/RoomNotifications';
-import { type SharedRoomGuestSessionState, SharedRoomPanel } from './components/SharedRoomPanel';
+import { SharedRoomPanel } from './components/SharedRoomPanel';
 import { ParticipantInput } from './components/settings/ParticipantInput';
 import { ParticipantRoster } from './components/settings/ParticipantRoster';
 import { SettingsPanel } from './components/settings/SettingsPanel';
 import { translate } from './localization';
-import { modeAfterToggle, participantControls } from './room/client/sourceState';
+import { participantControls } from './room/client/sourceState';
 import type { Roulette } from './roulette';
-import {
-  createRoomJoinUrl,
-  getRoomCodeFromLocation,
-  SharedRoomClient,
-  type SharedRoomClientEvent,
-  type SharedRoomConnectionStatus,
-} from './sharedRoomClient';
-import {
-  hasRoomSource,
-  type RoomMode,
-  type RoomRosterAction,
-  type RoomSnapshot,
-  type RoomSource,
-  type ScheduledRound,
-  type SharedPlaybackPatch,
-} from './sharedRoomProtocol';
+import type { SharedRoomClient, SharedRoomClientEvent } from './sharedRoomClient';
+import type { RoomRosterAction, ScheduledRound, SharedPlaybackPatch } from './sharedRoomProtocol';
 import { type GamePreferences, readGamePreferences, writeGamePreferences } from './utils/gamePreferences';
 
 function Toast({ message }: { message: string }) {
@@ -48,52 +34,7 @@ export function App({ roulette }: { roulette: Roulette }) {
     writeGamePreferences(preferencesRef.current);
   }, []);
   const ready = roulette.isReady;
-  const initialRoomCode = getRoomCodeFromLocation();
-  const [roomRouteActive, setRoomRouteActive] = useState(initialRoomCode !== null);
-  const [roomClient, setSharedClient] = useState<SharedRoomClient | null>(() =>
-    initialRoomCode ? SharedRoomClient.forGuest(initialRoomCode) : SharedRoomClient.restoreHost()
-  );
-  const [guestSessionState, setGuestSessionState] = useState<SharedRoomGuestSessionState>(() => {
-    if (roomClient?.role !== 'guest') return 'joined';
-    return roomClient.currentParticipantId ? 'restoring' : 'error';
-  });
-  const [sharedSnapshot, setSharedSnapshot] = useState<RoomSnapshot | null>(() => roomClient?.currentSnapshot ?? null);
-  const [sharedConnectionStatus, setSharedConnectionStatus] = useState<SharedRoomConnectionStatus>(
-    roomClient?.status ?? 'idle'
-  );
-  // A parked host keeps only the room connection and its in-memory logins.
-  // The game, editor and playback controls are fully local while it is parked.
-  const standby = sharedSnapshot?.mode === 'standby';
-  const sharedClient = standby ? null : roomClient;
-  const guestMode = sharedClient?.role === 'guest' || roomRouteActive;
-  const broadcast = useMemo(
-    () => (roomClient?.role === 'host' ? new BroadcastHost(roomClient, preferencesRef.current.notifications) : null),
-    [roomClient]
-  );
-  const { applyWinnerSetting, generalSettings, environmentSettings, showPhotos, changeShowPhotos, notifications } =
-    useGameSettings(roulette, ready, initialPreferences, savePreferences, broadcast, guestMode);
-  useEffect(() => () => broadcast?.dispose(), [broadcast]);
-  useEffect(() => {
-    if (sharedConnectionStatus === 'closed') broadcast?.dispose();
-  }, [broadcast, sharedConnectionStatus]);
-  // A restored room owns its previous roster but no provider sockets. Keep
-  // the switch off until an explicit start, even when sessionStorage survived.
-  const [restoredHost, setRestoredHost] = useState(roomClient?.role === 'host');
-  const requestedBroadcast = useRef(false);
-  useEffect(() => {
-    if (
-      requestedBroadcast.current &&
-      broadcast &&
-      sharedConnectionStatus === 'connected' &&
-      hasRoomSource(sharedSnapshot?.mode, 'broadcast')
-    ) {
-      requestedBroadcast.current = false;
-      void broadcast.activate();
-    }
-  }, [broadcast, sharedConnectionStatus, sharedSnapshot?.mode]);
   const [sharedError, setSharedError] = useState<string | null>(null);
-  const [sharedCreating, setSharedCreating] = useState(false);
-  const [pendingMode, setPendingMode] = useState<RoomMode | null>(null);
   const [sharedRound, setSharedRound] = useState<ScheduledRound | null>(null);
   const [sharedPreparing, setSharedPreparing] = useState(false);
   const [settingsHidden, setSettingsHidden] = useState(false);
@@ -102,7 +43,6 @@ export function App({ roulette }: { roulette: Roulette }) {
   const [toastId, setToastId] = useState(0);
   const toastTimer = useRef<number | null>(null);
   const mounted = useRef(false);
-  const roomCreationRequest = useRef(0);
   const hostRound = useMemo(
     () =>
       new HostRound(roulette, {
@@ -121,6 +61,44 @@ export function App({ roulette }: { roulette: Roulette }) {
       }),
     [roulette]
   );
+  const {
+    roomClient,
+    sharedClient,
+    standby,
+    snapshot: sharedSnapshot,
+    connectionStatus: sharedConnectionStatus,
+    guestSessionState,
+    setGuestSessionState,
+    routeCode,
+    guestMode,
+    broadcast,
+    restoredHost,
+    creating: sharedCreating,
+    pendingMode,
+    toggleSource: handleRoomSource,
+    stop: handleStopSharedRoom,
+    leave: handleLeaveSharedRoom,
+    join: handleJoinRoomByCode,
+  } = useRoomSession({
+    roulette,
+    notifications: () => preferencesRef.current.notifications,
+    isLocked: () => sharedControlsLocked,
+    onEvent: (detail, client) => onRoom(detail, client),
+    onSync: (client) => {
+      if (!client.currentSnapshot) return;
+      if (client.role === 'host') applySharedRoster(client.currentSnapshot);
+      else requestLateJoinCatchUp(client.currentSnapshot.scheduledRound);
+    },
+    onError: setSharedError,
+    captureNames: () => captureLocalNames(),
+    forgetNames: () => forgetLocalNames(),
+    restoreNames: () => {
+      restoreLocalNamesIfSafe(true, true);
+    },
+    releaseGame: (reason) => releaseGame(reason),
+  });
+  const { applyWinnerSetting, generalSettings, environmentSettings, showPhotos, changeShowPhotos, notifications } =
+    useGameSettings(roulette, ready, initialPreferences, savePreferences, broadcast, guestMode);
   const guestResultRef = useRef<{ roundId: string; winners: string[] } | null>(null);
   const showToast = useCallback((message: string) => {
     if (!mounted.current) return;
@@ -232,7 +210,6 @@ export function App({ roulette }: { roulette: Roulette }) {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      roomCreationRequest.current++;
       if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
       void hostRound.reset('Shared room view closed');
     };
@@ -302,11 +279,8 @@ export function App({ roulette }: { roulette: Roulette }) {
           clearGuestCatchUp();
         setGuestSessionState(guestCatchUpRef.current?.state === 'running' ? 'catching-up' : 'joined');
         setSharedError(null);
-      } else {
-        setPendingMode((target) => (target === snapshot.mode ? null : target));
       }
 
-      setSharedSnapshot(snapshot);
       if (snapshot.mode === 'standby') {
         setSharedRound(null);
         return;
@@ -333,7 +307,6 @@ export function App({ roulette }: { roulette: Roulette }) {
     ) => {
       switch (detail.type) {
         case 'result':
-          setSharedSnapshot(detail.snapshot);
           setSharedRound(detail.snapshot.scheduledRound ?? null);
           if (sharedClient.role === 'guest' && detail.result) {
             const localResult = guestResultRef.current;
@@ -355,7 +328,6 @@ export function App({ roulette }: { roulette: Roulette }) {
               ? `Shared room closed: ${detail.reason}`
               : `Shared round cancelled: ${detail.reason}`
           );
-          setSharedSnapshot(detail.snapshot);
           setSharedRound(null);
           setSharedError(detail.reason);
           break;
@@ -369,7 +341,6 @@ export function App({ roulette }: { roulette: Roulette }) {
             showToast(detail.message);
             break;
           }
-          setPendingMode(null);
           if (sharedClient.role === 'guest') setGuestSessionState('error');
           cancelLocalPreparation(detail.message);
           setSharedError(detail.message);
@@ -378,15 +349,8 @@ export function App({ roulette }: { roulette: Roulette }) {
     }
   );
 
-  const onRoom = useStableEvent((event: Event) => {
-    const sharedClient = roomClient;
-    if (!sharedClient || event.currentTarget !== sharedClient) return;
-    const detail = (event as CustomEvent<SharedRoomClientEvent>).detail;
+  const onRoom = useStableEvent((detail: SharedRoomClientEvent, sharedClient: SharedRoomClient) => {
     switch (detail.type) {
-      case 'connection':
-        setSharedConnectionStatus(detail.status);
-        if (detail.status !== 'connected') setPendingMode(null);
-        break;
       case 'snapshot':
       case 'joined':
       case 'scheduled':
@@ -416,36 +380,6 @@ export function App({ roulette }: { roulette: Roulette }) {
     }
   });
 
-  const syncCurrentRoom = useStableEvent((sharedClient: SharedRoomClient) => {
-    setSharedConnectionStatus(sharedClient.status);
-    if (sharedClient.currentSnapshot) {
-      setSharedSnapshot(sharedClient.currentSnapshot);
-      setSharedRound(
-        sharedClient.currentSnapshot.mode === 'standby' ? null : (sharedClient.currentSnapshot.scheduledRound ?? null)
-      );
-      if (sharedClient.role === 'host') applySharedRoster(sharedClient.currentSnapshot);
-      else requestLateJoinCatchUp(sharedClient.currentSnapshot.scheduledRound);
-    }
-  });
-
-  useEffect(() => {
-    if (!roomClient) return;
-    let active = true;
-    roomClient.addEventListener('room', onRoom);
-    syncCurrentRoom(roomClient);
-    if (roomClient.status === 'idle') {
-      void roomClient.connect().catch((error) => {
-        if (!active) return;
-        if (roomClient.role === 'guest') setGuestSessionState('error');
-        setSharedError(error instanceof Error ? error.message : 'Shared room could not reconnect');
-      });
-    }
-    return () => {
-      active = false;
-      roomClient.removeEventListener('room', onRoom);
-    };
-  }, [roomClient, onRoom, syncCurrentRoom]);
-
   useEffect(() => {
     if (!ready || sharedClient?.role !== 'guest') return;
     requestLateJoinCatchUp(sharedClient.currentSnapshot?.scheduledRound ?? undefined);
@@ -463,136 +397,19 @@ export function App({ roulette }: { roulette: Roulette }) {
     refreshFairness,
   });
 
-  const handleCreateSharedRoom = async (source: RoomSource) => {
-    if (sharedCreating || sharedClient?.role === 'host' || roulette.roundState === 'running') return;
-    const request = ++roomCreationRequest.current;
-    setSharedCreating(true);
-    setPendingMode(source);
-    setSharedError(null);
-    captureLocalNames();
-    try {
-      const client = await SharedRoomClient.createHost(source);
-      if (!mounted.current || request !== roomCreationRequest.current) {
-        client.closeRoom();
-        client.disconnect();
-        return;
-      }
-      setSharedClient(client);
-      setSharedSnapshot(client.currentSnapshot);
-      setSharedConnectionStatus(client.status);
-      setSharedError(null);
-    } catch (error) {
-      if (!mounted.current || request !== roomCreationRequest.current) return;
-      forgetLocalNames();
-      setSharedError(error instanceof Error ? error.message : 'Shared room could not be created');
-    } finally {
-      if (mounted.current && request === roomCreationRequest.current) {
-        setSharedCreating(false);
-        setPendingMode(null);
-      }
-    }
-  };
-
-  const handleStopSharedRoom = useStableEvent((standbyHost?: BroadcastHost) => {
-    const sharedClient = roomClient;
-    if (!mounted.current || sharedClient?.role !== 'host') return;
-    // A saved-login deletion can finish after the host has resumed QR sharing
-    // or opened a different room. Only release the original parked session.
-    if (
-      standbyHost &&
-      (standbyHost !== broadcast || pendingMode !== null || sharedClient.currentSnapshot?.mode !== 'standby')
-    )
-      return;
-    requestedBroadcast.current = false;
-    setRestoredHost(false);
-    const preparedCancellation = hostRound.reset('Shared room stopped');
-    if (sharedRound?.status === 'scheduled') sharedClient.cancelRound(sharedRound.roundId);
-    sharedClient.closeRoom();
-    sharedClient.disconnect();
-    setSharedClient(null);
-    setRoomRouteActive(false);
-    setSharedSnapshot(null);
-    setSharedRound(null);
-    setSharedCreating(false);
-    setPendingMode(null);
-    setSharedError(null);
+  const releaseGame = (reason: string) => {
+    const cancellation = hostRound.reset(reason);
     clearAppliedRoster();
+    clearGuestCatchUp();
     guestPreparedRoundRef.current = null;
     guestStartedRoundRef.current = null;
-    clearGuestCatchUp();
     sharedPlaybackRoundRef.current = null;
     sharedPlaybackSequenceRef.current = -1;
     setGuestPlaybackRoundId(null);
-    if (preparedCancellation) {
-      const request = roomCreationRequest.current;
-      void preparedCancellation.then(() => {
-        if (mounted.current && request === roomCreationRequest.current) restoreLocalNamesIfSafe(true, true);
-      });
-    } else {
-      restoreLocalNamesIfSafe(true, true);
-    }
-  });
-
-  const handleRoomSource = (source: RoomSource, enabled: boolean) => {
-    if (sharedControlsLocked) return;
-    if (source === 'broadcast') {
-      setRestoredHost(false);
-      if (restoredHost && enabled && hasRoomSource(roomClient?.currentSnapshot?.mode, source)) {
-        void broadcast?.activate();
-        return;
-      }
-      requestedBroadcast.current = enabled;
-    }
-    if (!roomClient) {
-      if (enabled) void handleCreateSharedRoom(source);
-      return;
-    }
-    const mode = roomClient.currentSnapshot?.mode;
-    if (!mode || roomClient.status !== 'connected') return;
-    if (enabled === hasRoomSource(mode, source)) return;
-    if (!enabled && mode !== 'both' && !broadcast?.hasSessions()) {
-      handleStopSharedRoom();
-      return;
-    }
-    if (mode === 'standby') {
-      if (roulette.roundState === 'running') return;
-      captureLocalNames();
-    }
-    const target = modeAfterToggle(mode, source, enabled);
-    setPendingMode(target);
-    setSharedError(null);
-    try {
-      roomClient.changeRoster(target);
-    } catch {
-      setPendingMode(null);
-      setSharedError('Shared room is not connected');
-    }
-  };
-
-  const handleJoinRoomByCode = (roomCode: string) => {
-    window.location.assign(createRoomJoinUrl(roomCode));
-  };
-
-  const handleLeaveSharedRoom = () => {
-    const roomCode = sharedClient?.role === 'guest' ? sharedClient.roomCode : null;
-    clearGuestCatchUp();
-    sharedClient?.leave();
-    sharedClient?.disconnect();
-    setSharedClient(null);
-    setRoomRouteActive(false);
-    setSharedSnapshot(null);
     setSharedRound(null);
-    setSharedError(null);
-    guestPreparedRoundRef.current = null;
-    guestStartedRoundRef.current = null;
-    sharedPlaybackRoundRef.current = null;
-    sharedPlaybackSequenceRef.current = -1;
-    setGuestPlaybackRoundId(null);
-    if (roomCode) {
-      window.location.assign(createRoomJoinUrl(roomCode));
-    } else {
-      window.history.replaceState(null, '', `${window.location.pathname}${window.location.hash}`);
-    }
+    setSharedPreparing(false);
+    setSettingsHidden(false);
+    return cancellation;
   };
 
   const onStart = () => {
@@ -679,7 +496,7 @@ export function App({ roulette }: { roulette: Roulette }) {
           client={sharedClient}
           snapshot={sharedSnapshot}
           connectionStatus={sharedConnectionStatus}
-          roomCode={roomRouteActive ? initialRoomCode : null}
+          roomCode={routeCode}
           roundStatus={sharedRound?.status ?? sharedSnapshot?.scheduledRound?.status ?? null}
           playbackActive={guestPlaybackRoundId !== null && guestPlaybackRoundId === activeSharedRoundId}
           guestSessionState={guestSessionState}

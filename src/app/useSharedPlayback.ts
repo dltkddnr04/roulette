@@ -33,6 +33,20 @@ export function useSharedPlayback({
   const sharedPlaybackSequenceRef = useRef(-1);
   const [guestPlaybackRoundId, setGuestPlaybackRoundId] = useState<string | null>(null);
 
+  const startGuestRound = useStableEvent(async (roundId: string) => {
+    if (guestStartedRoundRef.current === roundId) return;
+    guestStartedRoundRef.current = roundId;
+    setGuestPlaybackRoundId(roundId);
+    try {
+      await roulette.start();
+    } catch (error) {
+      if (guestStartedRoundRef.current !== roundId) return;
+      guestStartedRoundRef.current = null;
+      setGuestPlaybackRoundId((current) => (current === roundId ? null : current));
+      setSharedError(error instanceof Error ? error.message : 'Shared round could not start');
+    }
+  });
+
   const handlePlaybackEvent = useStableEvent(
     (detail: PlaybackEvent, sharedClient: SharedRoomClient, catchUpRunningRoundId: string | null) => {
       switch (detail.type) {
@@ -54,14 +68,7 @@ export function useSharedPlayback({
               guestPreparedRoundRef.current === detail.round.roundId &&
               guestStartedRoundRef.current !== detail.round.roundId
             ) {
-              guestStartedRoundRef.current = detail.round.roundId;
-              setGuestPlaybackRoundId(detail.round.roundId);
-              void Promise.resolve(roulette.start()).catch((error) => {
-                if (guestStartedRoundRef.current !== detail.round.roundId) return;
-                guestStartedRoundRef.current = null;
-                setGuestPlaybackRoundId((current) => (current === detail.round.roundId ? null : current));
-                setSharedError(error instanceof Error ? error.message : 'Shared round could not start');
-              });
+              void startGuestRound(detail.round.roundId);
             }
           }
           break;
@@ -171,19 +178,11 @@ export function useSharedPlayback({
       if (sharedClient.role === 'host') {
         hostRound.activate(sharedClient, round);
       } else {
-        if (guestStartedRoundRef.current === round.roundId) return;
-        guestStartedRoundRef.current = round.roundId;
-        setGuestPlaybackRoundId(round.roundId);
-        void Promise.resolve(roulette.start()).catch((error) => {
-          if (guestStartedRoundRef.current !== round.roundId) return;
-          guestStartedRoundRef.current = null;
-          setGuestPlaybackRoundId((current) => (current === round.roundId ? null : current));
-          setSharedError(error instanceof Error ? error.message : 'Shared round could not start');
-        });
+        void startGuestRound(round.roundId);
       }
     });
     return cancel;
-  }, [hostRound, ready, roulette, sharedClient, sharedRound?.roundId, sharedRound?.startAt]);
+  }, [hostRound, ready, roulette, sharedClient, startGuestRound, sharedRound?.roundId, sharedRound?.startAt]);
 
   return {
     guestPreparedRoundRef,
