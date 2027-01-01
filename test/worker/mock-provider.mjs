@@ -58,7 +58,7 @@ export class MockProvider {
     const upgrade = req.headers.get('upgrade') === 'websocket';
     const auth = req.headers.get('authorization');
     if (url.pathname.startsWith('/api/__fixture__/')) {
-      const { source, frames } = await req.json();
+      const { source, frames, disconnect } = await req.json();
       if (!source)
         return Response.json({
           active: [...this.sockets.keys()].sort(),
@@ -69,7 +69,8 @@ export class MockProvider {
         });
       const socket = this.sockets.get(source);
       if (!socket) return new Response(null, { status: 409 });
-      for (const frame of frames) socket.send(frame);
+      if (disconnect) socket.close(1000, 'fixture disconnect');
+      else for (const frame of frames) socket.send(frame);
       return done();
     }
     if (url.href === 'https://toon.at/widget/alertbox/fixture-key' && req.method === 'GET')

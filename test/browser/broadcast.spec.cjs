@@ -526,6 +526,56 @@ test('changing live chat and donation switches filters independent events withou
   await expect(donation).toBeDisabled();
 });
 
+test('provider disconnects pulse the affected badge and resume without repeating donations or login', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  await fakeLogins(context, baseURL);
+  await openSettings(page);
+  await setBroadcast(page, true);
+  const sources = ['chzzk', 'twitch', 'toonation'];
+  for (const source of sources) await link(page, source);
+  await page.locator('.broadcast-x').click();
+  const linked = await provider(page);
+  await gift(page, 'first', 'Moon', 4200);
+  await expectRoster(page, 'Moon*4');
+
+  // Record the short retry window within the page, independently of test-runner scheduling.
+  await page.locator('.broadcast-open').evaluate((button) => {
+    window.retries = [];
+    const changes = new MutationObserver(() => {
+      const pending = button.querySelectorAll('.broadcast-platform[aria-busy=true]');
+      for (const badge of pending) {
+        if (getComputedStyle(badge).animationName !== 'none') {
+          window.retries.push([badge.textContent, badge.title, pending.length]);
+        }
+      }
+    });
+    changes.observe(button, { attributes: true, subtree: true, childList: true });
+  });
+  const live = page.locator('.broadcast-open .broadcast-platform[aria-busy=false]');
+  for (const [index, source] of sources.entries()) {
+    const response = await page.request.post('/api/__fixture__/events', { data: { source, disconnect: true } });
+    expect(response.ok()).toBe(true);
+    await expect
+      .poll(() => page.evaluate(() => window.retries))
+      .toContainEqual([platformNames('ko')[index], '다시 연결하는 중…', 1]);
+    await expect(live).toHaveText(platformNames('ko'));
+    await expect(live.nth(index)).toHaveCSS('animation-name', 'none');
+  }
+  const resumed = await provider(page);
+  expect(resumed.active).toEqual(linked.active);
+  expect(resumed.exchanges).toBe(linked.exchanges);
+  await gift(page, 'first', 'Moon', 4200);
+  await gift(page, 'second', 'Moon', 1200);
+  await expectRoster(page, 'Moon*5');
+  await provider(page, 'twitch', events.twitch);
+  await provider(page, 'chzzk', events.chzzk);
+  await expect.poll(() => page.evaluate(() => window.roulette.getCount())).toBe(12);
+  await setBroadcast(page, false);
+});
+
 test('account logins and an alert URL feed one multiplayer roster without leaking credentials', async ({
   context,
   page,
