@@ -136,6 +136,7 @@ export class ReservationCatalog {
   private readonly ready = new Map<string, DurableFairnessReservation>();
   private readonly verified = new WeakSet<DurableFairnessReservation>();
   private version = 0;
+  private readonly writes = new WeakMap<FairnessSearchContext, Map<Seed | null, Promise<DurableFairnessReservation>>>();
   readonly claimed = new Map<string, ClaimedFairnessReservation>();
 
   constructor(
@@ -183,6 +184,26 @@ export class ReservationCatalog {
       if (allowPersistedSeed) fallback ??= reservation;
     }
     return fallback;
+  }
+
+  /** The context object already owns the serialized policy key. Reuse its
+   * identity instead of copying and hashing a large JSON string per write. */
+  coalesceWrite(
+    context: FairnessSearchContext,
+    seed: Seed,
+    write: () => Promise<DurableFairnessReservation>
+  ): Promise<DurableFairnessReservation> {
+    const key = context.mustSearch ? null : seed;
+    let group = this.writes.get(context);
+    if (!group) {
+      group = new Map();
+      this.writes.set(context, group);
+    }
+    const pending = group.get(key);
+    if (pending) return pending;
+    const job = write().finally(() => group.delete(key));
+    group.set(key, job);
+    return job;
   }
 
   /** Select a canonical record from the read taken while holding the write lock.

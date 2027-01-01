@@ -202,3 +202,62 @@ test('a claimed search cannot be confirmed with a different marble by omitting c
     ['drawPrepared', 'drawFailed']
   );
 });
+
+test('an immediate disable supersedes an unresolved enable and writes no participant history', async () => {
+  const store = new InMemoryFairnessStore();
+  const coordinator = new FairnessCoordinator({ store });
+  coordinator.setCurrentParticipantInputs(request().participantInputs);
+  const enabling = coordinator.setEnabled(true);
+  await coordinator.setEnabled(false);
+  await enabling;
+  assert.equal(coordinator.getFairnessEnabled(), false);
+  assert.deepEqual(await store.load(), []);
+  await coordinator.dispose();
+});
+
+test('superseding inputs before the first await cannot republish an obsolete precompute', async () => {
+  const { coordinator, store } = await setup({}, 'open');
+  const pending = coordinator.precompute(request());
+  coordinator.setCurrentParticipantInputs(['C', 'D']);
+  await assert.rejects(pending, { name: 'FairnessCancelledError' });
+  await coordinator.getState();
+  assert.deepEqual(await store.loadReservations(), []);
+  assert.deepEqual(
+    (await coordinator.getState()).participants.filter((p) => p.active).map((p) => p.displayName),
+    ['C', 'D']
+  );
+  await coordinator.dispose();
+});
+
+test('cancelling while the reservation list loads cannot restart the cancelled plan', async () => {
+  const { coordinator, store } = await setup({}, 'open');
+  const started = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const read = store.loadReservations.bind(store);
+  store.loadReservations = async (profile) => {
+    started.resolve();
+    await resume.promise;
+    return read(profile);
+  };
+  const pending = coordinator.precompute(request());
+  await started.promise;
+  coordinator.invalidatePrecompute();
+  resume.resolve();
+  await assert.rejects(pending, { name: 'FairnessCancelledError' });
+  assert.deepEqual(await store.loadReservations(), []);
+  await coordinator.dispose();
+});
+
+test('concurrent identical callers share one physical reservation write', async () => {
+  const { coordinator, store } = await setup({}, 'open');
+  let writes = 0;
+  const reserve = store.reserve.bind(store);
+  store.reserve = async (row) => {
+    writes++;
+    return reserve(row);
+  };
+  const plans = await Promise.all(Array.from({ length: 5 }, () => coordinator.precompute(request())));
+  assert.equal(writes, 1);
+  assert.equal(new Set(plans.map((plan) => plan.reservationId)).size, 1);
+  await coordinator.dispose();
+});

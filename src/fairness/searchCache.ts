@@ -43,6 +43,11 @@ export class SearchCache {
     if (this.closed || this.revision !== generation) throw new FairnessCancelledError();
   }
 
+  assertContext(context: FairnessSearchContext) {
+    this.assertCurrent(context.generation);
+    if (this.context !== context) throw new FairnessCancelledError();
+  }
+
   lookup(request: FairnessStartRequest, generation = this.revision): FairnessSearchContext | null {
     const context = this.context;
     return context && context.generation === generation && sameSearchRequest(context.request, request) ? context : null;
@@ -102,8 +107,7 @@ export class SearchCache {
     draft: (seed: Seed) => PreparedDrawDraft
   ): Promise<SearchCandidate> {
     const { generation, key } = context;
-    this.assertCurrent(generation);
-    if (context !== this.context) throw new FairnessCancelledError();
+    this.assertContext(context);
     if (this.candidate && (context.mustSearch || this.candidate.seed === seed)) {
       this.diagnostic('search.cache-hit', { generation, key });
       return Promise.resolve(this.candidate);

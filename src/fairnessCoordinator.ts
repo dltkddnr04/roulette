@@ -131,7 +131,7 @@ export class FairnessCoordinator {
   private error: string | null = null;
   private operationToken = 0;
   private readonly reservations: ReservationCatalog;
-  private readonly reservationWrites = new Map<string, Promise<DurableFairnessReservation>>();
+  private enableRequest = 0;
 
   constructor(options: FairnessCoordinatorOptions = {}) {
     this.store = options.store ?? new IndexedDbFairnessStore();
@@ -295,8 +295,10 @@ export class FairnessCoordinator {
     await this.ensureLoaded();
     await this.durable.idle;
     await this.mutations.idle;
-    await this.refreshDurableState();
-    if (this.foreignActiveDraw) {
+    this.search.assertCurrent(generation);
+    const refreshed = await this.refreshDurableState();
+    if (!refreshed) this.search.assertCurrent(generation);
+    if (this.foreignActiveDraw || this.reservations.ownsDraw) {
       this.recordDiagnostic('precompute.blocked-active-draw', { generation: this.search.generation });
       return null;
     }
@@ -306,7 +308,7 @@ export class FairnessCoordinator {
     // A context may finish building after another policy mutation invalidated
     // its generation. Never hand that stale context back to the UI, including
     // the strict-balance path where no headless search is awaited.
-    this.search.assertCurrent(generation);
+    this.search.assertContext(context);
     this.recordDiagnostic('precompute.context-ready', {
       generation,
       key: context.key,
@@ -330,8 +332,9 @@ export class FairnessCoordinator {
       return plan;
     }
     const candidate = await this.prepareCandidate(context, requestedSeed);
-    this.search.assertCurrent(generation);
+    this.search.assertContext(context);
     const reservation = await this.ensureDurableReservation(context, candidate);
+    this.search.assertContext(context);
     const plan = this.createPrecomputedPlan(context, candidate.seed, reservation);
     this.recordDiagnostic('precompute.ready', {
       generation,
@@ -564,6 +567,9 @@ export class FairnessCoordinator {
   }
 
   async setEnabled(enabled: boolean): Promise<void> {
+    if (this.shutdown) return;
+    // Even a disable that looks redundant supersedes an enable waiting on storage.
+    const request = ++this.enableRequest;
     if (enabled === this.enabled && (!enabled || this.available)) return;
     const notificationSequence = this.notifications.revision;
     if (!enabled) {
@@ -577,6 +583,7 @@ export class FairnessCoordinator {
     try {
       this.invalidateSearchState();
       await this.ensureLoaded();
+      if (request !== this.enableRequest || this.shutdown) return;
       this.available = true;
       this.error = null;
       this.enabled = true;
@@ -586,10 +593,12 @@ export class FairnessCoordinator {
       writeLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY, 'true');
       const generation = this.search.generation;
       await this.syncCurrentParticipants(false, this.currentInputs, undefined, true, generation);
+      if (!this.enabled || this.shutdown) return;
       this.search.executor.warmUp();
       if (this.notifications.revision === notificationSequence) this.notifyStateChanged();
     } catch (error) {
-      if (error instanceof FairnessCancelledError) return;
+      if (error instanceof FairnessCancelledError || this.shutdown || (!this.enabled && request !== this.enableRequest))
+        return;
       if (isFairnessInputError(error)) {
         this.enabled = false;
         this.error = getErrorMessage(error);
@@ -942,7 +951,7 @@ export class FairnessCoordinator {
       this.assertCurrent(token);
       const candidate = await this.prepareCandidate(context, seed);
       this.assertCurrent(token);
-      this.search.assertCurrent(context.generation);
+      this.search.assertContext(context);
       this.search.consume(context);
       seed = candidate.seed;
       const reservation = await this.ensureDurableReservation(context, candidate);
@@ -1381,7 +1390,7 @@ export class FairnessCoordinator {
     const { reservationId, seed } = reservation;
     const details = { generation, key, reservationId, seed };
     return this.durable.run(async () => {
-      this.search.assertCurrent(generation);
+      this.search.assertContext(context);
       this.assertCurrent(token);
       if (this.reservations.ownsDraw) throw new FairnessStateBusyError();
       const ownership = await this.acquireFairnessDrawOwnership('start', details);
@@ -1395,7 +1404,7 @@ export class FairnessCoordinator {
         if (await this.refreshDurableHistoryIfStale()) throw new FairnessStaleStateError();
         await this.recoverClaimedReservationsWhileOwned(ownership);
         if (this.foreignActiveDraw) throw new FairnessStateBusyError();
-        this.search.assertCurrent(generation);
+        this.search.assertContext(context);
         this.assertCurrent(token);
         phase = 'claim-failed';
         const status = await claim.call(this.store, reservationId, getReservationIdentity(reservation));
@@ -1439,18 +1448,18 @@ export class FairnessCoordinator {
   ): Promise<DurableFairnessReservation | null> {
     const reserve = this.store.reserve;
     if (!reserve || !this.store.discardReadyReservation) return null;
-    this.search.assertCurrent(context.generation);
+    this.search.assertContext(context);
 
-    const requestedSeed = result.seed;
-    const identity = context.mustSearch
-      ? `${context.generation}:${context.key}`
-      : `${context.generation}:${context.key}:${typeof result.seed}:${String(result.seed)}`;
-    const pending = this.reservationWrites.get(identity);
-    if (pending) return pending;
+    const existing = this.findDurableReservation(context, result.seed);
+    if (existing) return existing;
+    return this.reservations.coalesceWrite(context, result.seed, () => this.writeReservation(context, result, reserve));
+  }
 
-    const existing = this.findDurableReservation(context, requestedSeed);
-    if (existing && (context.mustSearch || existing.seed === result.seed)) return existing;
-
+  private writeReservation(
+    context: FairnessSearchContext,
+    result: SearchCandidate,
+    reserve: NonNullable<FairnessEventStore['reserve']>
+  ): Promise<DurableFairnessReservation> {
     // A strict fast-path reservation is tied to the physical seed of this
     // logical round. If that seed changed (for example after an explicit
     // Shuffle), remove the older same-policy reservation instead of leaving
@@ -1478,8 +1487,8 @@ export class FairnessCoordinator {
     // Speculative writes share the same origin lock as interactive edits.
     // Serialize just the write, keeping the potentially long search outside
     // the queue. An edit can supersede this plan while it waits for its turn.
-    const write = this.durable.run(async () => {
-      this.search.assertCurrent(context.generation);
+    return this.durable.run(async () => {
+      this.search.assertContext(context);
       const ownership = await this.acquireFairnessDrawOwnership('reservation-write', {
         generation: context.generation,
         key: context.key,
@@ -1491,9 +1500,9 @@ export class FairnessCoordinator {
         if (await this.refreshDurableHistoryIfStale()) throw new FairnessStaleStateError();
         const records = await this.recoverClaimedReservationsWhileOwned(ownership);
         if (this.foreignActiveDraw) throw new FairnessStateBusyError();
-        this.search.assertCurrent(context.generation);
+        this.search.assertContext(context);
         const persisted = this.reservations.selectForWrite(records, context, this.history.projection, result.seed);
-        this.search.assertCurrent(context.generation);
+        this.search.assertContext(context);
         if (persisted) return persisted;
         await reserve.call(this.store, reservation);
       } catch (error) {
@@ -1507,7 +1516,7 @@ export class FairnessCoordinator {
         });
       }
       try {
-        this.search.assertCurrent(context.generation);
+        this.search.assertContext(context);
       } catch (error) {
         this.reservations.discard(reservation);
         throw error;
@@ -1525,16 +1534,6 @@ export class FairnessCoordinator {
       });
       return reservation;
     });
-    this.reservationWrites.set(identity, write);
-    void write.then(
-      () => {
-        if (this.reservationWrites.get(identity) === write) this.reservationWrites.delete(identity);
-      },
-      () => {
-        if (this.reservationWrites.get(identity) === write) this.reservationWrites.delete(identity);
-      }
-    );
-    return write;
   }
 
   private claimDurableReservation(
@@ -1544,7 +1543,7 @@ export class FairnessCoordinator {
     includeEvent = true,
     ownership?: FairnessDrawOwnership
   ): FairnessPreparedDraw {
-    this.search.assertCurrent(context.generation);
+    this.search.assertContext(context);
     this.assertCurrent(token);
     const event = this.createPreparedEventFromDraft(reservation.drawId, reservation.draft);
     // The draft is coordinator-owned and never exposed. Keep the event object
@@ -1673,7 +1672,7 @@ export class FairnessCoordinator {
   }
 
   private async appendPreparedEventIfCurrent(
-    context: Pick<FairnessSearchContext, 'generation'>,
+    context: FairnessSearchContext,
     token: number,
     event: FairnessDrawPreparedEvent
   ): Promise<void> {
@@ -1682,7 +1681,7 @@ export class FairnessCoordinator {
     // prepared event is written, so a stale tab cannot publish a draw based on
     // an obsolete projection.
     await this.withDurableStateMutation('draw-prepared', async () => {
-      this.search.assertCurrent(context.generation);
+      this.search.assertContext(context);
       this.assertCurrent(token);
       await this.appendEventDirect(event);
     });
