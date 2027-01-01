@@ -137,3 +137,19 @@ test('a broken notification fallback cannot turn a committed write into a failed
     ['Alice', 'Bob']
   );
 });
+
+for (const mode of ['ordinary', 'event-only', 'claimed']) {
+  test(`a terminal notification for ${mode} runs after Web Locks releases the origin`, async (t) => {
+    const { owner, store } = await fixture(t);
+    if (mode === 'event-only') store.reserve = undefined;
+    const lock = installOriginLock(t);
+    const draw =
+      mode === 'ordinary'
+        ? await owner.prepareUnconstrainedDraw(request)
+        : await owner.prepareDraw(request, owner.beginStart());
+    const events = [];
+    owner.addStateChangeListener(() => events.push(lock()));
+    await owner.confirmDraw(draw.drawId, [0], mode === 'ordinary' ? null : draw.operationToken);
+    assert.deepEqual(events, [{ held: false, conflicts: 0 }]);
+  });
+}

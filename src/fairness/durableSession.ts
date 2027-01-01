@@ -46,7 +46,7 @@ export class DurableFairnessSession {
   private changePending = false;
   private recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private blocked = false;
-  private mutating = false;
+  private lock: FairnessDrawOwnership | null = null;
   private loadingPromise: Promise<void> | null = null;
   private initialized = false;
   private failure: string | null = null;
@@ -113,7 +113,7 @@ export class DurableFairnessSession {
       // The next owner can recover a claim whose terminal transaction failed.
       this.markUnavailable(error);
     } finally {
-      for (const claim of this.reservations.claimed.values()) claim.ownership.release();
+      if (this.lock) await this.release(this.lock, 'dispose');
       this.reservations.claimed.clear();
       this.reservations.clear();
       await this.notifications.close();
@@ -143,7 +143,7 @@ export class DurableFairnessSession {
   }
 
   changed(): void {
-    if (this.mutating || this.reservations.ownsDraw) {
+    if (this.lock) {
       this.changePending = true;
       return;
     }
@@ -154,9 +154,11 @@ export class DurableFairnessSession {
     purpose: string,
     details: Readonly<Record<string, unknown>> = {}
   ): Promise<FairnessDrawOwnership | null> {
+    if (this.lock) return null;
     this.hooks.diagnostic('fairness.draw-lock.acquire.start', { purpose, ...details });
     const result = await acquireFairnessDrawLock();
     if (result.status === 'acquired') {
+      this.lock = result.ownership;
       this.hooks.diagnostic('fairness.draw-lock.acquire.ready', { purpose, ...details });
       return result.ownership;
     }
@@ -175,6 +177,7 @@ export class DurableFairnessSession {
     if (!ownership) return;
     ownership.release();
     await ownership.released;
+    if (this.lock === ownership) this.lock = null;
     this.hooks.diagnostic('fairness.draw-lock.release', { purpose, ...details });
     this.flushChanges();
   }
@@ -207,18 +210,18 @@ export class DurableFairnessSession {
     const ownership = await this.acquire(purpose);
     if (!ownership) throw new FairnessStateBusyError();
     try {
-      this.mutating = true;
       await this.refreshHistory();
       await this.recover(ownership);
       return await operation();
     } finally {
-      this.mutating = false;
       await this.release(ownership, purpose);
     }
   }
 
   private flushChanges(): void {
-    if (this.mutating || this.reservations.ownsDraw || !this.changePending) return;
+    // A listener may immediately request another operation. The browser
+    // releases the origin lock after the callback, not when release() is called.
+    if (this.lock || !this.changePending) return;
     this.changePending = false;
     this.notify();
   }
