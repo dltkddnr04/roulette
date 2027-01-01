@@ -37,7 +37,7 @@ import type {
   FairnessStartRequest,
   FairnessStateChange,
 } from './fairness/contracts';
-import { buildDrawDraft, mapWinnerMarbles, type PreparedDrawDraft } from './fairness/draw';
+import { buildDrawDraft, mapWinnerMarbles, type PreparedDrawDraft, verificationFailure } from './fairness/draw';
 import { expectedWinners } from './fairness/eligibility';
 import {
   DEFAULT_RECENT_ERROR,
@@ -63,6 +63,7 @@ import {
 } from './fairness/roster';
 import { SearchCache, type SearchCandidate } from './fairness/searchCache';
 import { clone, profileOrder, sameReservationIdentity } from './fairness/storage/records';
+import { FairnessNotifications, SerialOperations } from './fairness/synchronization';
 import {
   DEFAULT_FAIRNESS_PROFILE_ID,
   DEFAULT_FAIRNESS_PROFILE_NAME,
@@ -99,9 +100,6 @@ const FAIRNESS_MODE_STORAGE_KEY = 'mbr_fairness_mode';
 // Profile data is shared through IndexedDB, but selection is document-local so
 // changing profiles in one tab cannot retarget another tab's active draw.
 const FAIRNESS_ACTIVE_PROFILE_STORAGE_KEY = 'mbr_fairness_active_profile';
-const FAIRNESS_STATE_CHANGE_CHANNEL_NAME = 'marble-roulette-fairness-state-v1';
-const FAIRNESS_STATE_CHANGE_STORAGE_KEY = 'mbr_fairness_state_change';
-
 const FAIRNESS_PRECOMPUTE_DEBOUNCE_MS = 150;
 
 type DurableFairnessReservation = FairnessReservationRecord &
@@ -114,6 +112,7 @@ type ClaimedFairnessReservation = {
   identity: FairnessReservationIdentity;
   event: FairnessDrawPreparedEvent;
   persisted: boolean;
+  verifiedMarble?: number;
   ownership?: FairnessDrawOwnership;
 };
 
@@ -176,11 +175,9 @@ export class FairnessCoordinator {
   private readonly now: () => number;
   private readonly createId: (prefix: string) => string;
   private readonly onDiagnostic: ((diagnostic: FairnessDiagnostic) => void) | null;
-  private readonly stateChangeListeners = new Set<(change: FairnessStateChange) => void>();
-  private readonly stateChangeChannel: BroadcastChannel | null;
-  private stateChangeSequence = 0;
-  private externalStateRefresh: Promise<void> | null = null;
-  private externalStateRefreshPending = false;
+  private readonly notifications: FairnessNotifications;
+  private readonly ownsStore: boolean;
+  private shutdown: Promise<void> | null = null;
   private durableChangeNotificationPending = false;
   private recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private foreignActiveDraw = false;
@@ -191,8 +188,10 @@ export class FairnessCoordinator {
   private participantInputsDirty = false;
   private readonly bindings = new RosterBindings();
   private manualRenames = new Map<string, string>();
-  private mutationQueue: Promise<void> = Promise.resolve();
-  private durableMutationQueue: Promise<void> = Promise.resolve();
+  // Origin locks serialize tabs. Keep local lock acquisition ordered
+  // separately from in-lock history writes to avoid re-entrant waits.
+  private readonly durable = new SerialOperations();
+  private readonly mutations = new SerialOperations();
   private durableMutationActive = false;
   private pendingExclusionRequests = new Map<string, boolean>();
   private pendingRenameRequests = new Map<string, string>();
@@ -222,88 +221,74 @@ export class FairnessCoordinator {
     this.mode = isFairnessMode(savedMode) ? savedMode : 'simple';
     this.activeProfileId = readSessionStorage(FAIRNESS_ACTIVE_PROFILE_STORAGE_KEY) ?? DEFAULT_FAIRNESS_PROFILE_ID;
 
-    let stateChangeChannel: BroadcastChannel | null = null;
-    if (typeof window !== 'undefined' && typeof BroadcastChannel !== 'undefined') {
-      try {
-        stateChangeChannel = new BroadcastChannel(FAIRNESS_STATE_CHANGE_CHANNEL_NAME);
-        stateChangeChannel.addEventListener('message', this.handleExternalStateChange);
-      } catch {
-        stateChangeChannel = null;
+    this.ownsStore = options.store === undefined;
+    this.notifications = new FairnessNotifications(
+      () => this.refreshAfterNotification(),
+      (error) => {
+        if (!isCancellationError(error)) this.markUnavailable(error);
+      },
+      () => `${this.now()}:${this.createId('state')}`
+    );
+  }
+
+  /** Stop speculative work immediately. Drain accepted writes before closing
+   * IndexedDB. A ready draw survives teardown for the next document. */
+  dispose(): Promise<void> {
+    if (this.shutdown) return this.shutdown;
+    this.operationToken++;
+    this.search.dispose();
+    if (this.recoveryRetryTimer !== null) clearTimeout(this.recoveryRetryTimer);
+    this.recoveryRetryTimer = null;
+    this.shutdown = this.finishDisposal();
+    return this.shutdown;
+  }
+
+  private async finishDisposal(): Promise<void> {
+    try {
+      await this.loadingPromise;
+      await this.durable.idle;
+      await this.mutations.idle;
+      for (const drawId of this.claimedReservations.keys()) {
+        await this.cancelDraw(drawId, 'Fairness coordinator was disposed');
       }
-    }
-    this.stateChangeChannel = stateChangeChannel;
-    if (!stateChangeChannel && typeof window !== 'undefined') {
-      window.addEventListener('storage', this.handleExternalStateChange);
+    } catch (error) {
+      // The next owner can recover a claim whose terminal transaction failed.
+      this.markUnavailable(error);
+    } finally {
+      for (const claim of this.claimedReservations.values()) claim.ownership?.release();
+      this.claimedReservations.clear();
+      this.durableReservations.clear();
+      await this.notifications.close();
+      if (this.ownsStore) this.store.close?.();
     }
   }
 
-  private readonly handleExternalStateChange = (): void => {
-    if (!this.loaded) return;
-    if (this.externalStateRefresh) {
-      this.externalStateRefreshPending = true;
-      return;
-    }
+  private async refreshAfterNotification(): Promise<void> {
+    if (!this.loaded || this.shutdown) return;
     const previousForeignActiveDraw = this.foreignActiveDraw;
-    this.externalStateRefresh = (async () => {
-      const historyChanged = await this.refreshDurableHistoryIfStale();
-      const reservationsChanged = await this.refreshDurableReservations();
-      const profilesChanged = await this.refreshProfiles();
-      const foreignActiveDrawChanged = previousForeignActiveDraw !== this.foreignActiveDraw;
-      if (!historyChanged && !reservationsChanged && !profilesChanged && !foreignActiveDrawChanged) return;
+    const historyChanged = await this.refreshDurableHistoryIfStale();
+    const reservationsChanged = await this.refreshDurableReservations();
+    const profilesChanged = await this.refreshProfiles();
+    const foreignActiveDrawChanged = previousForeignActiveDraw !== this.foreignActiveDraw;
+    if (!historyChanged && !reservationsChanged && !profilesChanged && !foreignActiveDrawChanged) return;
 
-      // Only a tab whose local inputs still describe the refreshed durable
-      // roster may speculate on the next Fairness plan. A divergent tab must
-      // keep its newer local inputs untouched and wait for its next local
-      // input-driven synchronization. A locally edited snapshot is an
-      // explicit exception: its earlier sync may have lost a lock race, so
-      // retry it once the foreign draw no longer owns the origin.
-      const autoPrecompute =
-        !this.foreignActiveDraw && (this.participantInputsDirty || this.currentInputsMatchKnownParticipants());
-      this.notifyStateChanged(false, true, autoPrecompute);
-    })()
-      .catch((error) => {
-        if (!isCancellationError(error)) this.markUnavailable(error);
-      })
-      .finally(() => {
-        this.externalStateRefresh = null;
-        if (this.externalStateRefreshPending) {
-          this.externalStateRefreshPending = false;
-          this.handleExternalStateChange();
-        }
-      });
-  };
+    // Only a tab whose local inputs still describe the refreshed durable
+    // roster may speculate on the next Fairness plan. A divergent tab must
+    // keep its newer local inputs untouched and wait for its next local
+    // input-driven synchronization. A locally edited snapshot is an
+    // explicit exception: its earlier sync may have lost a lock race, so
+    // retry it once the foreign draw no longer owns the origin.
+    const autoPrecompute =
+      !this.foreignActiveDraw && (this.participantInputsDirty || this.currentInputsMatchKnownParticipants());
+    this.notifications.notify({ external: true, foreignActiveDraw: this.foreignActiveDraw, autoPrecompute });
+  }
 
   addStateChangeListener(listener: (change: FairnessStateChange) => void): () => void {
-    this.stateChangeListeners.add(listener);
-    return () => this.stateChangeListeners.delete(listener);
+    return this.notifications.subscribe(listener);
   }
 
-  private notifyStateChanged(broadcast = true, external = false, autoPrecompute = true): void {
-    this.stateChangeSequence += 1;
-    for (const listener of this.stateChangeListeners) {
-      listener({ external, foreignActiveDraw: this.foreignActiveDraw, autoPrecompute });
-    }
-    if (!broadcast) return;
-    this.broadcastStateChanged();
-  }
-
-  /**
-   * Publish a private control-plane transition to peer documents without
-   * turning it into a public same-document state refresh. Reservations are
-   * shared through this channel, but they are not user-visible Fairness
-   * projection mutations.
-   */
-  private broadcastStateChanged(): void {
-    if (this.stateChangeChannel) {
-      try {
-        this.stateChangeChannel.postMessage({ type: 'fairness-state-changed' });
-      } catch {
-        // A closed/unsupported channel is only an optimization. The durable
-        // store remains the source of truth for the next operation.
-      }
-      return;
-    }
-    writeLocalStorage(FAIRNESS_STATE_CHANGE_STORAGE_KEY, `${this.now()}:${this.createId('state')}`);
+  private notifyStateChanged(): void {
+    this.notifications.notify({ external: false, foreignActiveDraw: this.foreignActiveDraw, autoPrecompute: true });
   }
 
   private markDurableStateChanged(): void {
@@ -343,7 +328,7 @@ export class FairnessCoordinator {
 
   /** Start non-blocking worker/runtime warm-up after the app is ready. */
   initializeBackgroundResources(): void {
-    if (!this.enabled) return;
+    if (this.shutdown || !this.enabled) return;
     this.search.executor.warmUp();
   }
 
@@ -353,7 +338,7 @@ export class FairnessCoordinator {
   }
 
   isStartCurrent(token: number): boolean {
-    return token === this.operationToken;
+    return !this.shutdown && token === this.operationToken;
   }
 
   invalidateStart(): void {
@@ -370,7 +355,7 @@ export class FairnessCoordinator {
     request: FairnessStartRequest,
     delay = FAIRNESS_PRECOMPUTE_DEBOUNCE_MS
   ): Promise<FairnessPrecomputedPlan | null> {
-    if (!this.enabled) return Promise.resolve(null);
+    if (this.shutdown || !this.enabled) return Promise.resolve(null);
     const snapshot = snapshotRequest(request);
     return this.search.schedule(delay, () => this.precompute(snapshot));
   }
@@ -378,10 +363,11 @@ export class FairnessCoordinator {
   async precompute(request: FairnessStartRequest): Promise<FairnessPrecomputedPlan | null> {
     request = snapshotRequest(request);
     let generation = this.search.generation;
+    this.search.assertCurrent(generation);
     this.recordDiagnostic('precompute.start', { generation });
     await this.ensureLoaded();
-    await this.durableMutationQueue;
-    await this.mutationQueue;
+    await this.durable.idle;
+    await this.mutations.idle;
     await this.refreshDurableHistoryIfStale();
     // Reservation state is a private control-plane transition and therefore
     // does not advance the history stamp. Refresh it before building a
@@ -497,16 +483,7 @@ export class FairnessCoordinator {
     // Web Locks serializes tabs, but it does not serialize callers in one
     // document when ifAvailable is used. Queue the local acquisition as well
     // so rapid input/policy events do not turn into spurious busy failures.
-    return this.enqueueDurableOperation(() => this.withDurableStateMutationNow(purpose, operation));
-  }
-
-  private enqueueDurableOperation<T>(operation: () => Promise<T>): Promise<T> {
-    const current = this.durableMutationQueue.then(operation);
-    this.durableMutationQueue = current.then(
-      () => undefined,
-      () => undefined
-    );
-    return current;
+    return this.durable.run(() => this.withDurableStateMutationNow(purpose, operation));
   }
 
   private async withDurableStateMutationNow<T>(purpose: string, operation: () => Promise<T>): Promise<T> {
@@ -515,7 +492,7 @@ export class FairnessCoordinator {
     // release the long-lived draw ownership; a genuinely active draw still
     // returns busy without touching durable state.
     if (this.hasOwnedFairnessDraw()) {
-      await this.mutationQueue;
+      await this.mutations.idle;
       if (this.hasOwnedFairnessDraw()) throw new FairnessStateBusyError();
     }
     const ownership = await this.acquireFairnessDrawOwnership(purpose);
@@ -539,7 +516,7 @@ export class FairnessCoordinator {
   }
 
   private scheduleInterruptedRecoveryRetry(): void {
-    if (!supportsFairnessDrawLock() || this.recoveryRetryTimer !== null) return;
+    if (this.shutdown || !supportsFairnessDrawLock() || this.recoveryRetryTimer !== null) return;
     this.recoveryRetryTimer = setTimeout(() => {
       this.recoveryRetryTimer = null;
       if (!this.loaded || this.hasOwnedFairnessDraw()) return;
@@ -828,7 +805,7 @@ export class FairnessCoordinator {
     void discardReadyReservation
       .call(this.store, reservation.reservationId, getReservationIdentity(reservation))
       .then((result) => {
-        if (result === 'discarded') this.broadcastStateChanged();
+        if (result === 'discarded') this.notifications.publish();
       })
       .catch(() => undefined);
   }
@@ -909,12 +886,12 @@ export class FairnessCoordinator {
 
   async setEnabled(enabled: boolean): Promise<void> {
     if (enabled === this.enabled && (!enabled || this.available)) return;
-    const notificationSequence = this.stateChangeSequence;
+    const notificationSequence = this.notifications.revision;
     if (!enabled) {
       this.invalidateSearchState();
       this.enabled = false;
       writeLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY, 'false');
-      if (this.stateChangeSequence === notificationSequence) this.notifyStateChanged();
+      if (this.notifications.revision === notificationSequence) this.notifyStateChanged();
       return;
     }
 
@@ -931,7 +908,7 @@ export class FairnessCoordinator {
       const generation = this.search.generation;
       await this.syncCurrentParticipants(false, this.currentInputs, undefined, true, generation);
       this.search.executor.warmUp();
-      if (this.stateChangeSequence === notificationSequence) this.notifyStateChanged();
+      if (this.notifications.revision === notificationSequence) this.notifyStateChanged();
     } catch (error) {
       if (error instanceof FairnessCancelledError) return;
       if (isFairnessInputError(error)) {
@@ -960,7 +937,7 @@ export class FairnessCoordinator {
     this.invalidateStart();
     let participantId = '';
     await this.withDurableStateMutation('participant-add', async () => {
-      await this.enqueueMutation(async () => {
+      await this.mutations.run(async () => {
         await this.ensureOperational();
         const nameKey = participantNameKey(name);
         if (
@@ -991,7 +968,7 @@ export class FairnessCoordinator {
     await this.ensureLoaded();
     this.invalidateStart();
     await this.withDurableStateMutation('participant-active', async () => {
-      await this.enqueueMutation(async () => {
+      await this.mutations.run(async () => {
         await this.ensureOperational();
         const participant = this.projection.participants.find((candidate) => candidate.id === participantId);
         if (!participant) throw new Error('Fairness participant was not found');
@@ -1099,7 +1076,7 @@ export class FairnessCoordinator {
   selectProfile(profileId: string): Promise<void> {
     // A profile switch changes the target of every subsequent local write.
     // Queue it with writes and other switches, without taking a cross-tab draw lock.
-    return this.enqueueDurableOperation(() => this.selectProfileNow(profileId));
+    return this.durable.run(() => this.selectProfileNow(profileId));
   }
 
   private async selectProfileNow(profileId: string): Promise<void> {
@@ -1109,7 +1086,7 @@ export class FairnessCoordinator {
     if (!this.profiles.some((profile) => profile.id === profileId)) {
       throw new Error('Fairness profile was not found');
     }
-    await this.mutationQueue;
+    await this.mutations.idle;
     if (this.hasOwnedFairnessDraw()) throw new FairnessStateBusyError();
     this.operationToken += 1;
     this.invalidateSearchState(false);
@@ -1133,8 +1110,8 @@ export class FairnessCoordinator {
   async getState(options?: FairnessStateReadOptions): Promise<FairnessState> {
     try {
       await this.ensureLoaded();
-      await this.durableMutationQueue;
-      await this.mutationQueue;
+      await this.durable.idle;
+      await this.mutations.idle;
       await this.refreshDurableHistoryIfStale();
       await this.refreshDurableReservations();
       await this.refreshProfiles();
@@ -1157,7 +1134,7 @@ export class FairnessCoordinator {
     this.invalidateStart();
     try {
       await this.withDurableStateMutation('participant-exclusion', async () => {
-        await this.enqueueMutation(async () => {
+        await this.mutations.run(async () => {
           let participant = this.projection.participants.find((candidate) => candidate.id === participantId);
           if (participant?.excluded === excluded) return;
           await this.ensureOperational();
@@ -1183,7 +1160,7 @@ export class FairnessCoordinator {
     this.invalidateStart();
     try {
       await this.withDurableStateMutation('participant-rename', async () => {
-        await this.enqueueMutation(async () => {
+        await this.mutations.run(async () => {
           let participant = this.projection.participants.find((candidate) => candidate.id === participantId);
           if (participant?.displayName === trimmedName) return;
           await this.ensureOperational();
@@ -1230,7 +1207,7 @@ export class FairnessCoordinator {
         undefined,
         true
       );
-      await this.enqueueMutation(async () => {
+      await this.mutations.run(async () => {
         const base = createBaseEvent('epochStarted', this.now, this.createId);
         await this.appendEventDirect({ ...base, epochId: this.createId('epoch') });
       });
@@ -1246,7 +1223,7 @@ export class FairnessCoordinator {
       if (!current) throw new Error('Fairness draw was not found');
       if (current.status === 'voided') return;
       if (current.status !== 'confirmed') throw new Error('Only a confirmed fairness draw can be voided');
-      await this.enqueueMutation(async () => {
+      await this.mutations.run(async () => {
         const draw = this.projection.draws.find((candidate) => candidate.id === drawId);
         if (!draw || draw.status === 'voided') return;
         if (draw.status !== 'confirmed') throw new Error('Only a confirmed fairness draw can be voided');
@@ -1258,8 +1235,8 @@ export class FairnessCoordinator {
 
   async exportData(): Promise<FairnessExport> {
     await this.ensureLoaded();
-    await this.durableMutationQueue;
-    await this.mutationQueue;
+    await this.durable.idle;
+    await this.mutations.idle;
     await this.refreshDurableHistoryIfStale();
     await this.refreshDurableReservations();
     await this.refreshProfiles();
@@ -1301,7 +1278,7 @@ export class FairnessCoordinator {
     await this.ensureLoaded();
     if (!this.available) throw new Error(this.error ?? DEFAULT_RECENT_ERROR);
     await this.withDurableStateMutation('fairness-clear', async () => {
-      await this.enqueueMutation(async () => {
+      await this.mutations.run(async () => {
         try {
           await this.store.clear(this.activeProfileId);
         } catch (error) {
@@ -1349,8 +1326,8 @@ export class FairnessCoordinator {
   ): Promise<FairnessPreparedDraw> {
     const includeEvent = options.includeEvent !== false;
     await this.ensureLoaded();
-    await this.durableMutationQueue;
-    await this.mutationQueue;
+    await this.durable.idle;
+    await this.mutations.idle;
     await this.refreshDurableHistoryIfStale();
     await this.refreshDurableReservations();
     if (this.foreignActiveDraw) throw new FairnessStateBusyError();
@@ -1419,21 +1396,7 @@ export class FairnessCoordinator {
   ): Promise<FairnessConfirmationResult> {
     await this.ensureLoaded();
     if (!this.available) return { confirmed: false, reason: this.error ?? DEFAULT_RECENT_ERROR };
-    if (token !== null && !this.isStartCurrent(token)) {
-      // confirmDraw already owns the mutation queue below. Calling the public
-      // cancelDraw() here would enqueue a second operation behind this one and
-      // wait on itself. Finalize the prepared draw directly instead.
-      return this.enqueueMutation(async () => {
-        await this.finalizeClaimedReservation(drawId, {
-          ...createBaseEvent('drawCancelled', this.now, this.createId),
-          drawId,
-          reason: 'Fairness draw was cancelled before confirmation',
-        });
-        return { confirmed: false, reason: 'Fairness draw was cancelled' };
-      });
-    }
-
-    return this.enqueueMutation(async () => {
+    return this.mutations.run(async () => {
       const draw = this.projection.draws.find((candidate) => candidate.id === drawId);
       if (!draw || draw.status !== 'prepared') return { confirmed: false, reason: 'Fairness draw is not prepared' };
       if (token !== null && !this.isStartCurrent(token)) {
@@ -1445,9 +1408,15 @@ export class FairnessCoordinator {
         return { confirmed: false, reason: 'Fairness draw was cancelled' };
       }
 
-      const winners = mapWinnerMarbles(winnerMarbleIds, draw.entries, draw.members);
-      if (!winners || winners.length === 0) {
-        const reason = 'Fairness could not map the actual winner to a participant';
+      const winners = mapWinnerMarbles(winnerMarbleIds, draw.entries, draw.members) ?? [];
+      const reason = verificationFailure(
+        winners,
+        expectedWinnerEntryIds,
+        expectedWinnerParticipantIds,
+        expectedWinnerMarbleIds,
+        this.claimedReservations.get(drawId)?.verifiedMarble
+      );
+      if (reason) {
         await this.finalizeClaimedReservation(drawId, {
           ...createBaseEvent('drawFailed', this.now, this.createId),
           drawId,
@@ -1455,52 +1424,6 @@ export class FairnessCoordinator {
         });
         return { confirmed: false, reason };
       }
-
-      if (
-        expectedWinnerEntryIds &&
-        (expectedWinnerEntryIds.length !== winners.length ||
-          expectedWinnerEntryIds.some((entryId, index) => entryId !== winners[index].entryId))
-      ) {
-        const reason = 'Fairness search verification did not match the actual draw entry';
-        await this.finalizeClaimedReservation(drawId, {
-          ...createBaseEvent('drawFailed', this.now, this.createId),
-          drawId,
-          reason,
-        });
-        return { confirmed: false, reason };
-      }
-
-      if (
-        expectedWinnerParticipantIds &&
-        (expectedWinnerParticipantIds.length !== winners.length ||
-          expectedWinnerParticipantIds.some(
-            (participantId, index) =>
-              winners[index].members.length !== 1 || participantId !== winners[index].members[0].participantId
-          ))
-      ) {
-        const reason = 'Fairness search verification did not match the actual run';
-        await this.finalizeClaimedReservation(drawId, {
-          ...createBaseEvent('drawFailed', this.now, this.createId),
-          drawId,
-          reason,
-        });
-        return { confirmed: false, reason };
-      }
-
-      if (
-        expectedWinnerMarbleIds &&
-        (expectedWinnerMarbleIds.length !== winners.length ||
-          expectedWinnerMarbleIds.some((marbleId, index) => marbleId !== winners[index].marbleId))
-      ) {
-        const reason = 'Fairness search verification did not match the actual marble result';
-        await this.finalizeClaimedReservation(drawId, {
-          ...createBaseEvent('drawFailed', this.now, this.createId),
-          drawId,
-          reason,
-        });
-        return { confirmed: false, reason };
-      }
-
       await this.finalizeClaimedReservation(drawId, {
         ...createBaseEvent('drawConfirmed', this.now, this.createId),
         drawId,
@@ -1514,7 +1437,7 @@ export class FairnessCoordinator {
   async cancelDraw(drawId: string, reason = 'Fairness draw was cancelled'): Promise<void> {
     await this.ensureLoaded();
     if (!this.available) return;
-    await this.enqueueMutation(async () => {
+    await this.mutations.run(async () => {
       const draw = this.projection.draws.find((candidate) => candidate.id === drawId);
       if (!draw || draw.status !== 'prepared') return;
       await this.finalizeClaimedReservation(drawId, {
@@ -1537,7 +1460,7 @@ export class FairnessCoordinator {
     // Keep participant synchronization and the ordinary prepared event in a
     // single origin-serialized operation. Otherwise another tab could append
     // a policy event between the snapshot and this draw's durable record.
-    await this.mutationQueue;
+    await this.mutations.idle;
     return this.withDurableStateMutation('unconstrained-draw', async () => {
       const syncedInputs = await this.syncCurrentParticipants(
         true,
@@ -1558,7 +1481,7 @@ export class FairnessCoordinator {
         this.createId('draw'),
         false
       );
-      await this.enqueueMutation(async () => {
+      await this.mutations.run(async () => {
         await this.appendEventDirect(preparedEvent);
       });
       return {
@@ -1992,6 +1915,7 @@ export class FairnessCoordinator {
 
   private async ensureOperational(): Promise<void> {
     await this.ensureLoaded();
+    if (this.shutdown) throw new FairnessCancelledError();
     if (!this.available || !this.enabled) throw new Error(this.error ?? 'Fairness is not enabled');
   }
 
@@ -2016,7 +1940,7 @@ export class FairnessCoordinator {
     const rows = parseFairnessEntries(inputs, parseGroups);
 
     const operation = () =>
-      this.enqueueMutation(async () => {
+      this.mutations.run(async () => {
         if (generation !== undefined) this.search.assertCurrent(generation);
         if (token !== undefined) this.assertCurrent(token);
         if (!force && !this.enabled) return [];
@@ -2156,7 +2080,7 @@ export class FairnessCoordinator {
     request: FairnessStartRequest,
     token: number
   ): { context: FairnessSearchContext; reservation: DurableFairnessReservation } | null {
-    if (!this.loaded || !this.available || !this.enabled) return null;
+    if (this.shutdown || !this.loaded || !this.available || !this.enabled) return null;
     const context = this.search.lookup(request);
     if (!context) return null;
     this.assertCurrent(token);
@@ -2218,7 +2142,7 @@ export class FairnessCoordinator {
         throw new Error('Fairness reservation cancellation is unavailable');
       }
       finalized = true;
-      await this.enqueueMutation(async () => {
+      await this.mutations.run(async () => {
         const preparedInstalled = this.events.some(
           (event) => event.type === 'drawPrepared' && event.drawId === terminalEvent.drawId
         );
@@ -2261,7 +2185,10 @@ export class FairnessCoordinator {
     }
 
     const { context, reservation } = cachedReservation;
-    return (async () => {
+    return this.durable.run(async () => {
+      this.search.assertCurrent(context.generation);
+      this.assertCurrent(token);
+      if (this.hasOwnedFairnessDraw()) throw new FairnessStateBusyError();
       const ownership = await this.acquireFairnessDrawOwnership('start', {
         key: context.key,
         generation: context.generation,
@@ -2334,7 +2261,7 @@ export class FairnessCoordinator {
       // Publish the private ready -> claimed transition immediately. Peers
       // must stop treating this reservation as reusable while the active draw
       // continues to hold the long-lived origin lock.
-      this.broadcastStateChanged();
+      this.notifications.publish();
       try {
         this.search.assertCurrent(context.generation);
         this.assertCurrent(token);
@@ -2347,7 +2274,7 @@ export class FairnessCoordinator {
         await this.cancelClaimedReservationBeforeStart(context, reservation, ownership).catch(() => undefined);
         throw error;
       }
-    })();
+    });
   }
 
   private createPrecomputedPlan(
@@ -2466,7 +2393,7 @@ export class FairnessCoordinator {
     // Speculative writes share the same origin lock as interactive edits.
     // Serialize just the write, keeping the potentially long search outside
     // the queue. An edit can supersede this plan while it waits for its turn.
-    const write = this.enqueueDurableOperation(async () => {
+    const write = this.durable.run(async () => {
       this.search.assertCurrent(context.generation);
       const ownership = await this.acquireFairnessDrawOwnership('reservation-write', {
         generation: context.generation,
@@ -2504,7 +2431,7 @@ export class FairnessCoordinator {
       // Reservation state is private to the control plane, so publish it to
       // peers without emitting a same-document public state refresh. It does
       // not advance the event-log history stamp.
-      this.broadcastStateChanged();
+      this.notifications.publish();
       this.recordDiagnostic('reservation.ready', {
         generation: context.generation,
         key: context.key,
@@ -2547,6 +2474,7 @@ export class FairnessCoordinator {
       identity: getReservationIdentity(reservation),
       event,
       persisted: false,
+      verifiedMarble: reservation.winnerMarbleIds[context.request.winnerRange.end],
       ...(ownership ? { ownership } : {}),
     });
     this.recordDiagnostic('reservation.claim', {
@@ -2683,7 +2611,7 @@ export class FairnessCoordinator {
     preparedEvent: FairnessDrawPreparedEvent | null = null
   ): Promise<void> {
     if (!this.available) return;
-    await this.enqueueMutation(async () => {
+    await this.mutations.run(async () => {
       if (this.claimedReservations.has(drawId)) {
         await this.finalizeClaimedReservation(drawId, {
           ...createBaseEvent('drawFailed', this.now, this.createId),
@@ -2724,20 +2652,6 @@ export class FairnessCoordinator {
 
   private assertCurrent(token: number): void {
     if (!this.isStartCurrent(token)) throw new FairnessCancelledError();
-  }
-
-  private async enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
-    const previous = this.mutationQueue;
-    let result!: T;
-    const current = previous.then(async () => {
-      result = await operation();
-    });
-    this.mutationQueue = current.then(
-      () => undefined,
-      () => undefined
-    );
-    await current;
-    return result;
   }
 
   private advanceHistoryStamp(): void {

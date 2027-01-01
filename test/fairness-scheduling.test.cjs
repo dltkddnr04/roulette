@@ -153,3 +153,52 @@ test('diagnostic callbacks cannot change the outcome of a search or abort the du
   assert.ok(plan.reservationId);
   assert.equal((await store.loadReservations()).length, 1);
 });
+
+test('disposing once releases a live claim and cancelling it twice records a single terminal event', async () => {
+  const { coordinator, store } = await setup();
+  const draw = await coordinator.prepareDraw(request(), coordinator.beginStart());
+  const cancelling = coordinator.cancelDraw(draw.drawId);
+  const shutdown = coordinator.dispose();
+  assert.equal(coordinator.dispose(), shutdown);
+  await Promise.all([shutdown, cancelling]);
+  assert.equal(coordinator.isStartCurrent(draw.operationToken), false);
+  assert.deepEqual(await store.loadReservations(), []);
+  assert.deepEqual(
+    (await store.load()).filter((event) => event.drawId === draw.drawId).map((event) => event.type),
+    ['drawPrepared', 'drawCancelled']
+  );
+});
+
+test('dispose settles a debounce without discarding the previously prepared seed or closing an injected store', async (t) => {
+  const { coordinator, store } = await setup();
+  store.close = t.mock.fn();
+  const plan = await coordinator.precompute(request());
+  const scheduled = coordinator.schedulePrecompute(request(), 60000);
+  await coordinator.dispose();
+  assert.equal(await scheduled, null);
+  assert.equal(store.close.mock.callCount(), 0);
+  assert.equal((await store.loadReservations())[0].reservationId, plan.reservationId);
+  const restored = new FairnessCoordinator({ store });
+  restored.setCurrentParticipantInputs(request().participantInputs);
+  await restored.setEnabled(true);
+  const resumed = await restored.prepareDraw(request(), restored.beginStart());
+  assert.equal(resumed.seed, plan.seed);
+  await restored.dispose();
+  assert.deepEqual(
+    (await store.load()).slice(-2).map((event) => event.type),
+    ['drawPrepared', 'drawCancelled']
+  );
+});
+
+test('a claimed search cannot be confirmed with a different marble by omitting caller expectations', async () => {
+  const { coordinator, store } = await setup();
+  const draw = await coordinator.prepareDraw(request(), coordinator.beginStart());
+  const wrong = 1 - draw.expectedWinnerMarbleIds[0];
+  const result = await coordinator.confirmDraw(draw.drawId, [wrong], draw.operationToken);
+  assert.equal(result.confirmed, false);
+  assert.match(result.reason, /verification/);
+  assert.deepEqual(
+    (await store.load()).slice(-2).map((event) => event.type),
+    ['drawPrepared', 'drawFailed']
+  );
+});

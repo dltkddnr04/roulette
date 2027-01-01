@@ -24,19 +24,28 @@ export function mapWinnerMarbles(
 ): FairnessWinnerSnapshot[] | null {
   const winners: FairnessWinnerSnapshot[] = [];
   const seen = new Set<string>();
-  const entryByMarble = new Map<number, FairnessDrawEntrySnapshot>();
-  for (const entry of entries) {
-    for (const marbleId of entry.marbleIds) entryByMarble.set(marbleId, entry);
-  }
-  const memberById = new Map(members.map((member) => [member.participantId, member]));
+  // A strict draw has one winning marble. Only index the full snapshots
+  // when doing repeated lookups (multi-winner draws or teams).
+  const entryByMarble = winnerMarbleIds.length > 1 ? new Map<number, FairnessDrawEntrySnapshot>() : null;
+  if (entryByMarble)
+    for (const entry of entries) {
+      for (const marbleId of entry.marbleIds) entryByMarble.set(marbleId, entry);
+    }
+  let memberById: Map<string, FairnessMemberSnapshot> | undefined;
   for (const marbleId of winnerMarbleIds) {
-    const entry = entryByMarble.get(marbleId);
+    const entry = entryByMarble
+      ? entryByMarble.get(marbleId)
+      : entries.find((entry) => entry.marbleIds.includes(marbleId));
     if (!entry) return null;
     if (seen.has(entry.entryId)) continue;
     seen.add(entry.entryId);
     const winnerMembers = [];
+    if (entryByMarble || entry.memberIds.length > 1)
+      memberById ??= new Map(members.map((member) => [member.participantId, member]));
     for (const participantId of entry.memberIds) {
-      const member = memberById.get(participantId);
+      const member = memberById
+        ? memberById.get(participantId)
+        : members.find((member) => member.participantId === participantId);
       if (!member) return null;
       winnerMembers.push({ participantId, displayName: member.displayName });
     }
@@ -126,4 +135,34 @@ export function buildDrawDraft(
     members,
     entries,
   };
+}
+
+export function verificationFailure(
+  winners: readonly FairnessWinnerSnapshot[],
+  expectedEntries: readonly string[] | null,
+  expectedMembers: readonly string[] | null,
+  expectedMarbles: readonly number[] | null,
+  verifiedMarble: number | undefined
+): string | null {
+  if (!winners.length) return 'Fairness could not map the actual winner to a participant';
+  if (
+    expectedEntries &&
+    (expectedEntries.length !== winners.length || expectedEntries.some((id, i) => winners[i].entryId !== id))
+  )
+    return 'Fairness search verification did not match the actual draw entry';
+  if (
+    expectedMembers &&
+    (expectedMembers.length !== winners.length ||
+      expectedMembers.some((id, i) => winners[i].members.length !== 1 || winners[i].members[0].participantId !== id))
+  )
+    return 'Fairness search verification did not match the actual run';
+  // The internally claimed result is authoritative even when a caller
+  // omits the optional expectation arrays or mutates a returned copy.
+  if (
+    (verifiedMarble !== undefined && (winners.length !== 1 || winners[0].marbleId !== verifiedMarble)) ||
+    (expectedMarbles &&
+      (expectedMarbles.length !== winners.length || expectedMarbles.some((id, i) => winners[i].marbleId !== id)))
+  )
+    return 'Fairness search verification did not match the actual marble result';
+  return null;
 }
