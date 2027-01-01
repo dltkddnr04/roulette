@@ -20,7 +20,7 @@ function publicMember({ participantId, displayName, joinedAt, order, source, mar
   return { ...member, source: isPlatform(source) ? source : 'legacy', marbles };
 }
 
-export function cloneReplay(replay: ReplayDescriptor): ReplayDescriptor {
+function cloneReplay(replay: ReplayDescriptor): ReplayDescriptor {
   return {
     ...replay,
     participants: replay.participants.slice(),
