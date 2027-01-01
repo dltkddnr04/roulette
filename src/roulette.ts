@@ -24,6 +24,7 @@ import { RaceStandings } from './raceStandings';
 import { RankRenderer } from './rankRenderer';
 import { type ReplayDescriptor, type RouletteState, type ThemeName, validateReplayDescriptor } from './replay';
 import { bindCanvasInput } from './roulette/canvasInput';
+import { RoundHistory } from './roulette/roundHistory';
 import { advanceSharedReplay } from './roulette/sharedReplayCatchUp';
 import { StandbyPreparation } from './roulette/standbyPreparation';
 import { RouletteRenderer } from './rouletteRenderer';
@@ -96,18 +97,7 @@ export class Roulette extends EventTarget {
   private readonly _ownsFairnessCoordinator: boolean;
   private readonly _removeFairnessListener: () => void;
   private _disposed = false;
-  private _fairnessRound: {
-    drawId: string;
-    operationToken: number;
-    generation: number;
-    expectedWinnerEntryIds: readonly string[] | null;
-    expectedWinnerParticipantIds: readonly string[] | null;
-    expectedWinnerMarbleIds: readonly number[] | null;
-  } | null = null;
-  private _normalDraw: {
-    generation: number;
-    prepared: Promise<FairnessPreparedDraw | null>;
-  } | null = null;
+  private readonly _roundHistory: RoundHistory;
   private _fairnessStartPromise: Promise<void> | null = null;
   private _firstFairnessPhysicsDiagnosticGeneration: number | null = null;
   private _initialParticipantSetupPending = true;
@@ -181,6 +171,7 @@ export class Roulette extends EventTarget {
     super();
     this._ownsFairnessCoordinator = fairnessCoordinator === undefined;
     this._fairnessCoordinator = fairnessCoordinator ?? new FairnessCoordinator();
+    this._roundHistory = new RoundHistory(this._fairnessCoordinator);
     this._standby = new StandbyPreparation(
       (seed) => this._roundSession.prepareAuthoritativeStandby(seed),
       () => this._roundSession.discardAuthoritativeStandby(),
@@ -243,7 +234,11 @@ export class Roulette extends EventTarget {
     this._roundSession.dispose();
     this._sponsorManager.dispose();
     this._renderer.dispose();
-    if (this._ownsFairnessCoordinator) void this._fairnessCoordinator.dispose();
+    if (this._ownsFairnessCoordinator) {
+      const writes = this._roundHistory.drain();
+      if (writes) void writes.then(() => this._fairnessCoordinator.dispose());
+      else void this._fairnessCoordinator.dispose();
+    }
   }
 
   public getZoom() {
@@ -381,16 +376,14 @@ export class Roulette extends EventTarget {
         if (isCatchUp) return;
         this._presentationEffects.update(FIXED_PHYSICS_INTERVAL);
         this._uiObjects.forEach((obj) => obj.update(FIXED_PHYSICS_INTERVAL));
-        const fairnessRound = this._fairnessRound;
+        const roundGeneration = this._roundHistory.fairGeneration;
         if (
-          fairnessRound &&
-          this._roundSession.isRunning(fairnessRound.generation) &&
-          this._firstFairnessPhysicsDiagnosticGeneration !== fairnessRound.generation
+          roundGeneration !== undefined &&
+          this._firstFairnessPhysicsDiagnosticGeneration !== roundGeneration &&
+          this._roundSession.isRunning(roundGeneration)
         ) {
-          this._firstFairnessPhysicsDiagnosticGeneration = fairnessRound.generation;
-          this._fairnessCoordinator.recordDiagnostic('start.first-physics-step', {
-            roundGeneration: fairnessRound.generation,
-          });
+          this._firstFairnessPhysicsDiagnosticGeneration = roundGeneration;
+          this._fairnessCoordinator.recordDiagnostic('start.first-physics-step', { roundGeneration });
         }
       },
       ...(isCatchUp ? { captureRenderState: false } : {}),
@@ -493,29 +486,9 @@ export class Roulette extends EventTarget {
 
   private _cancelActiveFairnessDraw(reason: string, cancelNormalDraw = true): void {
     this._invalidateStandby();
-    const activeDraw = this._fairnessRound;
-    this._fairnessRound = null;
-    if (activeDraw) {
-      void this._fairnessCoordinator.cancelDraw(activeDraw.drawId, reason).catch((error) => {
-        console.warn('Fairness draw cancellation failed', error);
-      });
-    }
-    if (cancelNormalDraw) {
-      const normalDraw = this._normalDraw;
-      this._normalDraw = null;
-      if (normalDraw) {
-        void normalDraw.prepared
-          .then((prepared) => {
-            if (prepared) {
-              return this._fairnessCoordinator.cancelDraw(prepared.drawId, reason);
-            }
-            return undefined;
-          })
-          .catch((error) => {
-            console.warn('Fairness draw cancellation failed', error);
-          });
-      }
-    }
+    void this._roundHistory.cancel(reason, cancelNormalDraw)?.catch((error) => {
+      console.warn('Fairness draw cancellation failed', error);
+    });
     // Owned coordinators fence active work during disposal. Invalidating
     // their search here would also erase a durable ready draw on reload.
     if (this._disposed && this._ownsFairnessCoordinator) return;
@@ -533,89 +506,45 @@ export class Roulette extends EventTarget {
     const finish = this._roundSession.checkFinish();
     if (!finish) return;
 
-    if (!deferGoalEvent && finish.earlyWinning) {
-      this._presentationEffects.shot(this._renderer.width, this._renderer.height);
+    const goalDetail = { winner: finish.result[0].name, winners: finish.result.map((m) => m.name) };
+    // An invisible guest replay has no local history or presentation effects.
+    if (deferGoalEvent) {
+      deferGoalEvent(goalDetail);
+      return;
     }
+    // A synchronous goal listener may reset or even start a new generation.
+    this._recordFinish(finish.result.map((marble) => marble.id));
+    if (finish.earlyWinning) this._presentationEffects.shot(this._renderer.width, this._renderer.height);
 
-    if (!deferGoalEvent && this._recorder.isRecording) {
+    if (this._recorder.isRecording) {
       this._clearRecordingStopTimer();
       this._recordingStopTimer = setTimeout(() => {
         this._recordingStopTimer = null;
         this._recorder.stop();
       }, 1000);
     }
-    const goalDetail = { winner: finish.result[0].name, winners: finish.result.map((m) => m.name) };
-    if (deferGoalEvent) deferGoalEvent(goalDetail);
-    else this.dispatchEvent(new CustomEvent('goal', { detail: goalDetail }));
+    this.dispatchEvent(new CustomEvent('goal', { detail: goalDetail }));
+  }
 
-    if (this._disposed) return;
-    // Catch-up records the guest's local result after the invisible replay has
-    // completed, without touching Fairness history or presentation effects.
-    if (deferGoalEvent) return;
-
-    const fairnessRound = this._fairnessRound;
-    if (fairnessRound && fairnessRound.generation === this._roundSession.generation) {
-      void this._fairnessCoordinator
-        .confirmDraw(
-          fairnessRound.drawId,
-          finish.result.map((marble) => marble.id),
-          fairnessRound.operationToken,
-          fairnessRound.expectedWinnerParticipantIds,
-          fairnessRound.expectedWinnerMarbleIds,
-          fairnessRound.expectedWinnerEntryIds
-        )
-        .then((confirmation) => {
-          if (!confirmation.confirmed && confirmation.reason) this._emitMessage(confirmation.reason);
-          if (confirmation.confirmed) {
-            // Confirmation changes the policy projection and invalidates any
-            // standby that was prepared for the previous balance state before
-            // the next-round search is scheduled.
-            this._invalidateStandby();
-            this._scheduleFairnessPrecompute(0, true);
-          }
-        })
-        .catch((error) => {
-          this._emitMessage(error instanceof Error ? error.message : 'Fairness could not record this draw');
-          this._emitFairnessStateChange();
-        })
-        .then(
-          () => {
-            if (this._fairnessRound === fairnessRound) this._fairnessRound = null;
-          },
-          () => {
-            if (this._fairnessRound === fairnessRound) this._fairnessRound = null;
-          }
-        );
-    } else {
-      const normalDraw = this._normalDraw;
-      this._normalDraw = null;
-      if (normalDraw && normalDraw.generation === this._roundSession.generation) {
-        void normalDraw.prepared
-          .then(async (prepared) => {
-            if (!prepared) return undefined;
-            if (normalDraw.generation !== this._roundSession.generation) {
-              await this._fairnessCoordinator.cancelDraw(
-                prepared.drawId,
-                'Fairness draw was cancelled after the round ended'
-              );
-              return undefined;
-            }
-            const confirmation = await this._fairnessCoordinator.confirmDraw(
-              prepared.drawId,
-              finish.result.map((marble) => marble.id),
-              null
-            );
-            if (!confirmation.confirmed && confirmation.reason) {
-              this._emitMessage(confirmation.reason);
-            }
-            return undefined;
-          })
-          .catch((error) => {
-            this._emitMessage(error instanceof Error ? error.message : 'Fairness could not record this draw');
-            this._emitFairnessStateChange();
-          });
-      }
-    }
+  private _recordFinish(ids: readonly number[]): void {
+    const generation = this._roundSession.generation;
+    const fair = this._roundHistory.fairGeneration === generation;
+    const write = this._roundHistory.finish(generation, ids);
+    if (!write) return;
+    void write
+      .then((confirmation) => {
+        if (this._disposed || !confirmation) return;
+        if (!confirmation.confirmed && confirmation.reason) this._emitMessage(confirmation.reason);
+        if (fair && confirmation.confirmed && this._roundSession.generation === generation) {
+          this._invalidateStandby();
+          this._scheduleFairnessPrecompute(0, true);
+        }
+      })
+      .catch((error) => {
+        if (this._disposed) return;
+        this._emitMessage(error instanceof Error ? error.message : 'Fairness could not record this draw');
+        this._emitFairnessStateChange();
+      });
   }
 
   private _prepareProgressMap(): void {
@@ -884,21 +813,11 @@ export class Roulette extends EventTarget {
     this._sharedPreparedRound = null;
     this._invalidateRecording();
     this._invalidateStandby();
-    const fairnessRound = this._fairnessRound;
-    this._fairnessRound = null;
-    if (fairnessRound) {
-      await this._fairnessCoordinator.cancelDraw(fairnessRound.drawId, reason).catch(() => undefined);
-    }
-    const normalDraw = this._normalDraw;
-    this._normalDraw = null;
-    if (normalDraw) {
-      await normalDraw.prepared
-        .then((draw) => (draw ? this._fairnessCoordinator.cancelDraw(draw.drawId, reason) : undefined))
-        .catch(() => undefined);
-    }
+    const write = this._roundHistory.cancel(reason);
     this._fairnessCoordinator.invalidateStart();
     this._roundSession.cancelPreparedStart(prepared.generation);
     this.dispatchEvent(new Event('startcancelled'));
+    await write?.catch((error) => console.warn('Fairness draw cancellation failed', error));
     return true;
   }
 
@@ -911,17 +830,14 @@ export class Roulette extends EventTarget {
     if (recordHistory) {
       const stage = this._roundSession.currentStage;
       if (stage) {
-        const prepared = this._fairnessCoordinator
-          .prepareUnconstrainedDraw({
-            stage,
-            mapIndex: stages.indexOf(stage),
-            participantInputs: this._roundSession.getParticipantInputs(),
-            winnerRange: this._roundSession.getWinnerRange(),
-            skillsEnabled: this._roundSession.getSkillsEnabled(),
-            currentSeed: this._roundSession.getSeed(),
-          })
-          .catch(() => null);
-        this._normalDraw = { generation: roundGeneration, prepared };
+        this._roundHistory.beginOrdinary(roundGeneration, {
+          stage,
+          mapIndex: stages.indexOf(stage),
+          participantInputs: this._roundSession.getParticipantInputs(),
+          winnerRange: this._roundSession.getWinnerRange(),
+          skillsEnabled: this._roundSession.getSkillsEnabled(),
+          currentSeed: this._roundSession.getSeed(),
+        });
       }
     }
 
@@ -1077,21 +993,7 @@ export class Roulette extends EventTarget {
       this._emitMessage('Fairness could not start the round');
       return;
     }
-    this._fairnessRound = {
-      drawId: prepared.drawId,
-      operationToken,
-      generation: roundGeneration,
-      expectedWinnerEntryIds: prepared.expectedWinnerEntryIds
-        ? [prepared.expectedWinnerEntryIds[prepared.expectedWinnerEntryIds.length - 1]]
-        : null,
-      expectedWinnerParticipantIds: prepared.expectedWinnerParticipantIds
-        ? [prepared.expectedWinnerParticipantIds[prepared.expectedWinnerParticipantIds.length - 1]]
-        : null,
-      expectedWinnerMarbleIds: prepared.expectedWinnerMarbleIds
-        ? [prepared.expectedWinnerMarbleIds[prepared.expectedWinnerMarbleIds.length - 1]]
-        : null,
-    };
-
+    this._roundHistory.beginFair(roundGeneration, prepared);
     this._activateOrDeferRound(roundGeneration, deferActivation);
     if (!deferActivation) this._fairnessCoordinator.recordDiagnostic('start.activate-requested', { roundGeneration });
   }
@@ -1103,7 +1005,7 @@ export class Roulette extends EventTarget {
     const activate = () => {
       // Recorder startup may complete after a reset or during a subsequent round.
       if (!this._roundSession.isRunning(roundGeneration)) return;
-      if (this._fairnessRound?.generation === roundGeneration) {
+      if (this._roundHistory.fairGeneration === roundGeneration) {
         this._fairnessCoordinator.recordDiagnostic('start.activate', { roundGeneration });
       }
       this._roundSession.activate(roundGeneration);
@@ -1421,7 +1323,8 @@ export class Roulette extends EventTarget {
     const participantsChanged = !sameStrings(this._roundSession.getParticipantInputs(), names);
     if (!this._applyingReplay) {
       this._pendingReplayRuleset = null;
-      if (participantsChanged) {
+      // Even an identical roster rebuild replaces a running physics world.
+      if (participantsChanged || this._roundSession.roundState === 'running') {
         this._cancelActiveFairnessDraw('Fairness draw was cancelled because the participants changed');
       }
     }

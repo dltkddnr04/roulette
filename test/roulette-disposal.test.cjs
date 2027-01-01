@@ -22,6 +22,7 @@ test('disposal is idempotent and releases owned resources', (t) => {
     _frameHandle: 3,
     _idleHandle: 4,
     _catchUp: catchUp,
+    _roundHistory: { drain: () => null },
     _cancelActiveFairnessDraw: () => calls.push('draw'),
     _invalidateRecording: () => calls.push('recording'),
     _detachCanvasInput: () => calls.push('input'),
@@ -108,6 +109,7 @@ test('an owned coordinator keeps its persisted ready draw when the game closes',
   const game = Object.create(Roulette.prototype);
   let invalidations = 0;
   game._standby = { invalidate() {} };
+  game._roundHistory = { cancel: () => null };
   game._disposed = true;
   game._ownsFairnessCoordinator = true;
   game._fairnessCoordinator = {

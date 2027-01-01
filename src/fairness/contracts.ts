@@ -49,7 +49,7 @@ export type FairnessPreparedDraw = Readonly<{
 }>;
 
 export type FairnessPrepareDrawOptions = Readonly<{
-  /** Internal Start path only: do not clone the event that the coordinator owns. */
+  /** False defers the detached event copy until its first read. */
   includeEvent?: boolean;
 }>;
 

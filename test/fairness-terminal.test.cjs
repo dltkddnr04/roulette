@@ -188,3 +188,48 @@ test('a strict one-rank draw rejects multiple winning marbles even if they have 
   assert.equal((await store.load()).at(-1).type, 'drawFailed');
   validateFairnessExport(await owner.exportData());
 });
+
+for (const invalidatedBefore of [true, false]) {
+  test(`confirmation observes the token and marble IDs at the finish line (previously stale ${invalidatedBefore})`, async (t) => {
+    const store = new InMemoryFairnessStore();
+    const owner = new FairnessCoordinator({ store });
+    t.after(() => owner.dispose());
+    owner.setCurrentParticipantInputs(request.participantInputs);
+    await owner.setEnabled(true);
+    const draw = await owner.prepareDraw(request, owner.beginStart());
+    const ids = [draw.event.entries[0].marbleIds[0]];
+    const expected = ids.slice();
+    if (invalidatedBefore) owner.invalidateStart();
+    const recording = owner.confirmDraw(draw.drawId, ids, draw.operationToken, null, expected);
+    ids[0] = 100;
+    expected[0] = 101;
+    owner.invalidateStart();
+    assert.equal((await recording).confirmed, !invalidatedBefore);
+    const history = await owner.exportData();
+    assert.equal(history.events.at(-1).type, invalidatedBefore ? 'drawCancelled' : 'drawConfirmed');
+    validateFairnessExport(history);
+  });
+}
+
+for (const strict of [true, false]) {
+  test(`an on-demand prepared event is detached even on the fast start path (strict ${strict})`, async (t) => {
+    const store = new InMemoryFairnessStore();
+    const owner = new FairnessCoordinator({ store });
+    t.after(() => owner.dispose());
+    owner.setCurrentParticipantInputs(request.participantInputs);
+    await owner.setEnabled(strict);
+    const draw = strict
+      ? await owner.prepareDraw(request, owner.beginStart(), { includeEvent: false })
+      : await owner.prepareUnconstrainedDraw(request, { includeEvent: false });
+    const id = draw.event.entries[0].marbleIds[0];
+    const name = draw.event.entries[0].displayName;
+    draw.event.entries[0].marbleIds.length = 0;
+    draw.event.entries[0].displayName = 'modified';
+    const result = await owner.confirmDraw(draw.drawId, [id], strict ? draw.operationToken : null);
+    assert.equal(result.confirmed, true);
+    const history = await owner.exportData();
+    const confirmed = history.events.at(-1);
+    assert.equal(confirmed.winners[0].entryDisplayName, name);
+    validateFairnessExport(history);
+  });
+}

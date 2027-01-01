@@ -41,7 +41,7 @@ import {
   isCancellationError,
   isFairnessInputError,
 } from './fairness/errors';
-import { createBaseEvent } from './fairness/events';
+import { createBaseEvent, preparedResult } from './fairness/events';
 import { LocalRosterInputs } from './fairness/inputs';
 import { FairnessJournal, loadHistorySnapshot } from './fairness/journal';
 import { acquireFairnessDrawLock, type FairnessDrawOwnership, supportsFairnessDrawLock } from './fairness/ownership';
@@ -63,7 +63,6 @@ import {
 } from './fairness/roster';
 import { SearchCache, type SearchCandidate } from './fairness/searchCache';
 import { settleClaim, strictPolicyStillCurrent } from './fairness/settlement';
-import { clone } from './fairness/storage/records';
 import { FairnessNotifications, SerialOperations } from './fairness/synchronization';
 import {
   type FairnessEventStore,
@@ -929,15 +928,16 @@ export class FairnessCoordinator {
       preparedEvent = event;
       await this.appendPreparedEventIfCurrent(context, token, event);
       this.history.bindWinner(event.drawId, candidate.winnerMarbleIds[context.request.winnerRange.end]);
-      return {
-        drawId: event.drawId,
-        seed,
-        event: includeEvent ? clone(event) : event,
-        ...expectedWinners(context, candidate),
-        operationToken: token,
-        key: context.key,
-        generation: context.generation,
-      };
+      return preparedResult(
+        event,
+        {
+          ...expectedWinners(context, candidate),
+          operationToken: token,
+          key: context.key,
+          generation: context.generation,
+        },
+        includeEvent
+      );
     } catch (error) {
       if (error instanceof FairnessCancelledError) throw error;
       if (!preparedEvent) {
@@ -961,6 +961,14 @@ export class FairnessCoordinator {
     expectedWinnerMarbleIds: readonly number[] | null = null,
     expectedWinnerEntryIds: readonly string[] | null = null
   ): Promise<FairnessConfirmationResult> {
+    // Crossing the finish line precedes any goal handler, reset, or next
+    // start. Snapshot only the reported result here. The transaction still
+    // checks durable identity, ownership and the internally verified marble.
+    const validAtFinish = token === null || this.isStartCurrent(token);
+    winnerMarbleIds = winnerMarbleIds.slice();
+    expectedWinnerParticipantIds = expectedWinnerParticipantIds?.slice() ?? null;
+    expectedWinnerMarbleIds = expectedWinnerMarbleIds?.slice() ?? null;
+    expectedWinnerEntryIds = expectedWinnerEntryIds?.slice() ?? null;
     await this.ensureLoaded();
     if (!this.available) return { confirmed: false, reason: this.error ?? DEFAULT_RECENT_ERROR };
     return this.mutations.run(async () => {
@@ -971,7 +979,7 @@ export class FairnessCoordinator {
         // marble passed the search. Another tab must not invent the proof.
         return { confirmed: false, reason: 'Fairness result belongs to a different draw session' };
       }
-      if (token !== null && !this.isStartCurrent(token)) {
+      if (!validAtFinish) {
         await this.finalizeDraw(drawId, () => ({
           ...createBaseEvent('drawCancelled', this.now, this.createId),
           drawId,
@@ -1029,7 +1037,10 @@ export class FairnessCoordinator {
    * off the start path's critical section so fairness storage failures cannot
    * prevent the legacy roulette from starting.
    */
-  async prepareUnconstrainedDraw(request: FairnessStartRequest): Promise<FairnessPreparedDraw | null> {
+  async prepareUnconstrainedDraw(
+    request: FairnessStartRequest,
+    options: FairnessPrepareDrawOptions = {}
+  ): Promise<FairnessPreparedDraw | null> {
     request = snapshotRequest(request);
     await this.ensureLoaded();
     if (!this.available) return null;
@@ -1061,17 +1072,18 @@ export class FairnessCoordinator {
         await this.appendEventDirect(preparedEvent);
         this.history.bindWinner(preparedEvent.drawId, undefined);
       });
-      return {
-        drawId: preparedEvent.drawId,
-        key: '',
-        generation: this.search.generation,
-        seed: preparedEvent.seed,
-        event: clone(preparedEvent),
-        expectedWinnerEntryIds: null,
-        expectedWinnerParticipantIds: null,
-        expectedWinnerMarbleIds: null,
-        operationToken: 0,
-      };
+      return preparedResult(
+        preparedEvent,
+        {
+          key: '',
+          generation: this.search.generation,
+          expectedWinnerEntryIds: null,
+          expectedWinnerParticipantIds: null,
+          expectedWinnerMarbleIds: null,
+          operationToken: 0,
+        },
+        options.includeEvent !== false
+      );
     });
   }
 
@@ -1544,16 +1556,17 @@ export class FairnessCoordinator {
       seed: reservation.seed,
       reservationId: reservation.reservationId,
     });
-    return {
-      drawId: event.drawId,
-      key: context.key,
-      generation: context.generation,
-      reservationId: reservation.reservationId,
-      seed: reservation.seed,
-      event: includeEvent ? clone(event) : event,
-      ...expectedWinners(context, reservation),
-      operationToken: token,
-    };
+    return preparedResult(
+      event,
+      {
+        key: context.key,
+        generation: context.generation,
+        reservationId: reservation.reservationId,
+        ...expectedWinners(context, reservation),
+        operationToken: token,
+      },
+      includeEvent
+    );
   }
 
   /** The matching terminal transaction is the only commit point for a claim. */

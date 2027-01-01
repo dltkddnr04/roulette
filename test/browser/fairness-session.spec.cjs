@@ -243,3 +243,32 @@ test('history-cache suspension preserves the game and final teardown closes the 
   });
   expect(lifecycle).toEqual({ suspended: true, resumed: true, closed: true, canvas: 0 });
 });
+test('resetting from the goal handler never voids an already completed Fair draw', async ({ page }) => {
+  await enableConstrainedFairness(page);
+  await expect.poll(async () => !!constrainedReady(await readReservations(page)), { timeout: 45000 }).toBe(true);
+  await page.evaluate(() => {
+    const game = window.roulette;
+    game.setSpeed(8);
+    game.addEventListener(
+      'goal',
+      (event) => {
+        window.completedRace = event.detail.winners;
+        game.reset();
+      },
+      { once: true }
+    );
+  });
+  await page.locator('#btnStart').click();
+  await page.waitForFunction(() => window.completedRace?.length === 1, undefined, { timeout: 45000 });
+  const result = await page.evaluate(async () => {
+    const state = await window.roulette.getFairnessState();
+    return {
+      winners: window.completedRace,
+      draws: state.recentDraws.map((d) => ({ status: d.status, names: d.winners.map((w) => w.entryDisplayName) })),
+      wins: state.participants.reduce((sum, p) => sum + p.actualWins, 0),
+    };
+  });
+  expect(result.winners[0]).not.toBe('Alpha');
+  expect(result.draws).toEqual([{ status: 'confirmed', names: result.winners }]);
+  expect(result.wins).toBe(1);
+});
