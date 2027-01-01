@@ -1,14 +1,22 @@
-import type { StreamControl, StreamNotice, StreamSettings, StreamStatus } from '../control';
-import type { Platform } from '../platforms';
+import {
+  parseSettings,
+  type StreamControl,
+  type StreamNotice,
+  type StreamSettings,
+  type StreamStatus,
+  validLinkId,
+} from '../control';
+import { isPlatform, type Platform, platforms } from '../platforms';
 import { parseCommands } from '../rules';
 import { active } from '../session';
-import { type BroadcastBindings, type Credentials, GrantError, PendingGrants } from './authorization';
+import { type BroadcastBindings, type Credentials, GrantError, nonce, PendingGrants } from './authorization';
 import { chzzkSession } from './chzzk';
 import { connectChzzk } from './chzzkStream';
 import { EntryQueue, type EntryTarget } from './entries';
 import { type Json, reply } from './http';
 import { getProfilePhotos } from './profilePhotos';
 import { isOAuth, oauth } from './routes';
+import { savedCookie, vaultFor } from './saved';
 import { startSession } from './session';
 import { alertboxUrl, connectToonation } from './toonation';
 import { connectTwitch } from './twitchStream';
@@ -24,6 +32,9 @@ type Link = {
   id: string;
   controller: AbortController;
   status: StreamStatus;
+  pendingGrant?: string;
+  saving?: boolean;
+  savedKey?: string;
   settings: StreamSettings;
   commands: string[];
   session?: ReturnType<typeof startSession>;
@@ -35,6 +46,8 @@ type Link = {
 export class RoomStreams {
   private readonly grants = new PendingGrants();
   private readonly links = new Map<Platform, Link>();
+  // A host can send a socket stop while an HTTP restore is still in flight.
+  private readonly cancelledRestores = new Map<Platform, string>();
   private readonly queue: EntryQueue;
   private readonly starts: number[] = [];
   private grace: ReturnType<typeof setTimeout> | undefined;
@@ -87,7 +100,25 @@ export class RoomStreams {
   }
 
   async request(source: string, action: string, origin: string, data: Json) {
-    if (this.retired || !isOAuth(source)) return reply(404);
+    if (this.retired || this.paused || !isPlatform(source)) return reply(404);
+    if (action === 'remember' || action === 'restore') {
+      if (!validLinkId(data.id) || !this.env.BROADCAST_VAULT) return reply(400);
+      const proof = typeof data.proof === 'string' && /^[\w-]{43}$/.test(data.proof) ? data.proof : undefined;
+      if (action === 'remember') return this.remember(source, data.id, origin, proof);
+      const settings = parseSettings(source, data.settings);
+      if (
+        !settings ||
+        !proof ||
+        settings.chat !== platforms[source].chat ||
+        settings.donation !== platforms[source].donation
+      )
+        return reply(400);
+      if (this.links.has(source) || this.cancelledRestores.get(source) === data.id) return reply(409);
+      if (!this.allowStart()) return reply(429);
+      this.start(source, data.id, settings, () => this.redeem(source, proof), proof);
+      return reply(204);
+    }
+    if (!isOAuth(source)) return reply(404);
     if (action === 'callback') {
       const result = this.grants.receive(oauth[source], data, origin);
       return result ? reply(200, result) : reply(403);
@@ -95,6 +126,45 @@ export class RoomStreams {
     if (action !== 'authorize') return reply(404);
     if (!this.allowStart()) return reply(429, { error: 'limited' });
     return this.grants.begin(oauth[source], this.env, this.room.roomCode, origin, data);
+  }
+
+  private async remember(source: Platform, id: string, origin: string, previous?: string) {
+    const link = this.links.get(source);
+    if (
+      !link ||
+      link.id !== id ||
+      link.status !== 'live' ||
+      !link.pendingGrant ||
+      link.saving ||
+      link.savedKey ||
+      link.settings.chat !== platforms[source].chat ||
+      link.settings.donation !== platforms[source].donation
+    )
+      return reply(409);
+    link.saving = true;
+    const value = link.pendingGrant;
+    const secret = nonce();
+    let vault: Awaited<ReturnType<typeof vaultFor>> | undefined;
+    const current = () => !this.retired && this.links.get(source) === link && link.pendingGrant === value;
+    try {
+      vault = await vaultFor(this.env, source, secret);
+      await vault.remember(secret, source, value);
+      if (previous && current()) await (await vaultFor(this.env, source, previous)).forget();
+      if (!current()) return reply(409);
+      link.savedKey = secret;
+      link.pendingGrant = undefined;
+      return reply(204, undefined, savedCookie(source, origin.startsWith('https:'), secret));
+    } finally {
+      link.saving = false;
+      if (!link.savedKey) await vault?.forget();
+    }
+  }
+
+  private async redeem(source: Platform, secret: string): Promise<Credentials> {
+    const vault = await vaultFor(this.env, source, secret);
+    const result = await vault.redeem(secret, source);
+    if (!result.ok) throw new GrantError(result.error);
+    return result.grant;
   }
 
   private stop(source: Platform, id?: string) {
@@ -112,7 +182,10 @@ export class RoomStreams {
     if (this.retired) return;
     const { source, id, action } = message;
     const notify = (status: StreamStatus) => this.notify({ type: 'broadcast.status', source, id, status });
-    if (action === 'stop') return this.stop(source, id);
+    if (action === 'stop') {
+      this.cancelledRestores.set(source, id);
+      return this.stop(source, id);
+    }
     if (this.paused) return;
     const { settings } = message;
     const current = this.links.get(source);
@@ -140,9 +213,20 @@ export class RoomStreams {
       if (!overlay) return notify('overlay');
       login = async () => ({ clientId: '', accessToken: overlay });
     }
+    this.start(source, id, settings, login);
+  }
+
+  private start(
+    source: Platform,
+    id: string,
+    settings: StreamSettings,
+    login: (signal: AbortSignal) => Promise<Credentials>,
+    savedKey?: string
+  ) {
     this.stop(source);
     const link: Link = {
       id,
+      savedKey,
       settings,
       commands: parseCommands(settings.commands),
       status: 'connecting',
@@ -154,10 +238,18 @@ export class RoomStreams {
       signal: link.controller.signal,
       chat: settings.chat,
       donation: settings.donation,
-      login,
+      login: async (signal) => {
+        const grant = await login(signal);
+        if (!link.savedKey && this.env.BROADCAST_VAULT && !signal.aborted)
+          link.pendingGrant = isOAuth(source) ? grant.refreshToken : grant.accessToken;
+        return grant;
+      },
       refresh: async (refreshToken, signal) => {
         if (!isOAuth(source)) throw new GrantError('auth');
-        return oauth[source].exchange(this.env, { refreshToken }, signal);
+        if (link.savedKey) return this.redeem(source, link.savedKey);
+        const grant = await oauth[source].exchange(this.env, { refreshToken }, signal);
+        if (this.env.BROADCAST_VAULT && !signal.aborted) link.pendingGrant = grant.refreshToken ?? refreshToken;
+        return grant;
       },
       open: (options) => {
         if (isOAuth(source)) {
@@ -178,7 +270,7 @@ export class RoomStreams {
         link.status = status;
         if (status === 'live') this.schedulePhotos();
         if (!active(status)) this.stop(source, id);
-        notify(status);
+        this.notify({ type: 'broadcast.status', source, id, status });
       },
       receive: (event) => {
         if (this.paused || this.links.get(source) !== link || link.settings.participation?.[event.type] === false)

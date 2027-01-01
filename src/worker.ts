@@ -76,6 +76,8 @@ function generateHostToken(): string {
 }
 
 async function createRoom(url: URL, env: Env): Promise<Response> {
+  const qrPaused = url.searchParams.get('qr') === 'closed';
+  const roundEntryPolicy = url.searchParams.get('entries') === 'pause' ? 'pause' : 'next';
   const modes = url.searchParams.getAll('mode');
   const mode = modes[0] ?? 'sharing';
   if (modes.length > 1 || !isRoomMode(mode) || mode === 'standby')
@@ -98,7 +100,7 @@ async function createRoom(url: URL, env: Env): Promise<Response> {
       const internalRequest = new Request(internalUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ hostToken, roomCode, expiresAt, mode }),
+        body: JSON.stringify({ hostToken, roomCode, expiresAt, mode, qrPaused, roundEntryPolicy }),
       });
       response = await stub.fetch(internalRequest);
     } catch {
@@ -129,7 +131,9 @@ async function forwardWebSocket(request: Request, env: Env, roomCode: string): P
   try {
     const stub = env.ROOMS.getByName(roomCode);
     const internalUrl = new URL('/ws', request.url);
-    return await stub.fetch(new Request(internalUrl, request));
+    const forwarded = new Request(internalUrl, request);
+    forwarded.headers.delete('cookie');
+    return await stub.fetch(forwarded);
   } catch {
     return jsonError('room_unavailable', 'The room service is temporarily unavailable', 503);
   }
@@ -162,7 +166,10 @@ export async function fetch(request: Request, env: Env): Promise<Response> {
     return jsonError('not_found', 'API route not found', 404);
   }
 
-  return env.ASSETS.fetch(request);
+  if (!request.headers.has('cookie')) return env.ASSETS.fetch(request);
+  const anonymous = new Request(request);
+  anonymous.headers.delete('cookie');
+  return env.ASSETS.fetch(anonymous);
 }
 
 export default { fetch };

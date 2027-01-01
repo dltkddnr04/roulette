@@ -1,6 +1,10 @@
 const { test, expect } = require('@playwright/test');
 const events = require('../worker/frames.cjs');
 
+function platformNames(lang) {
+  return lang === 'ko' ? ['트위치', '치지직', '투네이션'] : ['Twitch', 'CHZZK', 'Toonation'];
+}
+
 async function openSettings(page) {
   await page.goto('/');
   await expandSettings(page);
@@ -135,10 +139,11 @@ test('sharing and broadcasting can be enabled independently and switched in the 
   await page.reload();
   await expandSettings(page);
   await page.locator('#settings-tabs-tab-broadcast').click();
-  await expect(page.locator('#chkBroadcast')).toBeChecked();
+  await expect(page.locator('#chkBroadcast')).not.toBeChecked();
+  await setBroadcast(page, true);
   await expect(page.locator('.broadcast-open')).toBeVisible();
   await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
-  await page.locator('.broadcast-open').click();
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
   await link(page, 'toonation');
   await page.locator('.broadcast-x').click();
   await gift(page, 'mode-first', 'Runner', 2000);
@@ -221,7 +226,11 @@ test('settings tabs and the three platforms fit on narrow screens in every langu
     }
     await page.locator('.broadcast-open').click();
     const sources = page.locator('dialog.broadcast .broadcast-sources button');
-    await expect(sources).toHaveCount(3);
+    await expect(sources).toHaveText(platformNames(lang));
+    for (const [index, name] of platformNames(lang).entries()) {
+      await sources.nth(index).click();
+      await expect(page.locator('.broadcast-connection strong')).toHaveText(name);
+    }
     const layout = await sources.evaluateAll((buttons) =>
       buttons.map((button) => {
         const box = button.getBoundingClientRect();
@@ -263,7 +272,13 @@ test('opening the QR invitation leaves settings and roster actions accessible on
   ]) {
     await page.setViewportSize({ width, height });
     await expandSettings(page);
-    if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+    if (width === 320) {
+      // Both projects start on a tall or wide viewport. Wait for the
+      // matchMedia change to collapse the invite before toggling it.
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+      await toggle.click();
+    }
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await expect(page.locator('.shared-room-qr-wrap img')).toBeVisible();
     const layout = await page.evaluate(() => {
       const bounds = (selector) => document.querySelector(selector).getBoundingClientRect();
@@ -281,7 +296,7 @@ test('opening the QR invitation leaves settings and roster actions accessible on
   }
 });
 
-test('each provider keeps both entry sections visible and unlocks only its connected features', async ({ page }) => {
+test('entry settings stay shared across tabs and use the capabilities of all live platforms', async ({ page }) => {
   await openSettings(page);
   await setBroadcast(page, true);
   const dialog = page.locator('dialog.broadcast');
@@ -332,7 +347,9 @@ test('each provider keeps both entry sections visible and unlocks only its conne
   await expect(dialog.locator('output')).toHaveText('연결됨');
   await gift(page, 'muted-1', 'Ignored', 4500);
   await dialog.locator('[data-provider=twitch]').click();
-  await expect(donation).toBeDisabled();
+  await expect(donation).toBeEnabled();
+  await expect(donation).not.toBeChecked();
+  await expect(step).toHaveValue('2000');
   await dialog.locator('[data-provider=toonation]').click();
   await expect(donation).not.toBeChecked();
   await donation.check();
@@ -454,20 +471,49 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   );
   await page.locator('#settings-tabs-tab-broadcast').click();
   const labels = page.locator('.broadcast-open .broadcast-platform');
-  await expect(labels).toHaveText(['Twitch', '치지직', '투네이션']);
+  await expect(labels).toHaveText(platformNames('ko'));
+  expect(
+    await labels.evaluateAll((badges) =>
+      badges.map((badge) => {
+        const { backgroundColor, color } = getComputedStyle(badge);
+        return [backgroundColor, color];
+      })
+    )
+  ).toEqual([
+    ['rgb(145, 70, 255)', 'rgb(255, 255, 255)'],
+    ['rgb(0, 255, 163)', 'rgb(0, 0, 0)'],
+    ['rgb(81, 156, 255)', 'rgb(0, 0, 0)'],
+  ]);
+  await expect(page.locator('.roster-list')).toHaveCSS('background-color', 'rgb(144, 144, 144)');
   await page.setViewportSize({ width: 320, height: 740 });
   await expandSettings(page);
   for (const lang of ['en', 'ja', 'ko']) {
     await page.locator('.language-picker select').selectOption(lang);
-    await expect(labels).toHaveText(
-      lang === 'ko' ? ['Twitch', '치지직', '투네이션'] : ['Twitch', 'CHZZK', 'Toonation']
-    );
+    const expected = platformNames(lang);
+    await expect(labels).toHaveText(expected);
+    expect((await page.locator('.roster-source').allTextContents()).sort()).toEqual([...expected].sort());
     const button = page.locator('.broadcast-open');
     await expect(button).not.toContainText(/\d/);
     expect(
       await button.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)
     ).toBe(true);
   }
+  await page.locator('.language-picker select').selectOption('en');
+  await page.setViewportSize({ width: 751, height: 420 });
+  const heading = page.locator('.roster-heading');
+  expect(await heading.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
+  await page.locator('.roster-search-toggle').click();
+  const search = page.locator('.roster-search input');
+  await expect(search).toBeFocused();
+  await search.fill('트위치');
+  await expect(page.locator('.roster-row')).toHaveCount(0);
+  await page.locator('.language-picker select').selectOption('ko');
+  await expect(page.locator('.roster-source')).toHaveText(['트위치']);
+  await page.locator('.language-picker select').selectOption('ja');
+  await expect(page.locator('.roster-row')).toHaveCount(0);
+  await search.fill('twitch');
+  await expect(page.locator('.roster-source')).toHaveText(['Twitch']);
+  await page.locator('.roster-search-toggle').click();
   await setBroadcast(page, false);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
   expect(errors).toEqual([]);
@@ -672,7 +718,8 @@ test('editing a live donation unit keeps the previous rule until commit and neve
   await createHost(page);
   await page.locator('.broadcast-open').click();
   await link(page, 'toonation');
-  const [unit, cap] = await page.locator('.broadcast-numbers input').all();
+  const unit = page.locator('#broadcast-step');
+  const cap = page.locator('#broadcast-cap');
   await unit.fill('');
   await unit.pressSequentially('2');
   await gift(page, 'first', 'One', 2200);
@@ -730,7 +777,7 @@ test('switching broadcast mode off and on resumes the same login while releasing
   await page.locator('#btnShuffle').click();
   expect(await page.evaluate(() => !!roulette.roomPhotos.find('June'))).toBe(false);
   await setBroadcast(page, true);
-  await expect(page.locator('.broadcast-platform')).toHaveText(['Twitch', '치지직']);
+  await expect(page.locator('.broadcast-platform')).toHaveText(['트위치', '치지직']);
   await expect(page.locator('dialog.broadcast')).toHaveCount(0);
   expect((await provider(page)).exchanges).toBe(baseline.exchanges);
   await expectRoster(page, 'June*4');
@@ -744,7 +791,7 @@ test('switching broadcast mode off and on resumes the same login while releasing
   await setBroadcast(page, false);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
   await setBroadcast(page, true);
-  await expect(page.locator('.broadcast-platform')).toHaveText(['Twitch', '치지직']);
+  await expect(page.locator('.broadcast-platform')).toHaveText(['트위치', '치지직']);
   await expect(page.locator('dialog.broadcast')).toHaveCount(0);
   expect((await provider(page)).exchanges).toBe(baseline.exchanges);
   await expect(page.locator('.shared-room-code')).toHaveText(code);
@@ -940,7 +987,7 @@ test('the in-place roster scrolls within its parent, supports long lists and lea
   await page.locator('.paused-broadcast button').click();
 });
 
-test('a returning host receives paged viewer photos once without retaining the previous platform login', async ({
+test('a returning host receives paged photos once and resumes saved links only by turning on broadcasting', async ({
   page,
   context,
   baseURL,
@@ -982,9 +1029,157 @@ test('a returning host receives paged viewer photos once without retaining the p
   await page.locator('#settings-tabs-tab-broadcast').click();
   await expect(page.locator('.broadcast-platform, dialog.broadcast')).toHaveCount(0);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
+  await expect(page.locator('#chkBroadcast')).not.toBeChecked();
+  await setBroadcast(page, true);
+  await expect(page.locator('.broadcast-platform')).toHaveText(['트위치']);
+  await expect(page.locator('.roster-portrait canvas')).toHaveCount(30);
   await page.locator('#show-member-photos').uncheck();
   await expect(page.locator('.roster-portrait canvas')).toHaveCount(0);
   await setBroadcast(page, false);
   await expect(page.locator('#in_names')).toBeEditable();
   expect(await page.evaluate(() => !!roulette.roomPhotos.find('Viewer1'))).toBe(false);
+});
+
+test('remembered providers reconnect only on switch-on and use one shared KRW policy across new tabs', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  await fakeLogins(context, baseURL);
+  await openSettings(page);
+  await setBroadcast(page, true);
+  const dialog = page.locator('dialog.broadcast');
+  for (const source of ['twitch', 'chzzk', 'toonation']) await link(page, source);
+  await expect(dialog.locator('small[role=alert]')).toHaveCount(0);
+  await expect(dialog.locator('#broadcast-chat')).toBeEnabled();
+  await expect(dialog.locator('#broadcast-commands')).toBeEnabled();
+  await dialog.locator('#broadcast-commands').fill('!go');
+  await dialog.locator('#broadcast-chat').uncheck();
+  await dialog.locator('[data-provider=twitch]').click();
+  await expect(dialog.locator('#broadcast-chat')).not.toBeChecked();
+  await expect(dialog.locator('#broadcast-commands')).toHaveValue('!go');
+  await dialog.locator('#broadcast-step').fill('2000');
+  await dialog.locator('#broadcast-step').press('Enter');
+  await dialog.locator('#broadcast-cap').fill('25');
+  await dialog.locator('#broadcast-cap').press('Enter');
+  const rates = page.locator('dialog.broadcast-rate-dialog');
+  await expect(rates).toHaveCount(0);
+  await dialog.locator('.broadcast-edit-rates').click();
+  await expect(rates.locator('small')).toContainText('후원 1단위당 원화 금액');
+  const bits = rates.locator('#broadcast-rate-bits');
+  const cheese = rates.locator('#broadcast-rate-cheese');
+  const cash = rates.locator('#broadcast-rate-cash');
+  await expect(bits).toHaveValue('10');
+  await expect(cheese).toHaveValue('1');
+  await expect(cash).toHaveValue('1');
+  await bits.fill('50');
+  await rates.getByRole('button', { name: '취소' }).click();
+  await expect(dialog).toBeVisible();
+  await dialog.locator('.broadcast-edit-rates').click();
+  await expect(bits).toHaveValue('10');
+  await bits.fill('19.99');
+  await cheese.fill('2');
+  await cash.fill('0.5');
+  await rates.locator('[type=submit]').click();
+  await expect(rates).toHaveCount(0);
+  await dialog.locator('[data-provider=toonation]').click();
+  await expect(dialog.locator('#broadcast-step')).toHaveValue('2000');
+  await dialog.locator('.broadcast-x').click();
+  const cookies = async () => (await context.cookies()).filter((item) => item.name.includes('mr_saved_'));
+  await expect.poll(async () => (await cookies()).length).toBe(3);
+  for (const cookie of await cookies()) {
+    expect(cookie.httpOnly).toBe(true);
+    expect(cookie.sameSite).toBe('Strict');
+    expect(cookie.expires - Date.now() / 1000).toBeGreaterThan(29 * 86400);
+    expect(cookie.value).toMatch(/^[\w-]{43}$/);
+  }
+  expect(await page.evaluate(() => document.cookie)).not.toContain('mr_saved_');
+  const initial = await provider(page);
+  await setBroadcast(page, false);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
+  await page.close();
+
+  const next = await context.newPage();
+  const uploads = [];
+  const responses = [];
+  next.on('request', (request) => uploads.push(request.url(), request.postData() ?? ''));
+  next.on('response', (res) => {
+    if (res.url().includes('/broadcast/') && res.status() === 200) responses.push(res.text().catch(() => ''));
+  });
+  await openSettings(next);
+  await setSharing(next, true);
+  await next.locator('.shared-room-code').waitFor();
+  await next.locator('#settings-tabs-tab-broadcast').click();
+  await expect(next.locator('#chkBroadcast')).not.toBeChecked();
+  expect((await provider(next)).active).toEqual([]);
+  expect(uploads.join(' ')).not.toContain('/restore');
+  await setBroadcast(next, true);
+  await expect(next.locator('.broadcast-platform')).toHaveText(platformNames('ko'));
+  await expect(next.locator('dialog.broadcast')).toHaveCount(0);
+  expect((await provider(next)).exchanges).toBe(initial.exchanges);
+  expect((await provider(next)).renewals).toBe(initial.renewals + 2);
+  await next.locator('.broadcast-open').click();
+  const restored = next.locator('dialog.broadcast');
+  await expect(restored.locator('#broadcast-chat')).not.toBeChecked();
+  await expect(restored.locator('#broadcast-commands')).toHaveValue('!go');
+  await expect(restored.locator('#broadcast-step')).toHaveValue('2000');
+  await expect(restored.locator('#broadcast-cap')).toHaveValue('25');
+  await restored.locator('.broadcast-edit-rates').click();
+  await expect(next.locator('#broadcast-rate-bits')).toHaveValue('19.99');
+  await expect(next.locator('#broadcast-rate-cheese')).toHaveValue('2');
+  await expect(next.locator('#broadcast-rate-cash')).toHaveValue('0.5');
+  await next.locator('.broadcast-rate-reset').click();
+  await expect(next.locator('#broadcast-rate-bits')).toHaveValue('10');
+  await next.locator('.broadcast-rate-dialog .broadcast-x').click();
+  await provider(next, 'twitch', [events.twitch[0].replace('!참가', '!go'), events.twitch[2]]);
+  await expectRoster(next, 'June*2');
+  await provider(
+    next,
+    'chzzk',
+    events.chzzk.map((frame) => frame.replaceAll('June', 'ChzzkGuest'))
+  );
+  await expectRoster(next, 'June*2\nChzzkGuest*2');
+  await gift(next, 'shared-krw', 'Moon', 8500);
+  await expectRoster(next, 'June*2\nChzzkGuest*2\nMoon*2');
+  await restored.locator('.broadcast-stop').click();
+  await expect.poll(async () => (await cookies()).length).toBe(2);
+  expect((await cookies()).some((cookie) => cookie.name.endsWith('twitch'))).toBe(false);
+  await restored.locator('.broadcast-x').click();
+  await setBroadcast(next, false);
+  await next.locator('.paused-broadcast button').click();
+  await expect.poll(async () => (await cookies()).length).toBe(0);
+  expect(uploads.concat(await Promise.all(responses)).join(' ')).not.toMatch(
+    /test-access|test-refresh|fixture-key|MockSecret|toon\.at\/widget/
+  );
+  await setBroadcast(next, true);
+  await expect(next.locator('dialog.broadcast')).toBeVisible();
+  expect((await provider(next)).active).toEqual([]);
+});
+
+test('saved connections can be erased with the broadcast switch off and no active room', async ({ page, context }) => {
+  await openSettings(page);
+  await setBroadcast(page, true);
+  await link(page, 'toonation');
+  await page.locator('.broadcast-x').click();
+  await setBroadcast(page, false);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
+  await expect(page.locator('.paused-broadcast')).toBeVisible();
+  const next = await context.newPage();
+  const requests = [];
+  next.on('request', (request) => requests.push(new URL(request.url()).pathname));
+  await openSettings(next);
+  await next.locator('#settings-tabs-tab-broadcast').click();
+  await expect(next.locator('.saved-broadcast')).toContainText('투네이션');
+  await expect(next.locator('#chkBroadcast')).not.toBeChecked();
+  await next.locator('.saved-broadcast button').click();
+  await expect(next.locator('.saved-broadcast')).toHaveCount(0);
+  expect(requests).not.toContain('/api/rooms');
+  expect(requests.some((path) => path.endsWith('/restore'))).toBe(false);
+  expect((await context.cookies()).filter((cookie) => cookie.name.includes('mr_saved_'))).toHaveLength(0);
+  expect((await provider(next)).active).toEqual([]);
+  await page.bringToFront();
+  await expect(page.locator('.paused-broadcast')).toHaveCount(0);
+  await setBroadcast(page, true);
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
+  expect((await provider(page)).active).toEqual([]);
 });

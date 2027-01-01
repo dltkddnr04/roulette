@@ -5,7 +5,7 @@ import {
   SHARED_ROOM_MAX_PARTICIPANTS,
 } from '../../sharedRoomProtocol';
 import { isPlatform, MAX_ENTRY_BATCH, type Platform, platforms } from '../platforms';
-import type { EntryRules } from '../rules';
+import { type EntryRules, validWonRate } from '../rules';
 import type { BroadcastEvent } from './types';
 
 /** Only this normalized form can reach roster storage. No raw IDs, messages or credentials. */
@@ -30,8 +30,15 @@ export function donationMarbles(amount: number, rules: EntryRules): number {
   )
     return 0;
   if (!rules.multiply) return 1;
-  if (!Number.isSafeInteger(rules.step) || rules.step <= 0) return 0;
-  return Math.min(rules.cap, Math.floor(amount / rules.step));
+  if (!Number.isSafeInteger(rules.step) || rules.step <= 0 || rules.step > 1_000_000_000) return 0;
+  if (rules.wonPerUnit === undefined) return Math.min(rules.cap, Math.floor(amount / rules.step));
+  if (!validWonRate(rules.wonPerUnit)) return 0;
+  // Count hundredths of a won. Apply the cap before multiplication to keep
+  // even the largest accepted donation inside the safe integer range.
+  const rate = Math.round(rules.wonPerUnit * 100);
+  const cost = rules.step * 100;
+  if (amount >= (cost * rules.cap) / rate) return rules.cap;
+  return Math.floor((amount * rate) / cost);
 }
 
 // Match stable IDs within this room without storing raw platform account IDs.

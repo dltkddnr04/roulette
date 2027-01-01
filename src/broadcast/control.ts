@@ -1,5 +1,5 @@
 import { isPlatform, type Platform, platforms } from './platforms';
-import type { EntryRules } from './rules';
+import { type EntryRules, validWonRate } from './rules';
 
 export type BroadcastError = 'auth' | 'network' | 'permission' | 'unavailable' | 'ended' | 'overlay';
 
@@ -42,9 +42,9 @@ const statuses: readonly StreamStatus[] = [
   'limited',
 ];
 
-function parseSettings(source: Platform, input: unknown): StreamSettings | null {
+export function parseSettings(source: Platform, input: unknown): StreamSettings | null {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
-  const { chat, donation, multiply, step, cap, commands, participation } = input as Fields;
+  const { chat, donation, multiply, step, wonPerUnit, cap, commands, participation } = input as Fields;
   if (
     typeof chat !== 'boolean' ||
     (chat && !platforms[source].chat) ||
@@ -56,6 +56,7 @@ function parseSettings(source: Platform, input: unknown): StreamSettings | null 
     !Number.isSafeInteger(step) ||
     step < 1 ||
     step > 1_000_000_000 ||
+    (wonPerUnit !== undefined && !validWonRate(wonPerUnit)) ||
     typeof cap !== 'number' ||
     !Number.isSafeInteger(cap) ||
     cap < 1 ||
@@ -65,7 +66,7 @@ function parseSettings(source: Platform, input: unknown): StreamSettings | null 
     /\p{Cc}/u.test(commands)
   )
     return null;
-  const settings = { chat, donation, multiply, step, cap, commands };
+  const settings = { chat, donation, multiply, step, cap, commands, ...(wonPerUnit !== undefined && { wonPerUnit }) };
   if (participation === undefined) return settings;
   if (!participation || typeof participation !== 'object' || Array.isArray(participation)) return null;
   const { chat: useChat, donation: useDonation } = participation as Fields;

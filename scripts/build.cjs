@@ -25,7 +25,11 @@ async function build(shouldDisableCache = false) {
   // Check the dependency graph before minification can hide an accidental import.
   const serverRoot = resolve('src/broadcast/server') + sep;
   const experiments = resolve('experiments') + sep;
-  const serverFiles = new Set([resolve('src/worker.ts'), resolve('src/roomDurableObject.ts')]);
+  const serverFiles = new Set([
+    resolve('src/cloudflare.ts'),
+    resolve('src/worker.ts'),
+    resolve('src/roomDurableObject.ts'),
+  ]);
   for (const bundle of bundles) {
     bundle.traverseAssets((asset) => {
       if (asset.filePath.startsWith(experiments))

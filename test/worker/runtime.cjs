@@ -17,6 +17,7 @@ function runtime(port) {
     entryPoints: [config.main],
     format: 'esm',
     platform: 'neutral',
+    external: ['cloudflare:workers'],
     mainFields: ['module', 'main'],
     keepNames: config.keep_names ?? true,
     bundle: true,
@@ -55,7 +56,10 @@ function runtime(port) {
           name: 'rooms',
           script,
           outboundService: 'mock',
-          durableObjects: { ROOMS: { className: 'RoomDurableObject', useSQLite: true } },
+          durableObjects: {
+            ROOMS: { className: 'RoomDurableObject', useSQLite: true },
+            BROADCAST_VAULT: { className: 'BroadcastVault', useSQLite: true },
+          },
           bindings: {
             BROADCAST_ORIGIN: site,
             TWITCH_CLIENT_ID: 'twitchExample',

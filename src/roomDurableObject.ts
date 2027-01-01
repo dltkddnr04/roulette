@@ -96,6 +96,7 @@ type PersistedRoomState = {
   status: 'open' | 'closed' | 'expired';
   mode: RoomMode;
   joinsOpen: boolean;
+  qrPaused: boolean;
   roundEntryPolicy: RoundEntryPolicy;
   preparation?: { id: string; expiresAt: number; roster: string[] };
   participants: StoredMember[];
@@ -351,6 +352,7 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
     !isFiniteNumber(value.expiresAt) ||
     (value.status !== 'open' && value.status !== 'closed' && value.status !== 'expired') ||
     typeof value.joinsOpen !== 'boolean' ||
+    (value.qrPaused !== undefined && typeof value.qrPaused !== 'boolean') ||
     !isRoomMode(mode) ||
     (!hasRoomSource(mode, 'sharing') && value.joinsOpen) ||
     (value.roundEntryPolicy !== undefined && value.roundEntryPolicy !== 'next' && value.roundEntryPolicy !== 'pause') ||
@@ -457,6 +459,7 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
     status: value.status,
     mode,
     joinsOpen: value.joinsOpen,
+    qrPaused: hasRoomSource(mode, 'sharing') ? !value.joinsOpen : value.qrPaused === true,
     roundEntryPolicy: value.roundEntryPolicy ?? 'next',
     donationIds,
     chatIds,
@@ -544,14 +547,14 @@ export class RoomDurableObject {
     try {
       const url = new URL(request.url);
       if (url.pathname === '/internal/create') return await this.handleCreate(request);
-      const streamPath = /^\/internal\/broadcast\/([a-z]+)\/(authorize|callback)$/.exec(url.pathname);
+      const streamPath = /^\/internal\/broadcast\/([a-z]+)\/(authorize|callback|remember|restore)$/.exec(url.pathname);
       if (streamPath && request.method === 'POST') {
         if (!allowedOrigin(url, this.env)) return reply(403);
         const [, source, action] = streamPath;
         const data = await this.readJsonBody(request, MAX_INTERNAL_CREATE_BODY_BYTES);
         if (!data) return reply(400);
         const token = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{1,256})$/)?.[1];
-        const digest = action === 'authorize' && token ? await hashSecret(token) : null;
+        const digest = action !== 'callback' && token ? await hashSecret(token) : null;
         const state = this.readState();
         const tab = this.hostTab();
         if (
@@ -562,7 +565,7 @@ export class RoomDurableObject {
           !hasRoomSource(state.mode, 'broadcast')
         )
           return reply(403);
-        if (action === 'authorize') {
+        if (action !== 'callback') {
           if (!digest || !equalSecrets(digest, state.hostTokenHash) || tab !== request.headers.get('x-room-session'))
             return reply(403);
         } else if (!this.streams || this.streams.tab !== tab) return reply(403);
@@ -775,8 +778,9 @@ export class RoomDurableObject {
       expiresAt: body.expiresAt,
       status: 'open',
       mode,
-      joinsOpen: hasRoomSource(mode, 'sharing'),
-      roundEntryPolicy: 'next',
+      joinsOpen: hasRoomSource(mode, 'sharing') && body.qrPaused !== true,
+      qrPaused: body.qrPaused === true,
+      roundEntryPolicy: body.roundEntryPolicy === 'pause' ? 'pause' : 'next',
       donationIds: [],
       chatIds: [],
       participants: [],
@@ -1464,7 +1468,7 @@ export class RoomDurableObject {
       state.joinsOpen = false;
       this.revokeGuests('sharing_disabled');
     } else if (!hasRoomSource(state.mode, 'sharing')) {
-      state.joinsOpen = true;
+      state.joinsOpen = !state.qrPaused;
     }
     state.mode = mode;
   }
@@ -1585,6 +1589,7 @@ export class RoomDurableObject {
           return;
         }
         state.joinsOpen = message.action === 'open-qr';
+        state.qrPaused = !state.joinsOpen;
       }
       this.saveRoster(state, now);
       this.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });

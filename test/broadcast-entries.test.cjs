@@ -66,6 +66,35 @@ test('each donation uses the configured native unit and is floored before the li
   }
 });
 
+test('KRW rates convert each platform unit before flooring and applying the cap', () => {
+  const cases = [
+    [10, 99, 0],
+    [10, 100, 1],
+    [10, 199, 1],
+    [10, 250, 2],
+    [1, 999, 0],
+    [1, 1000, 1],
+    [1, 2999, 2],
+    [2.5, 399, 0],
+    [2.5, 400, 1],
+    [2.5, 799, 1],
+    [2.5, 800, 2],
+    [0.01, 99999, 0],
+    [0.01, 100000, 1],
+    [0.01, Number.MAX_SAFE_INTEGER, 100],
+    [1000000, Number.MAX_SAFE_INTEGER, 100],
+  ];
+  for (const [wonPerUnit, amount, expected] of cases)
+    assert.equal(donationMarbles(amount, { ...rules, wonPerUnit }), expected, `${wonPerUnit} × ${amount}`);
+  assert.equal(donationMarbles(400, { ...rules, wonPerUnit: 2.5, cap: 1 }), 1);
+  assert.equal(donationMarbles(1, { ...rules, multiply: false, wonPerUnit: 0.01 }), 1);
+  for (const wonPerUnit of [0, -1, 0.001, 1.234, 1000001, NaN, Infinity, '10', null])
+    assert.equal(donationMarbles(1000, { ...rules, wonPerUnit }), 0);
+  // Older hosts omit the rate and express the threshold in native units.
+  assert.equal(donationMarbles(1999, rules), 1);
+  assert.equal(donationMarbles(2000, rules), 2);
+});
+
 test('entry keys are scoped to a room and platform, with no raw text, account, receipt or roulette syntax', async () => {
   const map = (source = 'chzzk', room = 'ABC', event = gift) => normalizeEntry(room, source, event, rules, commands);
   const first = await map();

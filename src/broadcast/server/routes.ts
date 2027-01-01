@@ -5,6 +5,7 @@ import { isPlatform, platformIds, platforms } from '../platforms';
 import { type BroadcastBindings, loginCookie, nonce, type OAuthProvider, type OAuthService } from './authorization';
 import { chzzk } from './chzzk';
 import { boundedText, object, reply } from './http';
+import { readSavedCookie, savedCookie, vaultFor } from './saved';
 import { twitch } from './twitch';
 
 export const oauth: Record<OAuthProvider, OAuthService> = { twitch, chzzk };
@@ -81,10 +82,27 @@ async function receiveCallback(request: Request, url: URL, env: Env, provider: O
 
 export async function broadcastRoute(request: Request, env: Env, url: URL): Promise<Response> {
   const trusted = allowedOrigin(url, env);
+  const secure = url.protocol === 'https:';
   if (url.pathname === '/api/broadcast/platforms' && request.method === 'GET') {
-    return reply(200, {
-      available: platformIds.filter((id) => !isOAuth(id) || (trusted && oauth[id].registered(env))),
+    const available = platformIds.filter((id) => !isOAuth(id) || (trusted && oauth[id].registered(env)));
+    if (!trusted || request.headers.get('x-broadcast-status') !== 'saved') return reply(200, { available });
+    const results = await Promise.all(
+      platformIds.map(async (source) => {
+        const proof = readSavedCookie(request, source, secure);
+        if (!proof) return;
+        try {
+          return await (await vaultFor(env, source, proof)).present();
+        } catch {
+          // A transient storage failure must not discard the browser proof.
+          return true;
+        }
+      })
+    );
+    const response = reply(200, { available, saved: platformIds.filter((_, index) => results[index]) });
+    results.forEach((valid, index) => {
+      if (valid === false) response.headers.append('Set-Cookie', savedCookie(platformIds[index], secure));
     });
+    return response;
   }
   if (!trusted) return reply(403);
   const callback = /^\/api\/broadcast\/([a-z]+)\/callback$/.exec(url.pathname);
@@ -95,9 +113,26 @@ export async function broadcastRoute(request: Request, env: Env, url: URL): Prom
       return popup(callback[1], url.protocol === 'https:', {});
     }
   }
-  // No public exchange, refresh, session, subscribe or listen endpoints.
-  const path = /^\/api\/rooms\/([^/]+)\/broadcast\/([a-z]+)\/authorize$/.exec(url.pathname);
-  if (!path || !isValidRoomCode(path[1]) || !isOAuth(path[2])) return reply(404);
+  const forget = /^\/api\/broadcast\/([a-z]+)\/forget$/.exec(url.pathname);
+  if (forget && isPlatform(forget[1])) {
+    if (request.method !== 'POST') return reply(405);
+    if (request.headers.get('origin') !== url.origin || request.headers.get('x-broadcast-status') !== 'forget')
+      return reply(403);
+    const source = forget[1];
+    const secret = readSavedCookie(request, source, secure);
+    try {
+      if (secret) await (await vaultFor(env, source, secret)).forget();
+      return reply(204, undefined, savedCookie(source, secure));
+    } catch {
+      return reply(502, { error: 'network' });
+    }
+  }
+  // Only the current authenticated host may bind a remembered login. No
+  // public route returns a token or makes a provider request on its own.
+  const path = /^\/api\/rooms\/([^/]+)\/broadcast\/([a-z]+)\/(authorize|remember|restore)$/.exec(url.pathname);
+  if (!path || !isValidRoomCode(path[1]) || !isPlatform(path[2])) return reply(404);
+  const [, code, provider, action] = path;
+  if (action === 'authorize' && !isOAuth(provider)) return reply(404);
   if (request.method !== 'POST') return reply(405);
   const authorization = request.headers.get('authorization');
   const tab = request.headers.get('x-room-session');
@@ -115,14 +150,15 @@ export async function broadcastRoute(request: Request, env: Env, url: URL): Prom
   } catch {
     return reply(400);
   }
-  const [, code, provider] = path;
-  const { id, chat, donation } = input;
+  const { id, chat, donation, settings } = input;
+  const proof = action === 'authorize' ? undefined : readSavedCookie(request, provider, secure);
+  if (action === 'restore' && !proof) return reply(401);
   try {
     return await env.ROOMS.getByName(code).fetch(
-      new Request(new URL(`/internal/broadcast/${provider}/authorize`, url), {
+      new Request(new URL(`/internal/broadcast/${provider}/${action}`, url), {
         method: 'POST',
         headers: { authorization, 'X-Room-Session': tab },
-        body: JSON.stringify({ id, chat, donation }),
+        body: JSON.stringify(action === 'authorize' ? { id, chat, donation } : { id, settings, proof }),
       })
     );
   } catch {

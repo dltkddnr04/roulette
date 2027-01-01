@@ -1,4 +1,4 @@
-import { Camera, Gauge, Map as MapIcon, Moon, Sparkles, Sun } from 'lucide-react';
+import { Camera, Gauge, Map as MapIcon, Moon, Palette, Sparkles, Sun } from 'lucide-react';
 import { translate } from '../../localization';
 import { isRenderScale, type RenderScale } from '../../options';
 import type { Roulette } from '../../roulette';
@@ -41,6 +41,9 @@ export function GeneralSettings({
   return (
     <div className="settings-general">
       <div className="settings-general-list">
+        <div className="settings-general-group settings-general-group-winner">
+          <WinnerSettings {...winnerSettings} disabled={disabled} />
+        </div>
         <div className="settings-general-group settings-general-group-map">
           <SettingsRow label={<span>{translate('Map')}</span>} htmlFor="sltMap" icon={MapIcon}>
             <select
@@ -89,11 +92,8 @@ export function GeneralSettings({
             onChange={onSkillsChange}
           />
         </div>
-        <div className="settings-general-group settings-general-group-winner">
-          <WinnerSettings {...winnerSettings} disabled={disabled} />
-        </div>
         <div className="settings-general-group settings-general-group-theme">
-          <SettingsRow className="settings-row-theme" label={<span>{translate('Theme')}</span>} htmlFor="chkDarkMode">
+          <SettingsRow icon={Palette} label={<span>{translate('Theme')}</span>} htmlFor="chkDarkMode">
             <div className="theme">
               <Sun className="settings-icon" aria-hidden="true" />
               <input

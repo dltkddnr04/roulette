@@ -1,6 +1,8 @@
 import { Clock3, Image as ImageIcon, QrCode, Radio, Share2 } from 'lucide-react';
-import { type FormEvent, useState, useSyncExternalStore } from 'react';
+import { type FormEvent, useEffect, useState, useSyncExternalStore } from 'react';
 import type { BroadcastHost } from '../../broadcast/host';
+import { type Platform, platforms } from '../../broadcast/platforms';
+import { forgetPlatform, onPlatformDisconnect, platformStatus } from '../../broadcast/remembered';
 import { translate } from '../../localization';
 import { createRoomJoinUrl, type SharedRoomConnectionStatus } from '../../sharedRoomClient';
 import {
@@ -24,6 +26,7 @@ export type SharingSettingsProps = {
   connectionStatus: SharedRoomConnectionStatus;
   snapshot: RoomSnapshot | null;
   broadcast: BroadcastHost | null;
+  restoredHost: boolean;
   locked: boolean;
   showPhotos: boolean;
   onShowPhotos: (enabled: boolean) => void;
@@ -34,6 +37,54 @@ export type SharingSettingsProps = {
   onJoinRoom: (roomCode: string) => void;
 };
 
+// An account can be forgotten on a shared computer without first opening
+// a room, signing in or starting the platform's chat and donation streams.
+function SavedPlatforms({ disabled }: { disabled: boolean }) {
+  const [saved, setSaved] = useState<Platform[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    const removed = new Set<Platform>();
+    onPlatformDisconnect(controller.signal, (source) => {
+      removed.add(source);
+      setSaved((current) => current.filter((id) => id !== source));
+    });
+    void platformStatus(controller.signal).then(
+      ({ saved }) => {
+        if (!controller.signal.aborted) setSaved(saved.filter((source) => !removed.has(source)));
+      },
+      () => {}
+    );
+    return () => controller.abort();
+  }, []);
+  if (!saved.length) return null;
+  return (
+    <div className="settings-sharing-actions saved-broadcast">
+      <span>
+        {failed
+          ? translate('Could not remove the saved connection. Try again.')
+          : translate('Saved on this browser · {platforms}', {
+              platforms: saved.map((id) => translate(platforms[id].label)).join(', '),
+            })}
+      </span>
+      <button
+        type="button"
+        disabled={disabled || busy}
+        onClick={async () => {
+          setBusy(true);
+          const results = await Promise.all(saved.map(forgetPlatform));
+          setSaved(saved.filter((_, index) => !results[index]));
+          setFailed(!results.every(Boolean));
+          setBusy(false);
+        }}
+      >
+        {translate('Disconnect all platforms')}
+      </button>
+    </div>
+  );
+}
+
 function PausedBroadcast({
   host,
   onDisconnect,
@@ -43,12 +94,24 @@ function PausedBroadcast({
   onDisconnect: () => void;
   disabled: boolean;
 }) {
-  useSyncExternalStore(host.subscribe, host.snapshot);
-  if (!host.hasSessions()) return null;
+  const { connections } = useSyncExternalStore(host.subscribe, host.snapshot);
+  useEffect(() => {
+    void host.checkAvailable(true);
+  }, [host]);
+  const entries = Object.values(connections);
+  const busy = entries.some((connection) => connection.forgetting);
+  const failed = entries.some((connection) => connection.storageError === 'forget');
+  if (!host.hasSessions() && !busy && !failed && !entries.some((connection) => connection.saved)) return null;
   return (
     <div className="settings-sharing-actions paused-broadcast">
-      <span>{translate('Logins are kept in this tab. Chat and donations are paused.')}</span>
-      <button type="button" disabled={disabled} onClick={onDisconnect}>
+      <span>
+        {translate(
+          failed
+            ? 'Could not remove the saved connection. Try again.'
+            : 'Chat and donation entries are paused. Turn broadcast mode on to reconnect.'
+        )}
+      </span>
+      <button type="button" disabled={disabled || busy} onClick={onDisconnect}>
         {translate('Disconnect all platforms')}
       </button>
     </div>
@@ -64,6 +127,7 @@ export function SharingSettings({
   connectionStatus,
   snapshot,
   broadcast,
+  restoredHost,
   locked,
   showPhotos,
   onShowPhotos,
@@ -77,7 +141,8 @@ export function SharingSettings({
   const [integrationsOpen, setIntegrationsOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const sharing = source === 'sharing';
-  const active = hasRoomSource(snapshot?.mode, source);
+  const waiting = !sharing && restoredHost && hasRoomSource(snapshot?.mode, source);
+  const active = !waiting && hasRoomSource(snapshot?.mode, source);
   const toggleId = sharing ? 'chkSharedRoom' : 'chkBroadcast';
   const shareUrl = sharing && active && hostRoomCode && snapshot?.joinsOpen ? createRoomJoinUrl(hostRoomCode) : null;
   const unavailable = !!hostRoomCode && (!snapshot || connectionStatus !== 'connected');
@@ -111,11 +176,10 @@ export function SharingSettings({
         <SettingsToggle
           id={toggleId}
           label={<span>{translate('Enabled')}</span>}
-          checked={hasRoomSource(pendingMode ?? snapshot?.mode, source)}
+          checked={!waiting && hasRoomSource(pendingMode ?? snapshot?.mode, source)}
           disabled={disabled || unavailable}
           onChange={(enabled) => {
-            // Only an explicit start should open setup. Restoring a room or revisiting this tab should not.
-            setIntegrationsOpen(!sharing && enabled && !broadcast?.hasSessions());
+            setIntegrationsOpen(false);
             onEnabled(source, enabled);
           }}
           className="settings-sharing-enabled"
@@ -215,16 +279,28 @@ export function SharingSettings({
                 ? hostRoomCode && snapshot?.mode !== 'standby'
                   ? 'Enable sharing to add QR and entry code participants to this broadcast.'
                   : 'Host a shared roulette with a QR code or entry code.'
-                : hostRoomCode && snapshot?.mode !== 'standby'
-                  ? 'Enable broadcasting to add chat and donations to this room.'
-                  : 'Accept chat and donations without displaying a QR or entry code.'
+                : waiting
+                  ? 'The roster was restored. Turn on broadcast mode to receive new entries.'
+                  : hostRoomCode && snapshot?.mode !== 'standby'
+                    ? 'Enable broadcasting to add chat and donations to this room.'
+                    : 'Accept chat and donations without displaying a QR or entry code.'
             )}
           </p>
+          {waiting && snapshot?.mode === 'broadcast' ? (
+            <div className="settings-sharing-actions">
+              <button type="button" disabled={disabled} onClick={onStop}>
+                {translate('Leave room')}
+              </button>
+            </div>
+          ) : null}
+          {!sharing && !broadcast ? <SavedPlatforms disabled={disabled || creating} /> : null}
           {!sharing && broadcast ? (
             <PausedBroadcast
               host={broadcast}
               disabled={disabled}
-              onDisconnect={() => (snapshot?.mode === 'standby' ? onStop() : broadcast.disconnectAll())}
+              onDisconnect={async () => {
+                if ((await broadcast.disconnectAll()) && snapshot?.mode === 'standby') onStop();
+              }}
             />
           ) : null}
           {sharing && (!hostRoomCode || snapshot?.mode === 'standby') ? (

@@ -8,9 +8,7 @@
 .broadcast-platform {
   white-space: nowrap;
   padding: 1px 6px;
-  background: var(--connected);
   border-radius: 10px;
-  color: #18331c;
   font-size: 11px;
   font-weight: 600;
 }
@@ -22,7 +20,7 @@
   padding: 10px 14px;
 }
 
-dialog.broadcast {
+dialog.broadcast, dialog.broadcast-rate-dialog {
   width: min(480px, calc(100vw - 24px));
   max-width: none;
   max-height: calc(100dvh - 24px);
@@ -56,7 +54,8 @@ dialog.broadcast {
     width: var(--control-height);
     padding: 0;
     background: transparent;
-    &:hover { background: var(--button); }
+    color: var(--panel-text);
+    &:hover { background: var(--control); color: var(--control-text); }
   }
 
   .broadcast-content {
@@ -64,7 +63,18 @@ dialog.broadcast {
     .settings-tab-panel { max-height: none; overflow: visible; }
     .settings-tab { flex: 1 1 0; }
     .settings-row .settings-row-label { flex-basis: 48%; }
+    .settings-tabs + .broadcast-section {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--panel-line);
+    }
     .broadcast-section > .settings-toggle { font-weight: 600; }
+    .broadcast-numbers .settings-row-control:has(.broadcast-edit-rates) {
+      display: flex;
+      gap: 6px;
+      input { flex: 1; min-width: 0; }
+      button { flex: 0 0 auto; padding: 0 9px; white-space: nowrap; }
+    }
     .broadcast-field, .broadcast-gifts { font-size: 13px; }
     .settings-row:has(:disabled) .settings-row-label,
     [aria-disabled=true] small {
@@ -72,9 +82,7 @@ dialog.broadcast {
       opacity: .8;
     }
     .broadcast-section input:disabled:not([type=checkbox]) {
-      background: #959595;
-      color: #333;
-      opacity: 1;
+      opacity: .65;
       cursor: not-allowed;
     }
     .settings-toggle:has(input:disabled) {
@@ -151,9 +159,19 @@ dialog.broadcast {
       .settings-tab { font-size: 12px; }
       .settings-icon { width: 18px; height: 18px; }
     }
-    .broadcast-field .settings-row, .broadcast-content .broadcast-basis {
+    .broadcast-field .settings-row, .broadcast-content .broadcast-basis, .broadcast-numbers .settings-row:has(.broadcast-edit-rates) {
       display: block;
       .settings-row-label { margin-bottom: 4px; }
     }
   }
+}
+
+
+dialog.broadcast-rate-dialog {
+  width: min(390px, calc(100vw - 24px));
+  .broadcast-content > small { margin: 0 0 8px; }
+  .broadcast-content .settings-row .settings-row-label { flex-basis: 57%; }
+  .broadcast-rate-reset { margin-right: auto; }
+  footer { justify-content: flex-end; }
+  button[type=submit] { background: var(--selected); color: #fff; }
 }

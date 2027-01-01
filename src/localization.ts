@@ -53,6 +53,10 @@ export function setLocale(language: string): void {
   applyLocale(isLocale(code) ? code : 'en');
 }
 
+export function getLocale(): TranslatedLanguages {
+  return locale;
+}
+
 export function getLanguagePreference(): LanguagePreference {
   return preference;
 }

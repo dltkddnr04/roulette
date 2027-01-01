@@ -5,15 +5,13 @@
 :root {
   --copyright-color: white;
   --panel: #565656;
-  --panel-title: #444;
+  --panel-title: var(--selected);
   --panel-text: #fff;
   --panel-muted: #e2e2e2;
-  --panel-line: rgb(255 255 255 / 23%);
-  --control: #bdbdbd;
-  --control-text: #171717;
-  --button: #242424;
+  --panel-line: rgb(255 255 255 / 36%);
+  --control: #909090;
+  --control-text: #111;
   --selected: #333;
-  --toggle-on: #00baff;
   --connected: #b9f6c3;
   --warning: #ffd080;
   --control-radius: 6px;
@@ -112,9 +110,9 @@ div.copyright a {
     padding: 4px 10px;
     font: inherit;
     font-size: 13px;
-    font-weight: 500;
-    color: var(--panel-text);
-    background: var(--button);
+    font-weight: 550;
+    color: var(--control-text);
+    background: var(--control);
     border: none;
     border-radius: var(--control-radius);
     cursor: pointer;
@@ -409,7 +407,20 @@ div.copyright a {
     visibility: hidden;
   }
 
-  h3 {
+  .left > h3 label, .roster-heading, .settings-panel .settings-row-winner .settings-row-label {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 10px;
+    min-height: calc(var(--control-height) + 8px);
+    background: var(--selected);
+    color: var(--panel-text);
+    border-radius: 8px 8px 0 0;
+  }
+
+  .left > h3 label { cursor: text; }
+
+  h3, .settings-row-winner .settings-row-label {
     padding: 0;
     margin: 0;
     font-size: 15px;
@@ -420,16 +431,25 @@ div.copyright a {
     display: block;
     width: 100%;
     min-height: calc(5rem + 35px);
-    margin: 6px 0;
-    padding: 7px 9px;
+    margin: 0 0 6px;
+    padding: 8px 10px;
     border: none;
-    border-radius: var(--control-radius);
+    border-radius: 0 0 8px 8px;
+    resize: vertical;
     background: var(--control);
     color: var(--control-text);
     font: inherit;
     font-size: 16px;
+    line-height: 1.5;
+    &::placeholder { color: var(--control-text); opacity: 1; }
+    &:focus-visible { outline-offset: -2px; }
+    &[aria-invalid=true] { box-shadow: inset 0 0 0 2px #962c1e; }
+  }
 
-    &::placeholder { color: #363636; }
+  @media (min-width: 751px) {
+    &:has(.settings-general) textarea {
+      height: min(9lh + 16px, 100dvh - 9rem);
+    }
   }
 
   .participant-error {
@@ -458,13 +478,10 @@ div.copyright a {
     .actions {
       display: flex;
       align-items: center;
-      justify-content: stretch;
+      justify-content: flex-end;
       gap: 6px;
-      button { min-height: 35px; }
-
-      .sep {
-        flex-grow: 1;
-      }
+      button { min-height: 35px; min-width: min(84px, 50% - 3px); }
+      #btnStart { background: var(--selected); color: var(--panel-text); }
     }
   }
 
@@ -528,7 +545,7 @@ div.copyright a {
 
     .settings-tab-panel {
       min-width: 0;
-      padding-top: 5px;
+      padding-top: 9px;
       overflow-x: hidden;
       overflow-y: auto;
       overscroll-behavior: contain;
@@ -604,48 +621,37 @@ div.copyright a {
         min-width: 0;
       }
 
-      &.settings-row-theme {
-        .settings-row-label {
-          width: 0;
-          flex-basis: 0;
-          padding: 0;
-          overflow: hidden;
-        }
-
-        .settings-row-control {
-          display: flex;
-          justify-content: flex-end;
-        }
+      &.settings-row-winner {
+        display: block;
+        padding: 0;
+        .settings-row-control { padding: 6px; }
       }
-
-      &.settings-row-winner .settings-row-label { flex-basis: 37%; }
 
       &.settings-row-range {
         display: none;
-
-        .settings-row-label {
-          display: none;
-        }
-
+        .settings-row-label { display: none; }
         &.active {
           display: flex;
-          padding-left: 37%;
+          padding: 0 6px 6px;
         }
+        input[type=number] { width: 0; }
+        .range-sep { flex: 0 0 24px; }
+      }
+    }
 
-        .settings-range-control {
-          flex: 1 1 0;
-          min-width: 0;
+    .settings-general-group-winner {
+      background: var(--control);
+      border-radius: 8px;
+      .settings-segmented-control {
+        border-radius: 10px;
+        outline: 1px solid rgb(0 0 0 / 35%);
+      }
+    }
 
-          input[type=number] {
-            width: 0;
-          }
-        }
-
-        .range-sep {
-          flex: 0 0 24px;
-          background: transparent;
-          color: white;
-        }
+    .settings-general-group-map, .settings-general-group-toggles, .settings-sponsor-controls {
+      > .settings-row + .settings-row,
+      > .settings-toggle + .settings-toggle {
+        border-top: 1px solid rgb(255 255 255 / 16%);
       }
     }
 
@@ -946,7 +952,7 @@ div.copyright a {
     padding: 3px 7px;
     font: inherit;
     font-size: 13px;
-    &::placeholder { color: #414141; }
+    &::placeholder { color: var(--control-text); opacity: 1; }
     &:disabled { opacity: .65; }
     &[aria-invalid=true] { box-shadow: inset 0 0 0 2px #962c1e; }
     @media (max-width: 750px) {
@@ -966,7 +972,7 @@ div.copyright a {
     margin: 0;
     border: none;
     border-radius: 24px;
-    background: #909090;
+    background: var(--control);
     vertical-align: middle;
     cursor: pointer;
 
@@ -980,10 +986,14 @@ div.copyright a {
         transition: transform .16s;
       }
     }
-    &:checked { background: var(--toggle-on); }
+    &:checked { background: var(--selected); }
     &:checked::after { transform: translateX(100%); background: white; }
     &:disabled { opacity: .6; cursor: not-allowed; }
     @media (forced-colors: active) { appearance: auto; &::after { display: none; } }
+  }
+
+  .settings-tab-list, .settings-segmented-control:has(> .active) {
+    > :not(.active) + :not(.active) { box-shadow: inset 1px 0 rgb(0 0 0 / 25%); }
   }
 
   .settings-segmented-control {
@@ -1051,7 +1061,7 @@ div.copyright a {
 
   .settings-winner-control {
     button { flex: 1 0 auto; padding-inline: 3px; }
-    input[type=number] { flex: 0 1 46px; min-width: 36px; }
+    input[type=number] { flex: 0 1 16%; min-width: 36px; }
   }
 }
 
@@ -1065,7 +1075,7 @@ div.copyright a {
     width: calc(100% - 2rem);
     max-height: calc(100vh - 76px);
     max-height: calc(100dvh - 76px);
-    overflow: hidden;
+    overflow: hidden auto;
     opacity: 1;
     visibility: visible;
     transition: visibility 0s, opacity 1s linear;
@@ -1085,6 +1095,7 @@ div.copyright a {
       margin-bottom: 6px;
       cursor: pointer;
       font-size: 11pt;
+      &[aria-expanded=true] { background: var(--selected); color: var(--panel-text); }
 
       .toggle-arrow {
         font-style: normal;
@@ -1099,7 +1110,8 @@ div.copyright a {
     .settings-panel {
       order: 1;
       flex: 1 1 auto;
-      min-height: 0;
+      min-height: 124px;
+      &:has(.collapsed) { min-height: 0; }
       display: flex;
       flex-direction: column;
     }
@@ -1166,13 +1178,6 @@ div.copyright a {
     }
 
     .settings-panel .settings-row {
-      @media (max-width: 360px) {
-        &.settings-row-winner {
-          display: block;
-          .settings-row-label { margin-bottom: 4px; }
-        }
-      }
-
       &.settings-row-sponsors,
       &.settings-row-fairness,
       &.settings-row-sharing {
@@ -1192,11 +1197,6 @@ div.copyright a {
           width: 90px;
           flex-basis: 90px;
         }
-      }
-
-      &.settings-row-range.active {
-        display: flex;
-        padding-left: 0;
       }
     }
 
@@ -1222,6 +1222,22 @@ div.copyright a {
     }
   }
 
+}
+
+// In a short landscape viewport the name editor and the expanded settings
+// need separate columns so that the winner controls stay reachable.
+@media (min-width: 560px) and (max-width: 750px) and (max-height: 470px) {
+  #settings:has(#in_names):has(.settings-collapsible:not(.collapsed)) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max(280px, 52%);
+    grid-template-rows: minmax(0, 1fr);
+    bottom: 2rem;
+    max-height: calc(100dvh - 3rem);
+    .settings-panel { order: 2; }
+    .left { order: 1; margin: 0; align-self: end; }
+    textarea { height: min(9lh + 16px, 100dvh - 10rem); }
+    .settings-tab { font-size: 12px; }
+  }
 }
 
 // Leave the invite above the controls on phones, or beside them on short screens.

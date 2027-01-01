@@ -20,10 +20,10 @@
 }
 
 #settings .participant-roster {
+  container-type: inline-size;
   flex: 1 1 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
   min-height: 0;
   min-width: 0;
 
@@ -38,10 +38,14 @@
   }
   .roster-heading {
     flex: none;
-    min-height: var(--control-height);
     gap: 3px 6px;
   }
-  h3 { flex: none; }
+  h3:not(.sr-only) {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
   .roster-total {
     margin-left: auto;
     text-align: end;
@@ -50,6 +54,15 @@
     color: var(--panel-muted);
     font-size: 12px;
     font-variant-numeric: tabular-nums;
+  }
+  @container (max-width: 255px) {
+    .roster-heading {
+      flex-wrap: wrap;
+      padding-block: 4px;
+      .settings-icon { display: none; }
+    }
+    .roster-total { order: 1; flex-basis: 100%; text-align: start; }
+    .roster-search-toggle { margin-left: auto; }
   }
   .roster-search {
     flex: 1;
@@ -69,7 +82,7 @@
     list-style: none;
     background: var(--control);
     color: var(--control-text);
-    border-radius: var(--control-radius);
+    border-radius: 0 0 8px 8px;
     :focus-visible { outline-color: #111; }
   }
   .roster-row {
@@ -99,15 +112,14 @@
     .roster-row { gap: 4px; }
     .roster-portrait { width: 26px; height: 26px; }
   }
-  .roster-source { font-size: 11px; color: #393939; }
+  .roster-source { font-size: 11px; }
   .roster-single { padding: 0 8px; font-variant-numeric: tabular-nums; }
   .roster-tools { margin: 0 0 0 auto; gap: 5px; }
+  .roster-tools button {
+    background: var(--selected);
+    color: var(--panel-text);
+  }
   .roster-stepper {
-    button {
-      background: var(--selected);
-      color: var(--panel-text);
-      flex: none;
-    }
     input {
       flex: none;
       width: 44px;
@@ -123,12 +135,12 @@
     padding: 0;
     flex: none;
   }
-  .roster-pages { flex: none; justify-content: center; font-size: 12px; }
+  .roster-pages { flex: none; justify-content: center; font-size: 12px; margin-top: 6px; }
   .roster-empty {
     display: grid;
     min-height: 100%;
     place-items: center;
-    color: #333;
+    color: var(--control-text);
     text-align: center;
   }
 }
@@ -153,9 +165,7 @@
 }
 @media (max-width: 750px) {
   #settings:has(.has-roster) {
-    overflow-y: auto;
-    .settings-panel { min-height: 124px; }
-    .settings-panel:has(.collapsed) { flex: 0 0 auto; min-height: 0; }
+    .settings-panel:has(.collapsed) { flex: 0 0 auto; }
     .left.has-roster { flex: 1 1 36dvh; min-height: 136px; }
     .left.has-roster:has(.roster-pages) { min-height: 180px; }
     .participant-roster .roster-stepper input { font-size: 16px; width: 48px; }

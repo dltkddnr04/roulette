@@ -150,7 +150,7 @@ export class MockProvider {
       this.subscriptions.add(body.type);
       return Response.json({ data: [] }, { status: 202 });
     }
-    if (url.host === 'openapi.chzzk.naver.com' && auth === 'Bearer test-access-chzzk') {
+    if (url.host === 'openapi.chzzk.naver.com' && /^Bearer test-access-chzzk(-renewed)?$/.test(auth)) {
       if (url.pathname === '/open/v1/sessions/auth')
         return Response.json({ code: 200, content: { url: 'https://ssio08.nchat.naver.com?auth=private-auth' } });
       const event = /^\/open\/v1\/sessions\/events\/subscribe\/(chat|donation)$/.exec(url.pathname)?.[1];

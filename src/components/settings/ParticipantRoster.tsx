@@ -1,7 +1,7 @@
-import { Check, ChevronLeft, ChevronRight, Minus, Plus, Search, Trash2, UserRound, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Minus, Plus, Search, Trash2, UserRound, UsersRound, X } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { platforms } from '../../broadcast/platforms';
-import { translate } from '../../localization';
+import { getLocale, translate } from '../../localization';
 import type { MarblePhotos } from '../../marblePhotos';
 import {
   type RoomParticipant,
@@ -164,14 +164,15 @@ export function ParticipantRoster({ participants, photos, locked, onEdit }: Prop
   }, [participants.length]);
   const viewport = useRef<HTMLUListElement>(null);
   const total = useMemo(() => roomMarbles(participants), [participants]);
+  const locale = getLocale();
   const filtered = useMemo(() => {
-    const term = query.trim().toLocaleLowerCase();
+    const term = query.trim().toLocaleLowerCase(locale);
     return term
       ? participants.filter((member) =>
-          `${member.displayName} ${sourceLabel(member)} ${member.source ?? ''}`.toLocaleLowerCase().includes(term)
+          `${member.displayName} ${sourceLabel(member)} ${member.source ?? ''}`.toLocaleLowerCase(locale).includes(term)
         )
       : participants;
-  }, [participants, query]);
+  }, [participants, query, locale]);
   const pages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const current = Math.min(page, pages - 1);
   const visible = filtered.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE);
@@ -184,6 +185,7 @@ export function ParticipantRoster({ participants, photos, locked, onEdit }: Prop
     <section className="participant-roster" aria-labelledby="roster-title">
       <div className="roster-heading">
         <h3 id="roster-title" className={searching ? 'sr-only' : undefined}>
+          <UsersRound className="settings-icon" aria-hidden="true" />
           {translate('Participant list')}
         </h3>
         {searching ? (

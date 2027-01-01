@@ -18,6 +18,10 @@ import {
   type SharedPlaybackState,
   type SharedRoomSyncFailureReason,
 } from './sharedRoomProtocol';
+import { readLocalStorage, writeLocalStorage } from './utils/storage';
+
+const QR_ENTRY_PREFERENCE = 'mbr_qr_entries';
+const ROUND_ENTRY_PREFERENCE = 'mbr_round_entries';
 
 export type SharedRoomRole = 'host' | 'guest';
 export type SharedRoomConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed' | 'error';
@@ -181,7 +185,11 @@ export class SharedRoomClient extends EventTarget {
   }
 
   public static async createHost(mode: RoomSource = 'sharing'): Promise<SharedRoomClient> {
-    const response = await fetch(`/api/rooms?mode=${mode}`, {
+    const params = new URLSearchParams({ mode });
+    // Set the admission policy before the room can receive its first join.
+    if (readLocalStorage(QR_ENTRY_PREFERENCE) === 'close-qr') params.set('qr', 'closed');
+    if (readLocalStorage(ROUND_ENTRY_PREFERENCE) === 'pause') params.set('entries', 'pause');
+    const response = await fetch(`/api/rooms?${params}`, {
       method: 'POST',
       headers: { Accept: 'application/json' },
     });
@@ -417,8 +425,10 @@ export class SharedRoomClient extends EventTarget {
   }
 
   public changeRoster(action: RoomRosterAction, expectedRevision?: number): void {
-    if (this.role === 'host' && this.status === 'connected')
-      this.send({ type: 'host.roster', action, expectedRevision });
+    if (this.role !== 'host' || this.status !== 'connected') return;
+    this.send({ type: 'host.roster', action, expectedRevision });
+    if (action === 'pause' || action === 'next') writeLocalStorage(ROUND_ENTRY_PREFERENCE, action);
+    if (action === 'open-qr' || action === 'close-qr') writeLocalStorage(QR_ENTRY_PREFERENCE, action);
   }
 
   public controlStream(message: StreamControl): boolean {
@@ -437,8 +447,9 @@ export class SharedRoomClient extends EventTarget {
     }
   }
 
-  public async authorizeStream(
+  public async streamRequest(
     platform: Platform,
+    action: 'authorize' | 'remember' | 'restore',
     data: Record<string, unknown>,
     signal: AbortSignal
   ): Promise<Response> {
@@ -450,7 +461,7 @@ export class SharedRoomClient extends EventTarget {
       !hasRoomSource(this.snapshot?.mode, 'broadcast')
     )
       throw new Error('Host access required');
-    return fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/broadcast/${platform}/authorize`, {
+    return fetch(`/api/rooms/${encodeURIComponent(this.roomCode)}/broadcast/${platform}/${action}`, {
       method: 'POST',
       redirect: 'error',
       mode: 'same-origin',

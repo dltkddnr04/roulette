@@ -1,4 +1,4 @@
-import { Play, Shuffle } from 'lucide-react';
+import { Play, Shuffle, UsersRound } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { translate } from '../../localization';
 
@@ -32,7 +32,10 @@ export function ParticipantInput({
       {roster ?? (
         <>
           <h3>
-            <label htmlFor="in_names">{translate('Enter names below')}</label>
+            <label htmlFor="in_names">
+              <UsersRound className="settings-icon" aria-hidden="true" />
+              {translate('Enter names below')}
+            </label>
           </h3>
           <textarea
             id="in_names"
@@ -52,7 +55,6 @@ export function ParticipantInput({
         </p>
       ) : null}
       <div className="actions">
-        <div className="sep"></div>
         <button id="btnShuffle" type="button" onClick={onShuffle} disabled={shuffleDisabled || !!error}>
           <Shuffle className="settings-icon" aria-hidden="true" />
           <span>{translate('Shuffle')}</span>

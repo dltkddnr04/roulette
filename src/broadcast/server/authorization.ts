@@ -1,11 +1,14 @@
+import type { DurableObjectNamespace } from '@cloudflare/workers-types';
 import { validLinkId } from '../control';
 import type { Platform, platforms } from '../platforms';
 import { field, type Json, providerJson, reply } from './http';
+import type { BroadcastVault } from './vault';
 
 export type OAuthProvider = { [K in Platform]: (typeof platforms)[K]['auth'] extends 'oauth' ? K : never }[Platform];
 type Prefix = Uppercase<OAuthProvider>;
 export type BroadcastBindings = Partial<Record<`${Prefix}_CLIENT_${'ID' | 'SECRET'}`, string>> & {
   BROADCAST_ORIGIN?: string;
+  BROADCAST_VAULT?: DurableObjectNamespace<BroadcastVault>;
 };
 
 export type Credentials = {

@@ -3,6 +3,8 @@ const test = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
 const { setLocale, translate } = loadTypeScriptModule('src/localization.ts');
+const { platforms } = loadTypeScriptModule('src/broadcast/platforms.ts');
+const { broadcastBadge } = loadTypeScriptModule('src/components/settings/broadcastBadge.ts');
 const { VideoRecorder } = loadTypeScriptModule('src/utils/videoRecorder.ts');
 const { participantInputError, getSimulationParticipantSetup } = loadTypeScriptModule('src/utils/participants.ts');
 
@@ -14,6 +16,16 @@ function install(t, target, key, value) {
     else delete target[key];
   });
 }
+
+test('platform badges choose the higher contrast text color from full sRGB colors', () => {
+  for (const { badgeColor } of Object.values(platforms)) assert.match(badgeColor, /^#[a-f0-9]{6}$/i);
+  for (const backgroundColor of ['#000000', '#0000FF', '#757575']) {
+    assert.deepEqual(broadcastBadge(backgroundColor), { backgroundColor, color: '#fff' });
+  }
+  for (const backgroundColor of ['#ffffff', '#ff0000', '#767676']) {
+    assert.deepEqual(broadcastBadge(backgroundColor), { backgroundColor, color: '#000' });
+  }
+});
 
 test('translated text does not depend on DOM mutations or inherited keys', () => {
   setLocale('KO-kr');

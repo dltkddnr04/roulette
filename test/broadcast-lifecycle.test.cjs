@@ -33,6 +33,7 @@ function client(t) {
   const frames = [];
   const room = new EventTarget();
   room.status = 'connected';
+  room.streamRequest = async () => new Response(null, { status: 204 });
   room.controlStream = (message) => {
     if (room.status !== 'connected') return false;
     frames.push(message);
@@ -46,7 +47,7 @@ function client(t) {
     emit({ type: 'connection', status });
   };
   const status = () => host.snapshot().connections.toonation.status;
-  return { clock, frames, host, emit, change, status };
+  return { clock, frames, host, room, emit, change, status };
 }
 
 test('the client reconciles acknowledged links on clock sync without replaying overlay URLs', (t) => {
@@ -83,7 +84,7 @@ test('pausing entries does not change the subscription or lose the preferred rul
   const { id } = frames[0];
   const live = () => emit({ type: 'broadcast.status', id, source: 'toonation', status: 'live' });
   live();
-  host.configure('toonation', { donation: false });
+  host.configure({ donation: false });
   const off = frames.at(-1);
   assert.equal(off.action, 'configure');
   assert.equal(off.id, id);
@@ -93,10 +94,37 @@ test('pausing entries does not change the subscription or lose the preferred rul
   change('connected');
   assert.deepEqual(frames.at(-1), { ...off, action: 'resume' });
   live();
-  host.configure('toonation', { donation: true });
+  host.configure({ donation: true });
   assert.deepEqual(frames.at(-1).settings, frames[0].settings);
   assert.equal(status(), 'live');
   assert.equal(frames.filter((message) => message.overlay).length, 1);
+});
+
+test('rule changes during HTTP restoration reach the server only after its first socket status', (t) => {
+  const { frames, host, room, emit } = client(t);
+  let request;
+  room.currentSnapshot = { mode: 'broadcast' };
+  room.streamRequest = async (source, action, body) => {
+    assert.equal(source, 'toonation');
+    assert.equal(action, 'restore');
+    request = body;
+    return new Response(null, { status: 204 });
+  };
+  host.connect('toonation', '', true);
+  host.configure({ step: 3000 });
+  host.configure({ donation: false });
+  assert.equal(request.settings.step, 1000);
+  assert.equal(frames.length, 0);
+  const status = (status) => emit({ type: 'broadcast.status', source: 'toonation', id: request.id, status });
+  status('connecting');
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].action, 'configure');
+  assert.equal(frames[0].settings.step, 3000);
+  assert.equal(frames[0].settings.participation.donation, false);
+  status('live');
+  status('network');
+  assert.equal(frames.length, 1);
+  assert.equal(host.snapshot().setup, false);
 });
 
 test('unacknowledged starts and stops during a reconnect cannot leave hidden streams', (t) => {
@@ -131,6 +159,10 @@ test('host controls are bounded and strip unused fields, and status sync contain
   );
   const paused = { ...start, settings: { ...start.settings, participation: { chat: false, donation: false } } };
   assert.deepEqual(parseRoomClientMessage(paused), paused);
+  for (const wonPerUnit of [0.01, 1, 2.5, 10, 1000000]) {
+    const message = { ...start, settings: { ...start.settings, wonPerUnit } };
+    assert.deepEqual(parseRoomClientMessage(message), message);
+  }
   for (const patch of [
     { participation: { chat: true, donation: true } },
     { participation: { chat: false } },
@@ -139,6 +171,12 @@ test('host controls are bounded and strip unused fields, and status sync contain
     { step: 0 },
     { cap: 1001 },
     { step: 1.1 },
+    { wonPerUnit: 0 },
+    { wonPerUnit: -1 },
+    { wonPerUnit: 0.001 },
+    { wonPerUnit: 1000001 },
+    { wonPerUnit: '10' },
+    { wonPerUnit: null },
     { chat: true },
     { commands: 'x\n' },
     { commands: 'x'.repeat(121) },
@@ -164,8 +202,21 @@ function server(t) {
   const target = { roomCode: 'ABCDEFGHJK', status: 'connected', currentSnapshot: { status: 'open' } };
   const streams = new RoomStreams(tab, env, target, (notice) => notices.push(notice));
   t.after(() => streams.dispose());
-  return { streams, notices, clock };
+  return { streams, notices, clock, env };
 }
+
+test('a late HTTP restore cannot reopen a link after a socket stop', async (t) => {
+  const { streams, env } = server(t);
+  env.BROADCAST_VAULT = {};
+  streams.control({ action: 'stop', source: 'toonation', id: tab });
+  const response = await streams.request('toonation', 'restore', 'https://roulette.example', {
+    id: tab,
+    proof: 'a'.repeat(43),
+    settings: { ...rules, commands: '!join' },
+  });
+  assert.equal(response.status, 409);
+  assert.deepEqual(streams.activeIds(), []);
+});
 
 test('login attempts are bounded and an interrupted host cannot exchange a pending grant', async (t) => {
   const { streams, clock } = server(t);

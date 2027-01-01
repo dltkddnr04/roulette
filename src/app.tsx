@@ -9,7 +9,6 @@ import { SettingsPanel } from './components/settings/SettingsPanel';
 import type { EditedRange, WinnerType } from './components/settings/WinnerSettings';
 import type { FairnessState } from './fairness';
 import { translate } from './localization';
-import type { WinnerRange } from './options';
 import type { Roulette } from './roulette';
 import {
   createRoomJoinUrl,
@@ -30,6 +29,13 @@ import {
   type SharedPlaybackPatch,
 } from './sharedRoomProtocol';
 import type { SponsorState } from './sponsorStore';
+import {
+  type GamePreferences,
+  normalizeWinnerPreferences,
+  preferredMapIndex,
+  readGamePreferences,
+  writeGamePreferences,
+} from './utils/gamePreferences';
 import { getParticipantNames, normalizeParticipantNames, participantInputError } from './utils/participants';
 import { readLocalStorage, writeLocalStorage } from './utils/storage';
 
@@ -63,6 +69,12 @@ function Toast({ message }: { message: string }) {
 
 export function App({ roulette }: { roulette: Roulette }) {
   useLocale();
+  const [initialPreferences] = useState(readGamePreferences);
+  const preferencesRef = useRef(initialPreferences);
+  const savePreferences = useCallback((patch: Partial<GamePreferences>) => {
+    preferencesRef.current = { ...preferencesRef.current, ...patch };
+    writeGamePreferences(preferencesRef.current);
+  }, []);
   const ready = roulette.isReady;
   const initialRoomCode = getRoomCodeFromLocation();
   const [roomRouteActive, setRoomRouteActive] = useState(initialRoomCode !== null);
@@ -81,12 +93,27 @@ export function App({ roulette }: { roulette: Roulette }) {
   // The game, editor and playback controls are fully local while it is parked.
   const standby = sharedSnapshot?.mode === 'standby';
   const sharedClient = standby ? null : roomClient;
-  const [showPhotos, setShowPhotos] = useState(true);
+  const [showPhotos, setShowPhotos] = useState(initialPreferences.showPhotos);
   const broadcast = useMemo(() => (roomClient?.role === 'host' ? new BroadcastHost(roomClient) : null), [roomClient]);
   useEffect(() => () => broadcast?.dispose(), [broadcast]);
   useEffect(() => {
     if (sharedConnectionStatus === 'closed') broadcast?.dispose();
   }, [broadcast, sharedConnectionStatus]);
+  // A restored room owns its previous roster but no provider sockets. Keep
+  // the switch off until an explicit start, even when sessionStorage survived.
+  const [restoredHost, setRestoredHost] = useState(roomClient?.role === 'host');
+  const requestedBroadcast = useRef(false);
+  useEffect(() => {
+    if (
+      requestedBroadcast.current &&
+      broadcast &&
+      sharedConnectionStatus === 'connected' &&
+      hasRoomSource(sharedSnapshot?.mode, 'broadcast')
+    ) {
+      requestedBroadcast.current = false;
+      void broadcast.activate();
+    }
+  }, [broadcast, sharedConnectionStatus, sharedSnapshot?.mode]);
   const [sharedError, setSharedError] = useState<string | null>(null);
   const [sharedCreating, setSharedCreating] = useState(false);
   const [pendingMode, setPendingMode] = useState<RoomMode | null>(null);
@@ -99,15 +126,15 @@ export function App({ roulette }: { roulette: Roulette }) {
   const inputError = useMemo(() => participantInputError(participantNames), [participantNames]);
   const [settingsHidden, setSettingsHidden] = useState(false);
   const [collapsed, setCollapsed] = useState(true);
-  const [winnerType, setWinnerType] = useState<WinnerType>('first');
-  const [rank, setRank] = useState('1');
-  const [rangeStart, setRangeStart] = useState('1');
-  const [rangeEnd, setRangeEnd] = useState('3');
-  const [mapIndex, setMapIndex] = useState(0);
+  const [winnerType, setWinnerType] = useState<WinnerType>(initialPreferences.winner.type);
+  const [rank, setRank] = useState(String(initialPreferences.winner.rank));
+  const [rangeStart, setRangeStart] = useState(String(initialPreferences.winner.start));
+  const [rangeEnd, setRangeEnd] = useState(String(initialPreferences.winner.end));
+  const [mapIndex, setMapIndex] = useState(() => preferredMapIndex(initialPreferences.mapTitle, roulette.getMaps()));
   const [renderScale, setRenderScale] = useState(roulette.getRenderScale());
-  const [autoRecording, setAutoRecording] = useState(roulette.getAutoRecording());
-  const [useSkills, setUseSkills] = useState(roulette.getSkillsEnabled());
-  const [darkMode, setDarkMode] = useState(roulette.getTheme() === 'dark');
+  const [autoRecording, setAutoRecording] = useState(initialPreferences.autoRecording);
+  const [useSkills, setUseSkills] = useState(initialPreferences.skills);
+  const [darkMode, setDarkMode] = useState(initialPreferences.theme === 'dark');
   const [sponsorState, setSponsorState] = useState<SponsorState | null>(null);
   const [fairnessState, setFairnessState] = useState<FairnessState | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -260,6 +287,7 @@ export function App({ roulette }: { roulette: Roulette }) {
 
   const applyWinnerSetting = useCallback(
     (nextType: WinnerType = winnerType, edited?: EditedRange, fairnessPrecomputeDelay?: number) => {
+      const winner = normalizeWinnerPreferences(nextType, rank, rangeStart, rangeEnd, edited);
       let start: number;
       let end: number;
       switch (nextType) {
@@ -270,31 +298,17 @@ export function App({ roulette }: { roulette: Roulette }) {
           start = end = roulette.getCount();
           break;
         case 'multi':
-          start = Number.parseInt(rangeStart, 10) || 1;
-          end = Number.parseInt(rangeEnd, 10) || 1;
-          if (end < start) {
-            if (edited === 'end') start = end;
-            else end = start;
-          }
+          start = winner.start;
+          end = winner.end;
           break;
         case 'custom':
-          start = end = Number.parseInt(rank, 10) || 1;
+          start = end = winner.rank;
           break;
       }
 
-      if (!roulette.setWinnerRange(start - 1, end - 1, fairnessPrecomputeDelay)) {
-        const currentRange = roulette.getWinnerRange();
-        setWinnerType('custom');
-        setRank(String(currentRange.start + 1));
-        return;
-      }
-      const clipped: WinnerRange = roulette.getWinnerRange();
-      if (nextType === 'multi') {
-        setRangeStart(String(clipped.start + 1));
-        setRangeEnd(String(clipped.end + 1));
-      } else {
-        setRank(String(clipped.start + 1));
-      }
+      // The session clips against the current roster. Keep the requested
+      // values in the editor so a later, larger roster can use them.
+      roulette.setWinnerRange(Math.max(1, start) - 1, Math.max(1, end) - 1, fairnessPrecomputeDelay);
     },
     [rangeEnd, rangeStart, rank, roulette, winnerType]
   );
@@ -768,16 +782,19 @@ export function App({ roulette }: { roulette: Roulette }) {
     if (!ready || guestMode || initializedRef.current) return;
     initializedRef.current = true;
 
-    roulette.setAutoRecording(false);
-    roulette.setTheme('dark');
+    roulette.setAutoRecording(initialPreferences.autoRecording);
+    roulette.setSkillsEnabled(initialPreferences.skills);
+    roulette.setMap(preferredMapIndex(initialPreferences.mapTitle, roulette.getMaps()));
+    roulette.setTheme(initialPreferences.theme);
+    document.documentElement.classList.toggle('light', initialPreferences.theme === 'light');
     if (sharedClient?.role === 'host') {
       localNamesBeforeSharedRoom.current = participantNames;
     } else if (!inputError) {
       roulette.setMarbles(participantNames);
       writeLocalStorage(NAMES_STORAGE_KEY, participantNames.join(','));
-      roulette.setWinnerRange(0, 0);
+      if (participantNames.length > 0) applyWinnerSetting();
     }
-  }, [guestMode, inputError, participantNames, ready, roulette, sharedClient]);
+  }, [applyWinnerSetting, guestMode, initialPreferences, inputError, participantNames, ready, roulette, sharedClient]);
 
   useEffect(() => {
     if (!ready || sharedClient?.role !== 'host' || !sharedClient.currentSnapshot) return;
@@ -845,17 +862,37 @@ export function App({ roulette }: { roulette: Roulette }) {
   );
 
   const handleWinnerType = (type: WinnerType) => {
+    const winner = normalizeWinnerPreferences(type, rank, rangeStart, rangeEnd);
+    setRank(String(winner.rank));
+    setRangeStart(String(winner.start));
+    setRangeEnd(String(winner.end));
     setWinnerType(type);
+    savePreferences({ winner });
     applyWinnerSetting(type);
   };
 
   const handleRangeChange = (field: EditedRange, value: string) => {
     if (field === 'start') setRangeStart(value);
     else setRangeEnd(value);
+    if (winnerType === 'multi' && value !== '') {
+      const winner = normalizeWinnerPreferences(
+        'multi',
+        rank,
+        field === 'start' ? value : rangeStart,
+        field === 'end' ? value : rangeEnd,
+        field
+      );
+      savePreferences({ winner });
+    }
   };
 
   const handleRangeBlur = (field: EditedRange) => {
-    if (winnerType === 'multi') applyWinnerSetting('multi', field);
+    if (winnerType !== 'multi') return;
+    const winner = normalizeWinnerPreferences('multi', rank, rangeStart, rangeEnd, field);
+    setRangeStart(String(winner.start));
+    setRangeEnd(String(winner.end));
+    savePreferences({ winner });
+    applyWinnerSetting('multi', field);
   };
 
   const handleSponsorUpload = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -1088,6 +1125,8 @@ export function App({ roulette }: { roulette: Roulette }) {
   const handleStopSharedRoom = () => {
     const sharedClient = roomClient;
     if (!sharedClient || sharedClient.role !== 'host') return;
+    requestedBroadcast.current = false;
+    setRestoredHost(false);
     sharedStartRequestRef.current += 1;
     let preparedCancellation: Promise<boolean> | null = null;
     if (sharedPreparedTokenRef.current) {
@@ -1127,6 +1166,14 @@ export function App({ roulette }: { roulette: Roulette }) {
 
   const handleRoomSource = (source: RoomSource, enabled: boolean) => {
     if (sharedControlsLocked) return;
+    if (source === 'broadcast') {
+      setRestoredHost(false);
+      if (restoredHost && enabled && hasRoomSource(roomClient?.currentSnapshot?.mode, source)) {
+        void broadcast?.activate();
+        return;
+      }
+      requestedBroadcast.current = enabled;
+    }
     if (!roomClient) {
       if (enabled) void handleCreateSharedRoom(source);
       return;
@@ -1361,9 +1408,11 @@ export function App({ roulette }: { roulette: Roulette }) {
               maps,
               mapIndex,
               onMapChange: (index) => {
-                if (!ready || !Number.isSafeInteger(index)) return;
+                const map = maps.find((entry) => entry.index === index);
+                if (!ready || !map) return;
                 roulette.setMap(index);
                 setMapIndex(index);
+                savePreferences({ mapTitle: map.title });
               },
               renderScale,
               onRenderScaleChange: (value) => {
@@ -1375,17 +1424,20 @@ export function App({ roulette }: { roulette: Roulette }) {
               onAutoRecordingChange: (value) => {
                 roulette.setAutoRecording(value);
                 setAutoRecording(value);
+                savePreferences({ autoRecording: value });
               },
               useSkills,
               onSkillsChange: (value) => {
                 roulette.setSkillsEnabled(value);
                 setUseSkills(value);
+                savePreferences({ skills: value });
               },
               darkMode,
               onDarkModeChange: (value) => {
                 roulette.setTheme(value ? 'dark' : 'light');
                 document.documentElement.classList.toggle('light', !value);
                 setDarkMode(value);
+                savePreferences({ theme: value ? 'dark' : 'light' });
               },
               winnerSettings: {
                 winnerType,
@@ -1396,6 +1448,8 @@ export function App({ roulette }: { roulette: Roulette }) {
                 onRankChange: (value) => {
                   setRank(value);
                   setWinnerType('custom');
+                  if (value !== '')
+                    savePreferences({ winner: normalizeWinnerPreferences('custom', value, rangeStart, rangeEnd) });
                 },
                 onRangeChange: handleRangeChange,
                 onRangeBlur: handleRangeBlur,
@@ -1435,9 +1489,13 @@ export function App({ roulette }: { roulette: Roulette }) {
               connectionStatus: sharedConnectionStatus,
               snapshot: sharedSnapshot,
               broadcast,
+              restoredHost,
               locked: rosterLocked,
               showPhotos,
-              onShowPhotos: setShowPhotos,
+              onShowPhotos: (value) => {
+                setShowPhotos(value);
+                savePreferences({ showPhotos: value });
+              },
               onRosterAction: changeRoster,
               error: sharedError,
               onEnabled: handleRoomSource,

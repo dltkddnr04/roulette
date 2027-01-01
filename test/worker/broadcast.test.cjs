@@ -60,7 +60,7 @@ async function setup(t, mode = 'both') {
         ),
     };
   }
-  function post(resource, id, session = tab) {
+  function post(resource, id, session = tab, cookie = '', extra = {}) {
     return mf.dispatchFetch(`${room}/broadcast/${resource}`, {
       method: 'POST',
       headers: {
@@ -68,8 +68,9 @@ async function setup(t, mode = 'both') {
         Authorization: `Bearer ${hostToken}`,
         'X-Room-Session': session,
         Origin: site,
+        ...(cookie && { cookie }),
       },
-      body: JSON.stringify({ id, chat: true, donation: true }),
+      body: JSON.stringify({ id, chat: true, donation: true, ...extra }),
     });
   }
   async function authorize(source, id, code = `${source}-code`) {
@@ -99,7 +100,7 @@ async function setup(t, mode = 'both') {
     assert.equal(res.status, source ? 204 : 200);
     if (!source) return res.json();
   }
-  return { tab, connect, authorize, post, mock };
+  return { tab, connect, authorize, post, mock, mf };
 }
 
 function start(source, id, credential) {
@@ -357,4 +358,77 @@ test('workerd suspends provider sockets without reauthorizing, and sends only ad
       host.messages.some((m) => m.type === 'roster.update' && m.people === 1 && m.members[0]?.displayName === 'Next'),
     'fresh roster'
   );
+});
+
+test('saved login requires the active host, provider cookie and explicit restore; forgetting invalidates the old proof', async (t) => {
+  const { connect, tab, post, authorize, mock, mf } = await setup(t);
+  const host = await connect();
+  const id = linkId();
+  const source = 'twitch';
+  const settings = start(source, id, {}).settings;
+  const credentials = { ticket: await authorize(source, id) };
+  assert.equal((await post('twitch/remember', id)).status, 409);
+  host.send(start(source, id, credentials));
+  await host.wait('live', source);
+  assert.equal((await post('twitch/remember', id, linkId())).status, 403);
+  assert.equal((await post('twitch/remember', linkId())).status, 409);
+  const stored = await post('twitch/remember', id);
+  assert.equal(stored.status, 204);
+  assert.equal(await stored.text(), '');
+  const header = stored.headers.get('set-cookie');
+  assert.match(
+    header,
+    /^__Host-mr_saved_twitch=[\w-]{43}; Path=\/; HttpOnly; SameSite=Strict; Max-Age=2592000; Secure$/
+  );
+  const cookie = header.split(';')[0];
+  const proof = cookie.split('=')[1];
+  const list = async () =>
+    mf.dispatchFetch(`${site}/api/broadcast/platforms`, { headers: { 'X-Broadcast-Status': 'saved', cookie } });
+  const status = await list();
+  assert.equal(status.headers.get('cache-control'), 'no-store');
+  assert.deepEqual((await status.json()).saved, ['twitch']);
+  assert.equal((await post('twitch/remember', id)).status, 409);
+  const replacementId = linkId();
+  const replacement = await connect(replacementId);
+  const freshId = linkId();
+  assert.equal((await post('twitch/restore', freshId, tab, cookie, { settings })).status, 403);
+  assert.equal((await post('twitch/restore', freshId, replacementId, '', { settings, proof })).status, 401);
+  assert.equal((await post('chzzk/restore', freshId, replacementId, cookie, { settings })).status, 401);
+  assert.equal(
+    (await post('twitch/restore', freshId, replacementId, `${cookie}; ${cookie}`, { settings })).status,
+    401
+  );
+  assert.equal(
+    (await post('twitch/restore', freshId, replacementId, cookie, { settings: { ...settings, chat: false } })).status,
+    400
+  );
+  assert.equal((await mock()).renewals, 0);
+  const restored = await post('twitch/restore', freshId, replacementId, cookie, { settings });
+  assert.equal(restored.status, 204);
+  assert.equal(await restored.text(), '');
+  assert.equal(restored.headers.get('set-cookie'), null);
+  await replacement.wait('live', source);
+  assert.equal((await mock()).renewals, 1);
+  assert.equal((await post('twitch/restore', linkId(), replacementId, cookie, { settings })).status, 409);
+  replacement.send({ type: 'host.broadcast', source, id: freshId, action: 'stop' });
+  await until(async () => !(await mock()).active.length, 'stop');
+  const forget = (origin) =>
+    mf.dispatchFetch(`${site}/api/broadcast/twitch/forget`, {
+      method: 'POST',
+      headers: { cookie, Origin: origin, 'X-Broadcast-Status': 'forget' },
+    });
+  assert.equal((await forget('https://other.example')).status, 403);
+  const removed = await forget(site);
+  assert.equal(removed.status, 204);
+  assert.match(removed.headers.get('set-cookie'), /Max-Age=0/);
+  const stale = await list();
+  assert.deepEqual((await stale.json()).saved, []);
+  assert.match(stale.headers.get('set-cookie'), /Max-Age=0/);
+  assert.equal((await post('twitch/restore', linkId(), replacementId, cookie, { settings })).status, 204);
+  await replacement.wait('auth', source);
+  assert.equal((await mock()).renewals, 1);
+  assert.equal((await mock()).active.length, 0);
+  const frames = JSON.stringify([host.messages, replacement.messages]);
+  assert.doesNotMatch(frames, providerSecret);
+  assert.ok(!frames.includes(proof));
 });

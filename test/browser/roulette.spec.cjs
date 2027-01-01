@@ -67,6 +67,45 @@ test('startup defers physics on the join page and unused storage and recording o
   await expect.poll(() => page.evaluate(() => window.startup.databases)).toContain('marble-roulette-sponsors');
 });
 
+test('name and winner sections stay distinct and usable in compact settings', async ({ page }) => {
+  await page.goto('/');
+  await openSettings(page);
+  const field = page.getByRole('textbox', { name: '이름들을 입력하세요' });
+  const rank = page.getByRole('group', { name: '당첨 순위' });
+  const selected = 'rgb(51, 51, 51)';
+  const unselected = 'rgb(144, 144, 144)';
+  await expect(field).toHaveCSS('background-color', unselected);
+  await expect(page.locator('#settings-tabs-tab-general')).toHaveCSS('background-color', selected);
+  await expect(page.locator('label[for=in_names]')).toHaveCSS('background-color', selected);
+  await expect(page.locator('.settings-row-winner .settings-row-label')).toHaveCSS('background-color', selected);
+  const skills = page.locator('#chkSkill');
+  await skills.uncheck();
+  await expect(skills).toHaveCSS('background-color', unselected);
+  await skills.check();
+  await expect(skills).toHaveCSS('background-color', selected);
+  await setNames(page, 'A,B,C,D');
+  for (const [width, height] of [
+    [568, 320],
+    [320, 568],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await openSettings(page);
+    const multiple = rank.locator('.btn-multi-winner');
+    await multiple.click();
+    await expect(multiple).toHaveCSS('background-color', selected);
+    await expect(rank.locator('.btn-first-winner')).toHaveCSS('background-color', unselected);
+    await page.locator('#in_rangeStart').fill('2');
+    await page.locator('#in_rangeEnd').fill('3');
+    await page.locator('#in_rangeEnd').blur();
+    await expect.poll(() => page.evaluate(() => roulette.getWinnerRange())).toEqual({ start: 1, end: 2 });
+    await rank.locator('.btn-first-winner').click();
+    await expect(page.locator('#in_rangeStart')).toBeHidden();
+    await page.locator('label[for=in_names]').click();
+    await expect(field).toBeFocused();
+    await expect(field).toHaveValue('A,B,C,D');
+  }
+});
+
 test('input validation, keyboard tabs and local sponsor persistence', async ({ page }) => {
   await page.goto('/');
   await openSettings(page);

@@ -1,16 +1,19 @@
-import { Heart, MessageCircle, Radio, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Coins, Heart, MessageCircle, Radio, X } from 'lucide-react';
+import { type ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import type { BroadcastHost } from '../../broadcast/host';
-import { type Platform, platformIds, platforms } from '../../broadcast/platforms';
-import { parseCommands } from '../../broadcast/rules';
+import { type DonationUnit, donationUnits, type Platform, platformIds, platforms } from '../../broadcast/platforms';
+import { parseCommands, validWonRate } from '../../broadcast/rules';
 import { active, type SessionStatus } from '../../broadcast/session';
 import { translate as t } from '../../localization';
 import { type RoomSnapshot, roomMarbles } from '../../sharedRoomProtocol';
+import { broadcastBadge } from './broadcastBadge';
 import { SegmentedControl } from './SegmentedControl';
 import { SettingsRow } from './SettingsRow';
 import { SettingsTabs } from './SettingsTabs';
 import { SettingsToggle } from './SettingsToggle';
+
+const badges = platformIds.map((id) => ({ id, style: broadcastBadge(platforms[id].badgeColor) }));
 
 const labels: Record<SessionStatus, string> = {
   idle: 'Disconnected',
@@ -39,12 +42,13 @@ type Props = {
   onOpenChange: (open: boolean) => void;
 };
 
-export function BroadcastSettings({ host, snapshot, locked, open, onOpenChange }: Props) {
+export function BroadcastSettings({ host, snapshot, locked, open: manual, onOpenChange }: Props) {
   const state = useSyncExternalStore(host.subscribe, host.snapshot);
+  const open = manual || state.setup;
   const [selected, select] = useState<string>('twitch');
   const [confirmClear, setConfirmClear] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
-  const livePlatforms = platformIds.filter((key) => state.connections[key].status === 'live');
+  const livePlatforms = badges.filter(({ id }) => state.connections[id].status === 'live');
   const hasViewers = snapshot.participants.some((member) => member.source);
   const onTabChange = useCallback((next: string) => {
     select(next);
@@ -58,12 +62,18 @@ export function BroadcastSettings({ host, snapshot, locked, open, onOpenChange }
 
   return (
     <>
-      <button type="button" className="broadcast-open" onClick={() => onOpenChange(true)} aria-haspopup="dialog">
+      <button
+        type="button"
+        className="broadcast-open"
+        disabled={state.restoring}
+        onClick={() => onOpenChange(true)}
+        aria-haspopup="dialog"
+      >
         <Radio size={16} aria-hidden="true" />
-        {t('Stream integrations')}
-        {livePlatforms.map((key) => (
-          <span className="broadcast-platform" key={key}>
-            {t(platforms[key].label)}
+        {t(state.restoring ? 'Reconnecting…' : 'Stream integrations')}
+        {livePlatforms.map(({ id, style }) => (
+          <span className="broadcast-platform" key={id} style={style}>
+            {t(platforms[id].label)}
           </span>
         ))}
       </button>
@@ -76,7 +86,9 @@ export function BroadcastSettings({ host, snapshot, locked, open, onOpenChange }
               className="broadcast settings-dialog"
               ref={dialog}
               aria-labelledby="broadcast-heading"
-              onClose={() => {
+              onClose={(event) => {
+                if (event.target !== event.currentTarget) return;
+                host.closeSetup();
                 onOpenChange(false);
                 setConfirmClear(false);
               }}
@@ -114,9 +126,10 @@ export function BroadcastSettings({ host, snapshot, locked, open, onOpenChange }
                         ) : null}
                       </>
                     ),
-                    content: <ProviderSettings id={id} host={host} state={state} snapshot={snapshot} locked={locked} />,
+                    content: <ProviderSettings id={id} host={host} state={state} locked={locked} />,
                   }))}
                 />
+                <EntrySettings host={host} state={state} snapshot={snapshot} />
                 {state.limited > 0 ? (
                   <div className="broadcast-warning" role="alert">
                     {t(state.failed ? 'Some entries could not be confirmed.' : 'Some entries reached a marble limit.')}
@@ -126,7 +139,11 @@ export function BroadcastSettings({ host, snapshot, locked, open, onOpenChange }
                   </div>
                 ) : null}
                 <footer>
-                  <small>{t('Keep the host tab open. Closing this panel keeps connections live.')}</small>
+                  <small>
+                    {t(
+                      'Keep the host tab open. Links are remembered for 30 days on this browser. Disconnect to forget.'
+                    )}
+                  </small>
                   {hasViewers ? (
                     <button
                       type="button"
@@ -154,30 +171,23 @@ function ProviderSettings({
   id,
   host,
   state,
-  snapshot,
   locked,
-}: Pick<Props, 'host' | 'snapshot' | 'locked'> & {
+}: Pick<Props, 'host' | 'locked'> & {
   id: Platform;
   state: ReturnType<BroadcastHost['snapshot']>;
 }) {
   const overlay = useRef<HTMLInputElement>(null);
   const platform = platforms[id];
-  const { rules, status } = state.connections[id];
-  const members = snapshot.participants.filter((member) => member.source === id);
+  const { status, saving, saved, forgetting, storageError } = state.connections[id];
   const connected = active(status);
   const configured = state.available === null || state.available.includes(id);
-  const canChat = status === 'live' && platform.chat;
-  const canDonate = status === 'live' && platform.donation;
-  const chatEnabled = canChat && rules.chat;
-  const donationEnabled = canDonate && rules.donation;
-  const commandsValid = !chatEnabled || parseCommands(state.commands).length > 0;
   const prefix = id.toUpperCase();
 
   return (
     <form
       onSubmit={(event) => {
         event.preventDefault();
-        if (connected || !configured || locked) return;
+        if (connected || !configured || locked || forgetting) return;
         host.connect(id, overlay.current?.value.trim() ?? '');
         if (overlay.current) overlay.current.value = '';
       }}
@@ -187,7 +197,7 @@ function ProviderSettings({
           <div>
             <strong>{t(platform.label)}</strong>
             <output className={status === 'live' ? 'broadcast-live' : ''}>
-              {t(configured ? labels[status] : 'App setup required')}
+              {t(saving ? 'Saving connection…' : configured ? labels[status] : 'App setup required')}
             </output>
           </div>
           <button
@@ -196,12 +206,12 @@ function ProviderSettings({
               connected
                 ? (event) => {
                     event.preventDefault();
-                    host.disconnect(id);
+                    void host.disconnect(id);
                   }
                 : undefined
             }
             className={connected ? 'broadcast-stop' : 'broadcast-connect'}
-            disabled={!connected && (locked || !configured)}
+            disabled={forgetting || (!connected && (locked || !configured))}
           >
             {t(
               connected
@@ -214,6 +224,25 @@ function ProviderSettings({
             )}
           </button>
         </div>
+        {saved && !connected ? (
+          <button
+            type="button"
+            className="broadcast-forget"
+            disabled={forgetting}
+            onClick={() => void host.disconnect(id)}
+          >
+            {t('Forget saved connection')}
+          </button>
+        ) : null}
+        {storageError ? (
+          <small role="alert">
+            {t(
+              storageError === 'forget'
+                ? 'Could not remove the saved connection. Try again.'
+                : 'Connected for this session only. Could not save the connection.'
+            )}
+          </small>
+        ) : null}
         {platform.auth === 'overlay' && !connected ? (
           <label className="broadcast-field broadcast-overlay">
             {t('Integrated alert box URL')}
@@ -226,7 +255,7 @@ function ProviderSettings({
               placeholder="https://toon.at/widget/alertbox/…"
               ref={overlay}
             />
-            <small>{t('The server reads donation alerts from this URL while connected. The URL is not saved.')}</small>
+            <small>{t('Keep this private URL off your stream.')}</small>
           </label>
         ) : null}
         {!configured && platform.auth === 'oauth' ? (
@@ -242,6 +271,26 @@ function ProviderSettings({
           </details>
         ) : null}
       </div>
+    </form>
+  );
+}
+
+function EntrySettings({
+  host,
+  state,
+  snapshot,
+}: Pick<Props, 'host' | 'snapshot'> & { state: ReturnType<BroadcastHost['snapshot']> }) {
+  const { rules } = state;
+  const [showRates, setShowRates] = useState(false);
+  const live = platformIds.filter((id) => state.connections[id].status === 'live');
+  const canChat = live.some((id) => platforms[id].chat);
+  const canDonate = live.some((id) => platforms[id].donation);
+  const chatEnabled = canChat && rules.chat;
+  const donationEnabled = canDonate && rules.donation;
+  const commandsValid = !chatEnabled || parseCommands(rules.commands).length > 0;
+  const members = snapshot.participants.filter((member) => member.source);
+  return (
+    <>
       <div className="settings-general-group broadcast-section">
         <SettingsToggle
           id="broadcast-chat"
@@ -249,28 +298,26 @@ function ProviderSettings({
           label={t('Chat entries')}
           checked={chatEnabled}
           disabled={!canChat}
-          onChange={(chat) => host.configure(id, { chat })}
+          onChange={(chat) => host.configure({ chat })}
         />
         <div className="broadcast-field" aria-disabled={!chatEnabled}>
           <SettingsRow htmlFor="broadcast-commands" label={t('Join commands for all channels')}>
             <input
               id="broadcast-commands"
               type="text"
-              value={state.commands}
+              value={rules.commands}
               disabled={!chatEnabled}
               aria-invalid={!commandsValid}
               aria-describedby="broadcast-commands-help"
               spellCheck={false}
               maxLength={120}
-              onChange={(e) => host.setCommands(e.currentTarget.value)}
+              onChange={(e) => host.configure({ commands: e.currentTarget.value })}
             />
           </SettingsRow>
           <small id="broadcast-commands-help">
-            {!platform.chat
-              ? t('This platform only supports donation entries.')
-              : commandsValid
-                ? t('Separate commands with commas. One chat entry per account.')
-                : t('Enter at least one command of up to 40 characters.')}
+            {commandsValid
+              ? t('Separate commands with commas. One chat entry per account.')
+              : t('Enter at least one command of up to 40 characters.')}
           </small>
         </div>
       </div>
@@ -281,7 +328,7 @@ function ProviderSettings({
           label={t('Donation entries')}
           checked={donationEnabled}
           disabled={!canDonate}
-          onChange={(donation) => host.configure(id, { donation })}
+          onChange={(donation) => host.configure({ donation })}
         />
         <div className="broadcast-gifts" aria-disabled={!donationEnabled}>
           <SettingsRow className="broadcast-basis" label={t('Marble allocation')}>
@@ -293,41 +340,55 @@ function ProviderSettings({
                 { value: 'donation', label: t('Per donation') },
                 { value: 'amount', label: t('By amount') },
               ]}
-              onChange={(mode) => host.configure(id, { multiply: mode === 'amount' })}
+              onChange={(mode) => host.configure({ multiply: mode === 'amount' })}
             />
           </SettingsRow>
           <div className="broadcast-numbers">
             <AmountInput
               id="broadcast-step"
               disabled={!donationEnabled || !rules.multiply}
-              label={`${t('Per marble')} (${t(platform.unit)})`}
-              max={1000000000}
+              label={t('Won per marble')}
+              max={1_000_000_000}
               value={rules.step}
-              onCommit={(step) => host.configure(id, { step })}
-            />
+              onCommit={(step) => host.configure({ step })}
+            >
+              <button
+                type="button"
+                className="broadcast-edit-rates"
+                aria-haspopup="dialog"
+                disabled={!donationEnabled || !rules.multiply}
+                onClick={() => setShowRates(true)}
+              >
+                {t('Conversion rates')}
+              </button>
+            </AmountInput>
+            {showRates ? (
+              <RateDialog
+                rates={rules.rates}
+                onClose={() => setShowRates(false)}
+                onApply={(rates) => host.configure({ rates })}
+              />
+            ) : null}
             <AmountInput
               id="broadcast-cap"
               disabled={!donationEnabled}
               label={t('Donation marbles per account')}
               max={1000}
               value={rules.cap}
-              onCommit={(cap) => host.configure(id, { cap })}
+              onCommit={(cap) => host.configure({ cap })}
             />
           </div>
           <small>
             {rules.multiply
-              ? t('Every {step} {unit} adds one marble. Remainders are discarded per donation.', {
-                  step: rules.step.toLocaleString(),
-                  unit: t(platform.unit),
-                })
-              : t('One marble per donation ({unit}).', { unit: t(platform.unit) })}
+              ? t('Only whole marbles count. Remainders are discarded per donation.')
+              : t('Each donation adds one marble.')}
           </small>
         </div>
       </div>
       <p className="broadcast-summary">
         {t('Viewers {people} · Marbles {count}', { people: members.length, count: roomMarbles(members) })}
       </p>
-    </form>
+    </>
   );
 }
 
@@ -336,6 +397,7 @@ function ProviderSettings({
 function AmountInput({
   id,
   disabled,
+  children,
   label,
   value,
   max,
@@ -343,6 +405,7 @@ function AmountInput({
 }: {
   id: string;
   disabled: boolean;
+  children?: ReactNode;
   label: string;
   value: number;
   max: number;
@@ -366,11 +429,103 @@ function AmountInput({
         }}
         onBlur={(event) => {
           const input = event.currentTarget;
-          const next = input.validity.valid && Number.isSafeInteger(input.valueAsNumber) ? input.valueAsNumber : value;
+          const number = input.valueAsNumber;
+          const next = input.validity.valid && Number.isSafeInteger(number) ? number : value;
           input.value = String(next);
           if (value !== next) onCommit(next);
         }}
       />
+      {children}
     </SettingsRow>
+  );
+}
+
+type Rates = Record<DonationUnit, number>;
+
+function RateDialog({
+  rates,
+  onClose,
+  onApply,
+}: {
+  rates: Rates;
+  onClose: () => void;
+  onApply: (rates: Rates) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [draft, setDraft] = useState<Record<DonationUnit, string | number>>(rates);
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
+  const defaults = () => {
+    const next = { ...rates };
+    for (const id of donationUnits) next[platforms[id].unit] = platforms[id].wonPerUnit;
+    setDraft(next);
+  };
+  return createPortal(
+    <dialog
+      className="broadcast-rate-dialog settings-dialog"
+      aria-labelledby="broadcast-rate-title"
+      ref={dialog}
+      onClose={(event) => {
+        event.stopPropagation();
+        onClose();
+      }}
+    >
+      <header>
+        <h2 id="broadcast-rate-title">
+          <Coins size={20} aria-hidden="true" />
+          {t('Conversion rates')}
+        </h2>
+        <button type="button" className="broadcast-x" onClick={() => dialog.current?.close()} aria-label={t('Close')}>
+          <X size={19} aria-hidden="true" />
+        </button>
+      </header>
+      <form
+        className="broadcast-content settings-panel"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const next = { ...rates };
+          for (const id of donationUnits) {
+            const { unit } = platforms[id];
+            const value = Number(draft[unit]);
+            if (!validWonRate(value)) return;
+            next[unit] = value;
+          }
+          onApply(next);
+          dialog.current?.close();
+        }}
+      >
+        <small>{t('Set the value of each unit in won. Changes apply to new donations.')}</small>
+        {donationUnits.map((id) => {
+          const { label, unit } = platforms[id];
+          const field = `broadcast-rate-${unit.toLowerCase()}`;
+          return (
+            <SettingsRow key={unit} htmlFor={field} label={`${t(label)} · ${t(unit)}`}>
+              <input
+                id={field}
+                type="number"
+                inputMode="decimal"
+                required
+                min={0.01}
+                max={1_000_000}
+                step={0.01}
+                value={draft[unit]}
+                onChange={(event) => setDraft({ ...draft, [unit]: event.currentTarget.value })}
+              />
+            </SettingsRow>
+          );
+        })}
+        <footer>
+          <button type="button" className="broadcast-rate-reset" onClick={defaults}>
+            {t('Reset to defaults')}
+          </button>
+          <button type="button" onClick={() => dialog.current?.close()}>
+            {t('Cancel')}
+          </button>
+          <button type="submit">{t('Apply')}</button>
+        </footer>
+      </form>
+    </dialog>,
+    document.body
   );
 }
