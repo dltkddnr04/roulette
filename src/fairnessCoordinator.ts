@@ -62,7 +62,7 @@ import {
   sameStrings,
 } from './fairness/roster';
 import { SearchCache, type SearchCandidate } from './fairness/searchCache';
-import { settleClaim } from './fairness/settlement';
+import { settleClaim, strictPolicyStillCurrent } from './fairness/settlement';
 import { clone } from './fairness/storage/records';
 import { FairnessNotifications, SerialOperations } from './fairness/synchronization';
 import {
@@ -183,7 +183,7 @@ export class FairnessCoordinator {
       // The next owner can recover a claim whose terminal transaction failed.
       this.markUnavailable(error);
     } finally {
-      for (const claim of this.reservations.claimed.values()) claim.ownership?.release();
+      for (const claim of this.reservations.claimed.values()) claim.ownership.release();
       this.reservations.claimed.clear();
       this.reservations.clear();
       await this.notifications.close();
@@ -997,6 +997,11 @@ export class FairnessCoordinator {
     return this.mutations.run(async () => {
       const draw = this.history.draw(drawId);
       if (!draw || draw.status !== 'prepared') return { confirmed: false, reason: 'Fairness draw is not prepared' };
+      if (draw.fairnessEnabledAtDraw && !this.history.ownsPreparation(drawId)) {
+        // A persisted strict event alone does not prove which physical
+        // marble passed the search. Another tab must not invent the proof.
+        return { confirmed: false, reason: 'Fairness result belongs to a different draw session' };
+      }
       if (token !== null && !this.isStartCurrent(token)) {
         await this.finalizeDraw(drawId, () => ({
           ...createBaseEvent('drawCancelled', this.now, this.createId),
@@ -1006,7 +1011,10 @@ export class FairnessCoordinator {
         return { confirmed: false, reason: 'Fairness draw was cancelled' };
       }
 
-      const winners = mapWinnerMarbles(winnerMarbleIds, draw.entries, draw.members) ?? [];
+      const winners =
+        draw.fairnessEnabledAtDraw && winnerMarbleIds.length !== 1
+          ? []
+          : (mapWinnerMarbles(winnerMarbleIds, draw.entries, draw.members) ?? []);
       const reason = verificationFailure(
         winners,
         expectedWinnerEntryIds,
@@ -1329,6 +1337,7 @@ export class FairnessCoordinator {
     requestedSeed: Seed,
     allowPersistedSeed = false
   ): DurableFairnessReservation | null {
+    if (!this.reservations.canClaim) return null;
     return this.reservations.find(context, this.history.projection, requestedSeed, allowPersistedSeed);
   }
 
@@ -1387,7 +1396,7 @@ export class FairnessCoordinator {
     includeEvent: boolean
   ): Promise<FairnessPreparedDraw> {
     const claim = this.store.claimReservation;
-    if (!claim) return Promise.resolve(this.claimDurableReservation(context, reservation, token, includeEvent));
+    if (!claim) return Promise.reject(new FairnessCancelledError());
     const { generation, key } = context;
     const { reservationId, seed } = reservation;
     const details = { generation, key, reservationId, seed };
@@ -1449,7 +1458,7 @@ export class FairnessCoordinator {
     result: SearchCandidate
   ): Promise<DurableFairnessReservation | null> {
     const reserve = this.store.reserve;
-    if (!reserve || !this.store.discardReadyReservation) return null;
+    if (!reserve || !this.reservations.canClaim) return null;
     this.search.assertContext(context);
 
     const existing = this.findDurableReservation(context, result.seed);
@@ -1542,8 +1551,8 @@ export class FairnessCoordinator {
     context: FairnessSearchContext,
     reservation: DurableFairnessReservation,
     token: number,
-    includeEvent = true,
-    ownership?: FairnessDrawOwnership
+    includeEvent: boolean,
+    ownership: FairnessDrawOwnership
   ): FairnessPreparedDraw {
     this.search.assertContext(context);
     this.assertCurrent(token);
@@ -1558,7 +1567,7 @@ export class FairnessCoordinator {
       reservationId: reservation.reservationId,
       identity: getReservationIdentity(reservation),
       event,
-      ...(ownership ? { ownership } : {}),
+      ownership,
     });
     this.recordDiagnostic('reservation.claim', {
       generation: context.generation,
@@ -1611,6 +1620,18 @@ export class FairnessCoordinator {
       this.recordDiagnostic('draw.finalize.start', { drawId });
       await this.refreshDurableHistoryIfStale();
       if (!this.history.canSettle(drawId, prepared)) return false;
+      if (
+        terminal.type === 'drawConfirmed' &&
+        prepared.fairnessEnabledAtDraw &&
+        !strictPolicyStillCurrent(prepared, this.history.projection)
+      ) {
+        await this.appendEventDirect({
+          ...createBaseEvent('drawCancelled', this.now, this.createId),
+          drawId,
+          reason: 'Fairness policy changed during the draw',
+        });
+        return false;
+      }
       await this.appendEventDirect(terminal);
       this.recordDiagnostic('draw.finalize.ready', { drawId });
       return true;

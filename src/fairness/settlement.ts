@@ -1,4 +1,4 @@
-import type { FairnessDrawPreparedEvent, FairnessProjectedDraw } from './model';
+import type { FairnessDrawPreparedEvent, FairnessProjectedDraw, FairnessProjection } from './model';
 import type {
   FairnessEventStore,
   FairnessReservationIdentity,
@@ -51,4 +51,24 @@ export function matchesPreparation(
     current.status === 'prepared' &&
     (before === current || JSON.stringify(before) === JSON.stringify(current))
   );
+}
+
+/** An event-only store has no claim spanning the race. Its earlier strict
+ * choice is valid only while the participating balances and eligibility
+ * still match the snapshot. Ordinary races always use their recorded roster. */
+export function strictPolicyStillCurrent(draw: FairnessProjectedDraw, current: FairnessProjection): boolean {
+  if (draw.epochId !== current.currentEpochId) return false;
+  const participants = new Map(current.participants.map((member) => [member.id, member]));
+  for (const snapshot of draw.members) {
+    if (!snapshot.included) continue;
+    const member = participants.get(snapshot.participantId);
+    if (
+      !member ||
+      member.active !== snapshot.active ||
+      member.excluded !== snapshot.excluded ||
+      member.effectiveBalance !== snapshot.effectiveBalance
+    )
+      return false;
+  }
+  return true;
 }

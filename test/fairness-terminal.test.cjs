@@ -114,3 +114,77 @@ test('failure to acquire an event ID after a claim must release the draw lock fo
   assert.equal((await store.load()).at(-1).type, 'drawCancelled');
   await Promise.all([owner.dispose(), peer.dispose()]);
 });
+
+test('legacy storage cannot transfer a strict result to a different document after reload', async (t) => {
+  const store = new InMemoryFairnessStore();
+  store.reserve = undefined;
+  const owner = new FairnessCoordinator({
+    store,
+    headlessRunner: async ({ seed }) => {
+      const owners = mapMarbleIdsToEntries(seed, [
+        { entryId: 'entry-0', count: 1 },
+        { entryId: 'entry-1', count: 1 },
+      ]);
+      return [[...owners].find(([, id]) => id === 'entry-1')[0]];
+    },
+  });
+  owner.setCurrentParticipantInputs(request.participantInputs);
+  await owner.setEnabled(true);
+  await owner.setParticipantExcluded((await owner.getState()).participants[0].id, true);
+  const draw = await owner.prepareDraw(request, owner.beginStart());
+  const forbidden = draw.event.entries[0].marbleIds[0];
+  assert.notEqual(forbidden, draw.expectedWinnerMarbleIds[0]);
+  await owner.dispose();
+  const peer = new FairnessCoordinator({ store });
+  t.after(() => peer.dispose());
+  for (const id of [forbidden, draw.expectedWinnerMarbleIds[0]]) {
+    assert.equal((await peer.confirmDraw(draw.drawId, [id], null, null, [id])).confirmed, false);
+  }
+  assert.equal((await store.load()).at(-1).type, 'drawPrepared');
+  await peer.cancelDraw(draw.drawId);
+  assert.equal((await store.load()).at(-1).type, 'drawCancelled');
+  validateFairnessExport(await peer.exportData());
+});
+
+for (const capability of ['reserve', 'claimReservation']) {
+  test(`overlapping strict draws without ${capability} recheck the balance under the terminal lock`, async (t) => {
+    const store = new InMemoryFairnessStore();
+    store[capability] = undefined;
+    const owners = [new FairnessCoordinator({ store }), new FairnessCoordinator({ store })];
+    t.after(() => Promise.all(owners.map((owner) => owner.dispose())));
+    const draws = [];
+    for (const owner of owners) {
+      owner.setCurrentParticipantInputs(request.participantInputs);
+      await owner.setEnabled(true);
+      draws.push(await owner.prepareDraw(request, owner.beginStart()));
+    }
+    const winner = draws[0].event.entries[0].marbleIds[0];
+    assert.equal(draws[1].event.entries[0].marbleIds[0], winner);
+    const outcomes = [];
+    for (const [index, draw] of draws.entries()) {
+      outcomes.push((await owners[index].confirmDraw(draw.drawId, [winner], draw.operationToken)).confirmed);
+    }
+    assert.deepEqual(outcomes, [true, false]);
+    const state = await owners[1].getState();
+    assert.deepEqual(
+      state.participants.map((p) => p.fairnessCountedWins),
+      [1, 0]
+    );
+    assert.equal((await store.load()).at(-1).type, 'drawCancelled');
+    validateFairnessExport(await owners[1].exportData());
+  });
+}
+
+test('a strict one-rank draw rejects multiple winning marbles even if they have the same owner', async (t) => {
+  const store = new InMemoryFairnessStore();
+  const owner = new FairnessCoordinator({ store });
+  t.after(() => owner.dispose());
+  const inputs = ['Alice*2', 'Bob'];
+  owner.setCurrentParticipantInputs(inputs);
+  await owner.setEnabled(true);
+  const draw = await owner.prepareDraw({ ...request, participantInputs: inputs }, owner.beginStart());
+  const confirmation = await owner.confirmDraw(draw.drawId, draw.event.entries[0].marbleIds, draw.operationToken);
+  assert.equal(confirmation.confirmed, false);
+  assert.equal((await store.load()).at(-1).type, 'drawFailed');
+  validateFairnessExport(await owner.exportData());
+});

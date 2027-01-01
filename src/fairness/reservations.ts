@@ -24,7 +24,7 @@ export type ClaimedFairnessReservation = {
   reservationId: string;
   identity: FairnessReservationIdentity;
   event: FairnessDrawPreparedEvent;
-  ownership?: FairnessDrawOwnership;
+  ownership: FairnessDrawOwnership;
 };
 
 export function getReservationIdentity(reservation: FairnessReservationRecord): FairnessReservationIdentity {
@@ -149,8 +149,19 @@ export class ReservationCatalog {
     return this.version;
   }
 
+  get canClaim(): boolean {
+    // An injected event-only store cannot exclude a peer using a bare ready
+    // row. Use the journal path until the full reservation lifecycle exists.
+    return !!(
+      this.store.reserve &&
+      this.store.loadReservations &&
+      this.store.claimReservation &&
+      this.store.discardReadyReservation
+    );
+  }
+
   get ownsDraw(): boolean {
-    for (const claim of this.claimed.values()) if (claim.ownership?.isActive()) return true;
+    for (const claim of this.claimed.values()) if (claim.ownership.isActive()) return true;
     return false;
   }
 
