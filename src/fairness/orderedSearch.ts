@@ -78,23 +78,25 @@ class WorkerWindow {
 
   async configure(context: FairnessSearchContext): Promise<void> {
     if (!this.pool.configurePlan || !this.pool.runPlan) return;
+    // Plan installation is shared. Subscribe before calling the pool since
+    // even a synchronous cancellation must release this search's waiter.
+    const interrupted = new Promise<null>((resolve) => {
+      this.wake = () => resolve(null);
+    });
     try {
+      checkSignal(this.execution.signal);
       const configuring = this.pool.configurePlan({
         planId: context.planId,
         generation: context.generation,
         ...this.setup,
       });
-      // Plan installation is shared by the pool and is not directly
-      // abortable. Detach this search immediately if it becomes obsolete.
-      const interrupted = new Promise<null>((resolve) => {
-        this.wake = () => resolve(null);
-      });
       this.planId = await Promise.race([configuring, interrupted]);
-      this.wake = null;
       checkSignal(this.execution.signal);
     } catch (error) {
       if (this.execution.signal.aborted || isCancellationError(error)) throw new FairnessCancelledError();
       this.failed = true;
+    } finally {
+      this.wake = null;
     }
   }
 
@@ -185,8 +187,10 @@ export async function findEligibleSeed(context: FairnessSearchContext, execution
   const report: DiagnosticSink = (phase, details) =>
     execution.diagnostic(phase, { generation, key, ...details, ...(fallback ? { fallback } : {}) });
   const issue = (index: number): Attempt => {
+    checkSignal(signal);
     const seed = execution.nextSeed();
     report('search.attempt.start', { attempt: index, seed });
+    checkSignal(signal);
     return { index, seed };
   };
   let workers = pool ? new WorkerWindow(pool, setup, execution, report) : null;

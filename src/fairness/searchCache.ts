@@ -66,11 +66,12 @@ export class SearchCache {
   }
 
   private clear(): void {
-    this.work?.controller.abort();
+    const { work, context } = this;
     this.work = null;
-    if (this.context?.mustSearch) this.executor.dropPlan(this.context.planId);
     this.context = null;
     this.candidate = null;
+    work?.controller.abort();
+    if (context?.mustSearch) void this.executor.dropPlan(context.planId);
   }
 
   invalidate(): void {

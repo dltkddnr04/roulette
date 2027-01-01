@@ -116,3 +116,24 @@ test('a workers-only retry error consumes one attempt without forcing serial exe
   assert.deepEqual(run.commits, [1, 2, 3, 4]);
   assert.ok(run.issued() <= 6);
 });
+
+test('a synchronous cancellation during worker configuration cannot lose its wake-up', async (t) => {
+  const controller = new AbortController();
+  const pool = {
+    concurrency: 2,
+    configurePlan() {
+      controller.abort();
+      return new Promise(() => {});
+    },
+    runPlan() {
+      assert.fail('cancelled plan was dispatched');
+    },
+  };
+  const run = drive(pool, () => assert.fail('unexpected fallback'), controller.signal);
+  const timeout = new Promise((_, reject) => {
+    const timer = setTimeout(() => reject(new Error('worker configuration did not detach')), 500);
+    t.after(() => clearTimeout(timer));
+  });
+  await assert.rejects(Promise.race([run.promise, timeout]), { name: 'FairnessCancelledError' });
+  assert.equal(run.issued(), 0);
+});

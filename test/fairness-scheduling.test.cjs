@@ -378,3 +378,36 @@ for (const fault of ['none', 'duplicate', 'swapped', 'truncated', 'foreign', 'ch
     assert.ok((await owner.confirmDraw(draw.drawId, winnerB(draw), draw.operationToken)).confirmed);
   });
 }
+
+test('worker plan cleanup cannot undo an already durable draw or dispose a caller-owned pool', async (t) => {
+  let drops = 0;
+  let disposals = 0;
+  let workerRuns = 0;
+  const { coordinator, store } = await setup({
+    workerPool: {
+      concurrency: 1,
+      async run(input) {
+        workerRuns++;
+        return winnerB(input);
+      },
+      dropPlan() {
+        drops++;
+        throw new Error('pool has shut down');
+      },
+      dispose() {
+        disposals++;
+      },
+    },
+  });
+  t.after(() => coordinator.dispose());
+  const draw = await coordinator.prepareDraw(request(), coordinator.beginStart());
+  const result = await coordinator.confirmDraw(draw.drawId, winnerB(draw), draw.operationToken);
+  assert.ok(result.confirmed);
+  assert.equal((await store.load()).filter((event) => event.type === 'drawConfirmed').length, 1);
+  assert.equal(drops, 1);
+  const next = await coordinator.prepareDraw(request(), coordinator.beginStart());
+  await coordinator.cancelDraw(next.drawId);
+  assert.equal(workerRuns, 1);
+  await coordinator.dispose();
+  assert.equal(disposals, 0);
+});

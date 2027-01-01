@@ -59,15 +59,22 @@ export class SearchExecutor {
       .catch(() => this.disable());
   }
 
-  dropPlan(planId: string): void {
-    if (this.injected) this.injected.dropPlan?.(planId);
-    else void this.owned?.then((pool) => pool?.dropPlan?.(planId));
+  // Plan eviction is best effort. A worker failure here must never turn a
+  // completed storage transaction into a failed confirmation.
+  async dropPlan(planId: string): Promise<void> {
+    try {
+      const pool = this.injected ?? (await this.owned);
+      await pool?.dropPlan?.(planId);
+    } catch {
+      this.disable();
+    }
   }
 
   disable(): void {
     this.disabled = true;
-    void this.owned?.then((pool) => pool?.dispose?.());
+    const owned = this.owned;
     this.owned = null;
+    void owned?.then((pool) => pool?.dispose?.()).catch(() => undefined);
   }
 
   async run(context: FairnessSearchContext, signal: AbortSignal) {
