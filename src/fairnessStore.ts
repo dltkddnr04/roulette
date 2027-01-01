@@ -170,18 +170,31 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
   }
 
   async load(profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<FairnessEvent[]> {
+    return (await this.loadHistorySnapshot(profileId)).events;
+  }
+
+  async loadHistorySnapshot(profileId = DEFAULT_FAIRNESS_PROFILE_ID) {
     const scopedProfileId = profileIdOrDefault(profileId);
-    const records = await this.request<StoredFairnessEvent[]>('readonly', (store) => store.getAll());
-    const events = records
-      .filter((record) => profileMatches(record, scopedProfileId))
-      .map((record) => {
-        if (isHistoryMetadata(record)) return null;
-        if (!record || typeof record !== 'object' || !record.event) throw new Error('Fairness storage is corrupt');
-        // validateFairnessExport below validates and migrates each event once.
-        return record.event;
-      })
-      .filter((event): event is FairnessEvent => event !== null);
-    return [...validateFairnessExport({ version: FAIRNESS_DATA_VERSION, mode: 'simple', events }).events];
+    const records = await this.request<unknown[]>('readonly', (store) => store.getAll());
+    const scoped: FairnessEvent[] = [];
+    let revision = 0;
+    for (const record of records) {
+      if (isHistoryMetadata(record)) {
+        revision = historyRevision(record, scopedProfileId);
+        continue;
+      }
+      if (!profileMatches(record, scopedProfileId)) continue;
+      if (!record || typeof record !== 'object' || !('event' in record) || !record.event)
+        throw new Error('Fairness storage is corrupt');
+      scoped.push(record.event as FairnessEvent);
+    }
+    const events = [
+      ...validateFairnessExport({ version: FAIRNESS_DATA_VERSION, mode: 'simple', events: scoped }).events,
+    ];
+    return {
+      events,
+      historyStamp: { revision, eventCount: events.length, tailEventId: events[events.length - 1]?.eventId ?? null },
+    };
   }
 
   async loadHistoryStamp(profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<FairnessHistoryStamp> {

@@ -1,6 +1,4 @@
 import {
-  applyFairnessEvent,
-  applyFairnessEvents,
   createFairnessExport,
   createFairnessId,
   createFairnessState,
@@ -12,7 +10,6 @@ import {
   type FairnessExport,
   type FairnessMode,
   type FairnessProfile,
-  type FairnessProjection,
   type FairnessState,
   type FairnessStateReadOptions,
   projectFairnessEvents,
@@ -49,11 +46,11 @@ import {
   isFairnessInputError,
 } from './fairness/errors';
 import { createBaseEvent } from './fairness/events';
+import { FairnessJournal, loadHistorySnapshot } from './fairness/journal';
 import { acquireFairnessDrawLock, type FairnessDrawOwnership, supportsFairnessDrawLock } from './fairness/ownership';
 import { hasProfileName, isFairnessMode, normalizeProfileName, uniqueImportedProfileName } from './fairness/profiles';
 import { reservationMatchesDraw } from './fairness/reservationValidation';
 import {
-  collectManualRenameBindings,
   type ParsedFairnessEntry,
   parseFairnessEntries,
   participantNameKey,
@@ -68,7 +65,6 @@ import {
   DEFAULT_FAIRNESS_PROFILE_ID,
   DEFAULT_FAIRNESS_PROFILE_NAME,
   type FairnessEventStore,
-  type FairnessHistoryStamp,
   type FairnessReservationIdentity,
   type FairnessReservationRecord,
   type FairnessReservationTerminalEvent,
@@ -132,19 +128,6 @@ function getReservationIdentity(reservation: FairnessReservationRecord): Fairnes
   };
 }
 
-function getHistoryFingerprint(events: readonly FairnessEvent[]): string {
-  // The serialized event body also detects import/replace of an event with a
-  // reused ID. This is a cache freshness token, never a policy input.
-  return JSON.stringify(events);
-}
-
-function sameHistoryStamp(left: FairnessHistoryStamp | null, right: FairnessHistoryStamp | null): boolean {
-  if (left === null || right === null) return left === right;
-  return (
-    left.revision === right.revision && left.eventCount === right.eventCount && left.tailEventId === right.tailEventId
-  );
-}
-
 function normalizeReservation(record: FairnessReservationRecord): FairnessReservationRecord {
   return { ...record, state: record.state ?? 'ready', rulesetVersion: record.rulesetVersion ?? 0 };
 }
@@ -182,12 +165,10 @@ export class FairnessCoordinator {
   private recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private foreignActiveDraw = false;
 
-  private events: FairnessEvent[] = [];
-  private projection: FairnessProjection = projectFairnessEvents([]);
+  private readonly history = new FairnessJournal();
   private currentInputs: string[] = [];
   private participantInputsDirty = false;
   private readonly bindings = new RosterBindings();
-  private manualRenames = new Map<string, string>();
   // Origin locks serialize tabs. Keep local lock acquisition ordered
   // separately from in-lock history writes to avoid re-entrant waits.
   private readonly durable = new SerialOperations();
@@ -197,8 +178,6 @@ export class FairnessCoordinator {
   private pendingRenameRequests = new Map<string, string>();
   private loadingPromise: Promise<void> | null = null;
   private loaded = false;
-  private historyFingerprint: string | null = null;
-  private historyStamp: FairnessHistoryStamp | null = null;
   private available = false;
   private enabled: boolean;
   private mode: FairnessMode;
@@ -535,52 +514,12 @@ export class FairnessCoordinator {
    * log at serialization boundaries so a tab cannot write policy changes or
    * claim a prepared draw from an older history snapshot.
    */
-  private async loadDurableHistorySnapshot(profileId = this.activeProfileId): Promise<{
-    events: FairnessEvent[];
-    historyStamp: FairnessHistoryStamp | null;
-  }> {
-    const loadHistoryStamp = this.store.loadHistoryStamp;
-    if (!loadHistoryStamp) {
-      return {
-        events: await this.store.load(profileId),
-        historyStamp: null,
-      };
-    }
-
-    for (let attempt = 0; attempt < 8; attempt += 1) {
-      const before = await loadHistoryStamp.call(this.store, profileId);
-      const events = await this.store.load(profileId);
-      const after = await loadHistoryStamp.call(this.store, profileId);
-
-      if (
-        before?.revision === after?.revision &&
-        before?.eventCount === after?.eventCount &&
-        before?.tailEventId === after?.tailEventId
-      ) {
-        return { events, historyStamp: after };
-      }
-    }
-
-    throw new Error('Fairness history changed while loading');
-  }
-
   private async refreshDurableHistoryIfStale(): Promise<boolean> {
     if (!this.loaded || this.hasOwnedFairnessDraw()) return false;
     const profileId = this.activeProfileId;
-    // Unchanged histories need only the small per-profile metadata record.
-    // Stores with no stamp still need to compare the full log.
-    if (this.historyStamp && this.store.loadHistoryStamp) {
-      const stamp = await this.store.loadHistoryStamp(profileId);
-      if (profileId !== this.activeProfileId || sameHistoryStamp(this.historyStamp, stamp)) return false;
-    }
-    const { events, historyStamp: durableStamp } = await this.loadDurableHistorySnapshot(profileId);
-    if (profileId !== this.activeProfileId || (durableStamp && sameHistoryStamp(this.historyStamp, durableStamp)))
-      return false;
-    const fingerprint = getHistoryFingerprint(events);
-    if (fingerprint === (this.historyFingerprint ??= getHistoryFingerprint(this.events))) {
-      this.historyStamp = durableStamp;
-      return false;
-    }
+    const version = this.history.version;
+    const snapshot = await this.history.changes(this.store, profileId);
+    if (!snapshot || profileId !== this.activeProfileId || version !== this.history.version) return false;
     const reservations = this.store.loadReservations
       ? await this.store.loadReservations.call(this.store, this.activeProfileId)
       : [];
@@ -588,13 +527,10 @@ export class FairnessCoordinator {
       ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
       : false;
 
-    if (profileId !== this.activeProfileId || this.hasOwnedFairnessDraw()) return false;
-    this.events = events.map((event) => clone(event));
-    this.projection = projectFairnessEvents(this.events);
-    this.manualRenames = collectManualRenameBindings(this.events);
+    if (profileId !== this.activeProfileId || version !== this.history.version || this.hasOwnedFairnessDraw())
+      return false;
+    this.history.install(snapshot);
     this.bindings.reset();
-    this.historyFingerprint = fingerprint;
-    this.historyStamp = durableStamp;
     // The reservations read above is the replacement snapshot. Do not let the
     // invalidation cleanup delete a valid reservation that is about to be
     // rehydrated into durableReservations.
@@ -602,7 +538,7 @@ export class FairnessCoordinator {
 
     const preparedEventsByDrawId = new Map<string, FairnessDrawPreparedEvent>();
     const terminalDrawIds = new Set<string>();
-    this.events.forEach((event) => {
+    this.history.events.forEach((event) => {
       if (event.type === 'drawPrepared') preparedEventsByDrawId.set(event.drawId, event);
       if (
         event.type === 'drawConfirmed' ||
@@ -684,7 +620,7 @@ export class FairnessCoordinator {
     reservationsByKey.forEach((reservation) => this.durableReservations.set(reservation.reservationId, reservation));
     this.available = true;
     this.error = null;
-    this.recordDiagnostic('fairness.state-refresh', { eventCount: this.events.length });
+    this.recordDiagnostic('fairness.state-refresh', { eventCount: this.history.events.length });
     return true;
   }
 
@@ -709,12 +645,12 @@ export class FairnessCoordinator {
       return true;
     }
     const preparedDrawIds = new Set(
-      this.events
+      this.history.events
         .filter((event): event is FairnessDrawPreparedEvent => event.type === 'drawPrepared')
         .map((event) => event.drawId)
     );
     const terminalDrawIds = new Set(
-      this.events
+      this.history.events
         .filter(
           (event) =>
             event.type === 'drawConfirmed' ||
@@ -828,15 +764,15 @@ export class FairnessCoordinator {
 
   private currentInputsMatchKnownParticipants(): boolean {
     try {
-      const rows = parseFairnessEntries(this.currentInputs, this.enabled || this.events.length > 0);
+      const rows = parseFairnessEntries(this.currentInputs, this.enabled || this.history.events.length > 0);
       // parseFairnessEntries skips malformed rows, so make that invalid-input
       // case explicit instead of treating it as an empty participant set.
       if (rows.length !== this.currentInputs.length) return false;
 
       const known = new Set<string>();
-      for (const participant of this.projection.participants) {
+      for (const participant of this.history.projection.participants) {
         known.add(participantNameKey(participant.displayName));
-        const pinned = this.manualRenames.get(participant.id);
+        const pinned = this.history.manualRenames.get(participant.id);
         if (pinned) known.add(participantNameKey(pinned));
       }
       return rows.every((row) => row.memberNames.every((name) => known.has(participantNameKey(name))));
@@ -871,7 +807,7 @@ export class FairnessCoordinator {
       false,
       inputSnapshot,
       undefined,
-      this.enabled || this.events.length > 0,
+      this.enabled || this.history.events.length > 0,
       generation
     )
       .then(() => {
@@ -941,10 +877,10 @@ export class FairnessCoordinator {
         await this.ensureOperational();
         const nameKey = participantNameKey(name);
         if (
-          this.projection.participants.some(
+          this.history.projection.participants.some(
             (participant) =>
               participantNameKey(participant.displayName) === nameKey ||
-              participantNameKey(this.manualRenames.get(participant.id) ?? '') === nameKey
+              participantNameKey(this.history.manualRenames.get(participant.id) ?? '') === nameKey
           )
         ) {
           throw new Error('Fairness participant name is already in use');
@@ -970,7 +906,7 @@ export class FairnessCoordinator {
     await this.withDurableStateMutation('participant-active', async () => {
       await this.mutations.run(async () => {
         await this.ensureOperational();
-        const participant = this.projection.participants.find((candidate) => candidate.id === participantId);
+        const participant = this.history.projection.participants.find((candidate) => candidate.id === participantId);
         if (!participant) throw new Error('Fairness participant was not found');
         if (participant.active === active) return;
         await this.ensureEpoch();
@@ -1092,11 +1028,7 @@ export class FairnessCoordinator {
     this.invalidateSearchState(false);
     this.activeProfileId = profileId;
     writeSessionStorage(FAIRNESS_ACTIVE_PROFILE_STORAGE_KEY, profileId);
-    this.events = [];
-    this.projection = projectFairnessEvents([]);
-    this.historyFingerprint = null;
-    this.historyStamp = null;
-    this.manualRenames.clear();
+    this.history.reset();
     this.bindings.reset();
     this.participantInputsDirty = true;
     this.durableReservations.clear();
@@ -1118,7 +1050,7 @@ export class FairnessCoordinator {
     } catch (error) {
       this.markUnavailable(error);
     }
-    return createFairnessState(this.projection, {
+    return createFairnessState(this.history.projection, {
       deferDrawDetails: options?.deferDrawDetails,
       available: this.available,
       enabled: this.enabled && this.available,
@@ -1135,10 +1067,10 @@ export class FairnessCoordinator {
     try {
       await this.withDurableStateMutation('participant-exclusion', async () => {
         await this.mutations.run(async () => {
-          let participant = this.projection.participants.find((candidate) => candidate.id === participantId);
+          let participant = this.history.projection.participants.find((candidate) => candidate.id === participantId);
           if (participant?.excluded === excluded) return;
           await this.ensureOperational();
-          participant = this.projection.participants.find((candidate) => candidate.id === participantId);
+          participant = this.history.projection.participants.find((candidate) => candidate.id === participantId);
           if (!participant) throw new Error('Fairness participant was not found');
           if (participant.excluded === excluded) return;
           await this.ensureEpoch();
@@ -1161,18 +1093,19 @@ export class FairnessCoordinator {
     try {
       await this.withDurableStateMutation('participant-rename', async () => {
         await this.mutations.run(async () => {
-          let participant = this.projection.participants.find((candidate) => candidate.id === participantId);
+          let participant = this.history.projection.participants.find((candidate) => candidate.id === participantId);
           if (participant?.displayName === trimmedName) return;
           await this.ensureOperational();
-          participant = this.projection.participants.find((candidate) => candidate.id === participantId);
+          participant = this.history.projection.participants.find((candidate) => candidate.id === participantId);
           if (!participant) throw new Error('Fairness participant was not found');
           if (participant.displayName === trimmedName) return;
           if (
-            this.projection.participants.some(
+            this.history.projection.participants.some(
               (candidate) =>
                 candidate.id !== participantId &&
                 (participantNameKey(candidate.displayName) === participantNameKey(trimmedName) ||
-                  participantNameKey(this.manualRenames.get(candidate.id) ?? '') === participantNameKey(trimmedName))
+                  participantNameKey(this.history.manualRenames.get(candidate.id) ?? '') ===
+                    participantNameKey(trimmedName))
             )
           ) {
             throw new Error('Fairness participant name is already in use');
@@ -1203,7 +1136,7 @@ export class FairnessCoordinator {
         false,
         this.currentInputs,
         undefined,
-        this.enabled || this.events.length > 0,
+        this.enabled || this.history.events.length > 0,
         undefined,
         true
       );
@@ -1219,12 +1152,12 @@ export class FairnessCoordinator {
     this.invalidateStart();
     await this.withDurableStateMutation('draw-void', async () => {
       await this.ensureOperational();
-      const current = this.projection.draws.find((candidate) => candidate.id === drawId);
+      const current = this.history.projection.draws.find((candidate) => candidate.id === drawId);
       if (!current) throw new Error('Fairness draw was not found');
       if (current.status === 'voided') return;
       if (current.status !== 'confirmed') throw new Error('Only a confirmed fairness draw can be voided');
       await this.mutations.run(async () => {
-        const draw = this.projection.draws.find((candidate) => candidate.id === drawId);
+        const draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
         if (!draw || draw.status === 'voided') return;
         if (draw.status !== 'confirmed') throw new Error('Only a confirmed fairness draw can be voided');
         const base = createBaseEvent('drawVoided', this.now, this.createId);
@@ -1242,7 +1175,7 @@ export class FairnessCoordinator {
     await this.refreshProfiles();
     const profile = this.profiles.find((candidate) => candidate.id === this.activeProfileId);
     return createFairnessExport(
-      this.events,
+      this.history.events,
       this.mode,
       profile ? { name: profile.name, createdAt: profile.createdAt, updatedAt: profile.updatedAt } : undefined
     );
@@ -1285,12 +1218,8 @@ export class FairnessCoordinator {
           this.markUnavailable(error);
           throw error;
         }
-        this.events = [];
-        this.projection = projectFairnessEvents([]);
-        this.historyFingerprint = null;
-        this.advanceHistoryStamp();
+        this.history.reset(true);
         this.bindings.reset();
-        this.manualRenames.clear();
         this.pendingExclusionRequests.clear();
         this.pendingRenameRequests.clear();
         this.durableReservations.clear();
@@ -1397,7 +1326,7 @@ export class FairnessCoordinator {
     await this.ensureLoaded();
     if (!this.available) return { confirmed: false, reason: this.error ?? DEFAULT_RECENT_ERROR };
     return this.mutations.run(async () => {
-      const draw = this.projection.draws.find((candidate) => candidate.id === drawId);
+      const draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
       if (!draw || draw.status !== 'prepared') return { confirmed: false, reason: 'Fairness draw is not prepared' };
       if (token !== null && !this.isStartCurrent(token)) {
         await this.finalizeClaimedReservation(drawId, {
@@ -1438,7 +1367,7 @@ export class FairnessCoordinator {
     await this.ensureLoaded();
     if (!this.available) return;
     await this.mutations.run(async () => {
-      const draw = this.projection.draws.find((candidate) => candidate.id === drawId);
+      const draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
       if (!draw || draw.status !== 'prepared') return;
       await this.finalizeClaimedReservation(drawId, {
         ...createBaseEvent('drawCancelled', this.now, this.createId),
@@ -1466,7 +1395,7 @@ export class FairnessCoordinator {
         true,
         request.participantInputs,
         undefined,
-        this.enabled || this.events.length > 0,
+        this.enabled || this.history.events.length > 0,
         undefined,
         true
       );
@@ -1639,7 +1568,7 @@ export class FairnessCoordinator {
         this.markUnavailable(error);
         throw error;
       }
-      const localPreparedEvent = this.events.some(
+      const localPreparedEvent = this.history.events.some(
         (event) => event.type === 'drawPrepared' && event.drawId === terminalEvent.drawId
       )
         ? null
@@ -1663,7 +1592,7 @@ export class FairnessCoordinator {
       ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
       : false;
     const preparedDrawIds = new Set(
-      this.events
+      this.history.events
         .filter((event): event is FairnessDrawPreparedEvent => event.type === 'drawPrepared')
         .map((event) => event.drawId)
     );
@@ -1748,21 +1677,17 @@ export class FairnessCoordinator {
       try {
         await this.ensureProfiles();
         const [{ events, historyStamp }, reservations] = await Promise.all([
-          this.loadDurableHistorySnapshot(),
+          loadHistorySnapshot(this.store, this.activeProfileId),
           this.store.loadReservations ? this.store.loadReservations(this.activeProfileId) : Promise.resolve([]),
         ]);
         const hasQuarantinedClaimedReservations = this.store.hasQuarantinedClaimedReservations
           ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
           : false;
-        this.events = events.map((event) => clone(event));
-        this.projection = projectFairnessEvents(this.events);
-        this.manualRenames = collectManualRenameBindings(this.events);
-        this.historyFingerprint = null;
-        this.historyStamp = historyStamp;
+        this.history.install({ events, historyStamp });
         this.durableReservations.clear();
         const preparedEventsByDrawId = new Map<string, FairnessDrawPreparedEvent>();
         const terminalDrawIds = new Set<string>();
-        this.events.forEach((event) => {
+        this.history.events.forEach((event) => {
           if (event.type === 'drawPrepared') preparedEventsByDrawId.set(event.drawId, event);
           if (
             event.type === 'drawConfirmed' ||
@@ -1920,7 +1845,7 @@ export class FairnessCoordinator {
   }
 
   private async ensureEpoch(): Promise<void> {
-    if (this.projection.currentEpochId) return;
+    if (this.history.projection.currentEpochId) return;
     const base = createBaseEvent('epochStarted', this.now, this.createId);
     await this.appendEventDirect({ ...base, epochId: this.createId('epoch') });
   }
@@ -1929,7 +1854,7 @@ export class FairnessCoordinator {
     force = false,
     inputs: readonly string[] = this.currentInputs,
     token?: number,
-    parseGroups = this.enabled || this.events.length > 0,
+    parseGroups = this.enabled || this.history.events.length > 0,
     generation?: number,
     durableStateOwned = false
   ): Promise<SyncedEntry[]> {
@@ -1959,7 +1884,7 @@ export class FairnessCoordinator {
     token?: number,
     generation?: number
   ): Promise<SyncedEntry[]> {
-    const plan = this.bindings.plan(rows, this.projection, this.manualRenames, this.now, this.createId);
+    const plan = this.bindings.plan(rows, this.history.projection, this.history.manualRenames, this.now, this.createId);
     if (generation !== undefined) this.search.assertCurrent(generation);
     if (token !== undefined) this.assertCurrent(token);
     await this.appendEventsDirect(plan.changes);
@@ -1997,7 +1922,7 @@ export class FairnessCoordinator {
     const context = buildSearchContext(
       request,
       syncedInputs,
-      this.projection,
+      this.history.projection,
       this.activeProfileId,
       this.search.executor.stepLimit,
       generation
@@ -2018,7 +1943,7 @@ export class FairnessCoordinator {
       syncedInputs,
       totalCount,
       fairnessEnabledAtDraw,
-      this.projection,
+      this.history.projection,
       this.createId
     );
   }
@@ -2055,7 +1980,7 @@ export class FairnessCoordinator {
 
   private canReuseReservation(context: FairnessSearchContext, reservation: DurableFairnessReservation): boolean {
     if (this.verifiedReservations.has(reservation)) return true;
-    if (!reservationMatchesDraw(context, reservation, this.projection)) return false;
+    if (!reservationMatchesDraw(context, reservation, this.history.projection)) return false;
     this.verifiedReservations.add(reservation);
     return true;
   }
@@ -2143,7 +2068,7 @@ export class FairnessCoordinator {
       }
       finalized = true;
       await this.mutations.run(async () => {
-        const preparedInstalled = this.events.some(
+        const preparedInstalled = this.history.events.some(
           (event) => event.type === 'drawPrepared' && event.drawId === terminalEvent.drawId
         );
         // A cancellation can observe invalidation after ready -> claimed but
@@ -2465,9 +2390,7 @@ export class FairnessCoordinator {
     // The draft is coordinator-owned and never exposed. Keep the event object
     // as the in-memory history record and only clone the public return value;
     // this removes a second full snapshot copy from the prepared Start path.
-    this.events.push(event);
-    this.historyFingerprint = null;
-    this.projection = applyFairnessEvent(this.projection, event, { reusePreparedSnapshotArrays: true });
+    this.history.claim(event);
     this.durableReservations.delete(reservation.reservationId);
     this.claimedReservations.set(event.drawId, {
       reservationId: reservation.reservationId,
@@ -2586,7 +2509,7 @@ export class FairnessCoordinator {
     try {
       this.recordDiagnostic('draw.finalize.start', { drawId });
       await this.refreshDurableHistoryIfStale();
-      const draw = this.projection.draws.find((candidate) => candidate.id === drawId);
+      const draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
       if (!draw || draw.status !== 'prepared') return;
       await this.appendEventDirect(terminalEvent);
       this.recordDiagnostic('draw.finalize.ready', { drawId });
@@ -2638,10 +2561,10 @@ export class FairnessCoordinator {
     if (!ownership) throw new FairnessStateBusyError();
     try {
       await this.refreshDurableHistoryIfStale();
-      let draw = this.projection.draws.find((candidate) => candidate.id === drawId);
+      let draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
       if (!draw && preparedEvent) {
         await this.appendEventDirect(preparedEvent);
-        draw = this.projection.draws.find((candidate) => candidate.id === drawId);
+        draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
       }
       if (draw && draw.status !== 'prepared') return;
       await this.appendEventDirect({ ...createBaseEvent('drawFailed', this.now, this.createId), drawId, reason });
@@ -2654,34 +2577,8 @@ export class FairnessCoordinator {
     if (!this.isStartCurrent(token)) throw new FairnessCancelledError();
   }
 
-  private advanceHistoryStamp(): void {
-    if (!this.historyStamp) return;
-    this.historyStamp = {
-      revision: this.historyStamp.revision + 1,
-      eventCount: this.events.length,
-      tailEventId: this.events[this.events.length - 1]?.eventId ?? null,
-    };
-  }
-
-  private applyAlreadyPersistedEvents(events: readonly FairnessEvent[], historyRevisionIncrement = 1): void {
-    let applied = false;
-    for (const event of events) {
-      if (this.events.some((existing) => existing.eventId === event.eventId)) continue;
-      this.events.push(clone(event));
-      this.projection = applyFairnessEvent(this.projection, event);
-      applied = true;
-    }
-    if (!applied) return;
-    this.historyFingerprint = null;
-    if (this.historyStamp) {
-      this.historyStamp = {
-        ...this.historyStamp,
-        revision: this.historyStamp.revision + historyRevisionIncrement,
-        eventCount: this.events.length,
-        tailEventId: this.events[this.events.length - 1]?.eventId ?? null,
-      };
-    }
-    this.markDurableStateChanged();
+  private applyAlreadyPersistedEvents(events: readonly FairnessEvent[], revision = 1): void {
+    if (this.history.persisted(events, revision)) this.markDurableStateChanged();
   }
 
   private async appendPreparedEventIfCurrent(
@@ -2708,34 +2605,12 @@ export class FairnessCoordinator {
     if (events.length === 0) return;
     if (!this.available) throw new Error(this.error ?? DEFAULT_RECENT_ERROR);
     try {
-      if (events.length > 1 && this.store.appendMany) {
-        await this.store.appendMany(events, this.activeProfileId);
-        this.recordAppendedEvents(events);
-      } else {
-        // Keep stores implementing the original single-event contract usable.
-        for (const event of events) {
-          await this.store.append(event, this.activeProfileId);
-          this.recordAppendedEvents([event]);
-        }
-      }
+      await this.history.append(this.store, this.activeProfileId, events);
+      this.markDurableStateChanged();
     } catch (error) {
       this.markUnavailable(error);
       throw error;
     }
-  }
-
-  private recordAppendedEvents(events: readonly FairnessEvent[]): void {
-    if (events.length === 1) this.projection = applyFairnessEvent(this.projection, events[0]);
-    else if (events.length > 1) this.projection = applyFairnessEvents(this.projection, events);
-    for (const event of events) {
-      this.events.push(clone(event));
-      if (event.type === 'participantRenamed' && event.rawInput !== undefined) {
-        this.manualRenames.set(event.participantId, event.rawInput);
-      }
-    }
-    this.historyFingerprint = null;
-    this.advanceHistoryStamp();
-    this.markDurableStateChanged();
   }
 
   private markUnavailable(error: unknown): void {

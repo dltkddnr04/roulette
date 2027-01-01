@@ -19,16 +19,6 @@ export function participantNameKey(name: string): string {
   return name.trim().toLocaleLowerCase();
 }
 
-export function collectManualRenameBindings(events: readonly FairnessEvent[]): Map<string, string> {
-  const bindings = new Map<string, string>();
-  events.forEach((event) => {
-    if (event.type === 'participantRenamed' && event.rawInput !== undefined) {
-      bindings.set(event.participantId, event.rawInput);
-    }
-  });
-  return bindings;
-}
-
 export function parseFairnessEntryName(name: string): string[] | null {
   const members: string[] = [];
   let current = '';

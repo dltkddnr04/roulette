@@ -369,7 +369,8 @@ export function applyFairnessEvent(
 /** Apply a batch to the owned projection using temporary lookup indexes. */
 export function applyFairnessEvents(
   projection: FairnessProjection,
-  events: readonly FairnessEvent[]
+  events: readonly FairnessEvent[],
+  options: FairnessEventApplyOptions = {}
 ): FairnessProjection {
   if (events.length === 0) return projection;
   const index = indexProjection(
@@ -378,7 +379,7 @@ export function applyFairnessEvents(
   );
   let needsCurrentValues = false;
   for (const event of events) {
-    applyFairnessEventToProjection(projection, event, {}, index);
+    applyFairnessEventToProjection(projection, event, options, index);
     if (
       event.type === 'epochStarted' ||
       event.type === 'participantParticipationChanged' ||
@@ -393,10 +394,13 @@ export function applyFairnessEvents(
   return projection;
 }
 
-export function projectFairnessEvents(events: readonly FairnessEvent[]): FairnessProjection {
+export function projectFairnessEvents(
+  events: readonly FairnessEvent[],
+  options: FairnessEventApplyOptions = {}
+): FairnessProjection {
   const projection = emptyProjection();
   const index = indexProjection(projection, true);
-  events.forEach((event) => applyFairnessEventToProjection(projection, event, {}, index));
+  events.forEach((event) => applyFairnessEventToProjection(projection, event, options, index));
   setCurrentEpochValues(projection);
   return projection;
 }

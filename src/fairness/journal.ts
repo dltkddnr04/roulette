@@ -1,0 +1,165 @@
+import type { FairnessDrawPreparedEvent, FairnessEvent, FairnessProjection } from './model';
+import { applyFairnessEvent, applyFairnessEvents, projectFairnessEvents } from './projection';
+import type { FairnessEventStore, FairnessHistoryStamp } from './storage/types';
+
+export type HistorySnapshot = { events: FairnessEvent[]; historyStamp: FairnessHistoryStamp | null };
+
+function sameStamp(left: FairnessHistoryStamp | null, right: FairnessHistoryStamp | null): boolean {
+  if (!left || !right) return left === right;
+  return (
+    left.revision === right.revision && left.eventCount === right.eventCount && left.tailEventId === right.tailEventId
+  );
+}
+
+/**
+ * Built-in IndexedDB stores can read the metadata row and the events in one
+ * transaction. Older stores need a revision fence around their load.
+ */
+export async function loadHistorySnapshot(store: FairnessEventStore, profile: string): Promise<HistorySnapshot> {
+  if (store.loadHistorySnapshot) return store.loadHistorySnapshot(profile);
+  if (!store.loadHistoryStamp) return { events: await store.load(profile), historyStamp: null };
+  let before = await store.loadHistoryStamp(profile);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const events = await store.load(profile);
+    const after = await store.loadHistoryStamp(profile);
+    if (sameStamp(before, after)) return { events, historyStamp: after };
+    before = after;
+  }
+  throw new Error('Fairness history changed while loading');
+}
+
+/** All indexes describe the same owned, append-only log. The sole provisional
+ * entry is the local drawPrepared installed between claim and finalization. */
+export class FairnessJournal {
+  private log: FairnessEvent[] = [];
+  private stamp: FairnessHistoryStamp | null = null;
+  private readonly eventIds = new Set<string>();
+  private readonly open = new Map<string, FairnessDrawPreparedEvent>();
+  private readonly terminal = new Set<string>();
+  private readonly aliases = new Map<string, string>();
+  private view = projectFairnessEvents([]);
+  private revision = 0;
+
+  get events(): readonly FairnessEvent[] {
+    return this.log;
+  }
+  get projection(): FairnessProjection {
+    return this.view;
+  }
+  get manualRenames(): ReadonlyMap<string, string> {
+    return this.aliases;
+  }
+  get version(): number {
+    return this.revision;
+  }
+  prepared(drawId: string): FairnessDrawPreparedEvent | undefined {
+    return this.open.get(drawId);
+  }
+  hasTerminal(drawId: string): boolean {
+    return this.terminal.has(drawId);
+  }
+
+  private index(event: FairnessEvent) {
+    this.eventIds.add(event.eventId);
+    if (event.type === 'participantRenamed' && event.rawInput !== undefined)
+      this.aliases.set(event.participantId, event.rawInput);
+    if (event.type === 'drawPrepared') this.open.set(event.drawId, event);
+    else if ('drawId' in event) {
+      this.open.delete(event.drawId);
+      this.terminal.add(event.drawId);
+    }
+  }
+
+  install(snapshot: HistorySnapshot): void {
+    // The store returns detached, validated events. Read models make their own
+    // copies on demand. Do not keep a second deep copy of every large roster.
+    const view = projectFairnessEvents(snapshot.events, { reusePreparedSnapshotArrays: true });
+    this.log = snapshot.events.slice();
+    this.view = view;
+    this.stamp = snapshot.historyStamp;
+    this.eventIds.clear();
+    this.open.clear();
+    this.terminal.clear();
+    this.aliases.clear();
+    for (const event of this.log) this.index(event);
+    this.revision++;
+  }
+
+  reset(afterClear = false): void {
+    const historyStamp =
+      afterClear && this.stamp ? { revision: this.stamp.revision + 1, eventCount: 0, tailEventId: null } : null;
+    this.install({ events: [], historyStamp });
+  }
+
+  async changes(store: FairnessEventStore, profile: string): Promise<HistorySnapshot | null> {
+    const version = this.revision;
+    if (this.stamp && store.loadHistoryStamp) {
+      const latest = await store.loadHistoryStamp(profile);
+      if (version !== this.revision || sameStamp(this.stamp, latest)) return null;
+    }
+    const snapshot = await loadHistorySnapshot(store, profile);
+    if (version !== this.revision || (snapshot.historyStamp && sameStamp(this.stamp, snapshot.historyStamp)))
+      return null;
+    // Replacements can reuse event IDs. Only compare bodies for equal-size
+    // histories, and avoid retaining a serialized copy of the complete log.
+    if (
+      this.log.length === snapshot.events.length &&
+      this.log.every((event, index) => JSON.stringify(event) === JSON.stringify(snapshot.events[index]))
+    ) {
+      this.stamp = snapshot.historyStamp;
+      return null;
+    }
+    return snapshot;
+  }
+
+  /** Provisional entries are already counted when their terminal transaction commits. */
+  claim(event: FairnessDrawPreparedEvent): void {
+    this.apply([event], 0);
+  }
+
+  persisted(events: readonly FairnessEvent[], revisionIncrement = 1): boolean {
+    const newEvents = events.filter((event) => !this.eventIds.has(event.eventId));
+    if (!newEvents.length) return false;
+    this.apply(newEvents, revisionIncrement);
+    return true;
+  }
+
+  private apply(events: readonly FairnessEvent[], increment: number): void {
+    const options = { reusePreparedSnapshotArrays: true };
+    if (events.length === 1) applyFairnessEvent(this.view, events[0], options);
+    else applyFairnessEvents(this.view, events, options);
+    for (const event of events) {
+      this.log.push(event);
+      this.index(event);
+    }
+    if (increment && this.stamp) {
+      this.stamp = {
+        revision: this.stamp.revision + increment,
+        eventCount: this.log.length,
+        tailEventId: this.log[this.log.length - 1]?.eventId ?? null,
+      };
+    }
+    this.revision++;
+  }
+
+  async append(store: FairnessEventStore, profile: string, events: readonly FairnessEvent[]): Promise<void> {
+    if (!events.length) return;
+    const pending = new Set<string>();
+    for (const event of events) {
+      if (this.eventIds.has(event.eventId) || pending.has(event.eventId))
+        throw new Error('Fairness event ID already exists');
+      pending.add(event.eventId);
+    }
+    if (events.length > 1 && store.appendMany) {
+      await store.appendMany(events, profile);
+      this.apply(events, 1);
+      return;
+    }
+    // Custom stores implementing the original single-event API can commit
+    // a prefix. Mirror each committed event before attempting the next.
+    for (const event of events) {
+      await store.append(event, profile);
+      this.apply([event], 1);
+    }
+  }
+}

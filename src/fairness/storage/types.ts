@@ -59,7 +59,9 @@ export type FairnessReservationTerminalEvent =
 
 export interface FairnessEventStore {
   close?(): void;
+  /** Return a detached log. Loaded events are treated as immutable. */
   load(profileId?: string): Promise<FairnessEvent[]>;
+  loadHistorySnapshot?(profileId?: string): Promise<{ events: FairnessEvent[]; historyStamp: FairnessHistoryStamp }>;
   loadHistoryStamp?(profileId?: string): Promise<FairnessHistoryStamp>;
   loadProfiles?(): Promise<FairnessProfile[]>;
   saveProfile?(profile: FairnessProfile): Promise<void>;
