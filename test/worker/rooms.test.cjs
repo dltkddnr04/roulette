@@ -213,4 +213,53 @@ test('workerd room sessions enforce admission, ordering and recovery', { timeout
     await host.error('round_not_active', duplicateAt);
     assert.equal(guest.messages.slice(resultAt).filter((m) => m.type === 'round.result').length, 1);
   });
+  await t.test('a replaced guest and a replaced host never strand a live catch-up', async () => {
+    const room = await createRoom(mf, clients);
+    const host = await room.host();
+    const original = await room.guest('Alex');
+    const replay = {
+      version: 1,
+      seed: 'join',
+      mapIndex: 0,
+      participants: ['Alex'],
+      winnerRange: { start: 0, end: 0 },
+      skillsEnabled: true,
+    };
+    host.send({ type: 'host.schedule', requestId: 'schedule', replay, playback });
+    const { roundId } = (await host.type('round.scheduled')).round;
+    await original.type('round.started');
+    const request = (peer, requestId) => peer.send({ type: 'guest.sync-request', requestId, roundId });
+    const answer = (peer, requestId, physicsTick) =>
+      peer.send({
+        type: 'host.sync-response',
+        requestId,
+        roundId,
+        physicsTick,
+        sampledAt: Date.now(),
+        playback,
+        playbackSequence: 0,
+      });
+    request(original, 'first');
+    await host.type('round.sync-request');
+    const current = await room.socket();
+    const { participantId, resumeToken } = original.joined;
+    current.hello({ role: 'guest', participantId, resumeToken, supportsPhysicsTickCatchUp: true });
+    await current.type('joined');
+    const resumeAt = host.messages.length;
+    request(current, 'second');
+    assert.equal((await host.type('round.sync-request', resumeAt)).requestId, 'second');
+    answer(host, 'first', 12);
+    const replacement = await room.host();
+    const retired = await current.type('round.catchup-failed');
+    assert.equal(retired.requestId, 'second');
+    assert.equal(retired.reason, 'host_unavailable');
+    request(current, 'third');
+    assert.equal((await replacement.type('round.sync-request')).requestId, 'third');
+    answer(replacement, 'third', 34);
+    const frame = await current.type('round.catchup');
+    assert.equal(frame.requestId, 'third');
+    assert.equal(frame.physicsTick, 34);
+    assert.equal(current.messages.filter((m) => m.type === 'round.catchup').length, 1);
+    await until(() => host.closed, 'old host socket replacement');
+  });
 });

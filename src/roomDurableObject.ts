@@ -4,7 +4,8 @@ import type { BroadcastEntry, EntryAward, EntryTarget } from './broadcast/server
 import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
 import { isBoundedString, isFiniteNumber } from './room/protocol/guards';
-import { type AlarmStorage, RoomAlarms } from './room/server/alarms';
+import { type Admission, admitConnection, resolveCredentials } from './room/server/admission';
+import { type AlarmStorage, RoomAlarms, refreshRoomExpiry } from './room/server/alarms';
 import { avatarPage } from './room/server/avatarPage';
 import { decodeClientFrame } from './room/server/frame';
 import { type RoomConnections, RoomPeers, type RoomWebSocket, type SocketAttachment } from './room/server/peers';
@@ -13,7 +14,7 @@ import { applyRosterCommand, needsEntryBoundary, type RosterCommand, type Roster
 import { advanceScheduledRound, applyRoundCommand, type RoundChange, type RoundCommand } from './room/server/rounds';
 import type { PersistedRoomState, PersistedSyncRequest } from './room/server/stateCodec';
 import { type AvatarChange, type RoomDatabase, RoomStorage } from './room/server/storage';
-import { checkSyncSample, enqueueSync } from './room/server/sync';
+import { checkSyncSample, enqueueSync, takeSyncRequests } from './room/server/sync';
 import { equalSecrets, generateToken, hashSecret } from './server/credentials';
 import { jsonError, readJsonBody, reply } from './server/http';
 import {
@@ -21,11 +22,7 @@ import {
   hasRoomSource,
   isRoomMode,
   isValidRoomCode,
-  isValidRoomDisplayName,
-  normalizeRoomDisplayName,
   type RoomClientMessage,
-  roomMarbles,
-  SHARED_ROOM_MAX_PARTICIPANTS,
   SHARED_ROOM_MAX_TOKEN_LENGTH,
   SHARED_ROOM_PROTOCOL_VERSION,
   SHARED_ROOM_SYNC_FAILURE_REASONS,
@@ -37,13 +34,6 @@ const HOST_DISCONNECT_GRACE_MS = 2500;
 const MAX_INTERNAL_CREATE_BODY_BYTES = 16 * 1024;
 interface DurableObjectStateLike extends RoomConnections {
   storage: AlarmStorage & RoomDatabase;
-}
-
-function refreshRoomExpiry(state: PersistedRoomState, now: number): boolean {
-  const nextExpiry = Math.max(state.expiresAt, now + SHARED_ROOM_TTL_MS);
-  if (nextExpiry === state.expiresAt) return false;
-  state.expiresAt = nextExpiry;
-  return true;
 }
 
 export class RoomDurableObject {
@@ -455,15 +445,7 @@ export class RoomDurableObject {
       return;
     }
 
-    // Web Crypto yields to the event loop. Resolve credentials before
-    // reading the state we may subsequently modify.
-    const suppliedHash =
-      message.role === 'host' && message.hostToken
-        ? await hashSecret(message.hostToken)
-        : message.role === 'guest' && message.participantId && message.resumeToken
-          ? await hashSecret(message.resumeToken)
-          : null;
-    const newGuest = message.role === 'guest' && message.displayName ? await this.makeGuestCredentials() : null;
+    const identity = await resolveCredentials(message);
     if (!this.peers.liveSockets().includes(socket)) return;
     if (this.peers.getAttachment(socket).authenticated) {
       this.peers.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
@@ -501,194 +483,70 @@ export class RoomDurableObject {
         return;
       }
     }
-    if (message.role === 'host') {
-      await this.handleHostHello(socket, message, state, suppliedHash);
+    const admission = admitConnection(state, identity, Date.now());
+    if (admission.type === 'error') {
+      this.peers.sendError(socket, admission.code, admission.message);
+      return;
+    }
+    if (!this.commitAdmission(socket, message, state, admission)) return;
+    if (admission.type === 'host') {
+      if (this.streams?.tab !== message.broadcastSession) this.disposeStreams();
+      this.streams?.connected();
+      this.peers.replaceOlder(socket);
+      const frame = { type: 'snapshot' as const, snapshot: roomSnapshot(state) };
+      if (admission.released) this.peers.broadcast(frame);
+      else this.peers.send(socket, frame);
+      for (const request of admission.failed) this.failSyncRequest(request, 'host_unavailable');
     } else {
-      await this.handleGuestHello(socket, message, state, suppliedHash, newGuest);
-    }
-  }
-
-  private async makeGuestCredentials(): Promise<{
-    participantId: string;
-    resumeToken: string;
-    resumeTokenHash: string;
-  }> {
-    const participantId = generateToken(18);
-    const resumeToken = generateToken(32);
-    return { participantId, resumeToken, resumeTokenHash: await hashSecret(resumeToken) };
-  }
-
-  private async handleHostHello(
-    socket: RoomWebSocket,
-    message: Extract<RoomClientMessage, { type: 'hello' }>,
-    state: PersistedRoomState,
-    suppliedHash: string | null
-  ): Promise<void> {
-    if (!message.hostToken) {
-      this.peers.sendError(socket, 'invalid_host_token', 'Host credentials are required');
-      return;
-    }
-    if (!suppliedHash || !equalSecrets(suppliedHash, state.hostTokenHash)) {
-      this.peers.sendError(socket, 'invalid_host_token', 'Host credentials are invalid');
-      return;
-    }
-    if (state.status === 'expired') {
-      this.peers.sendError(socket, 'room_expired', 'Room has expired');
-      return;
-    }
-    if (state.status === 'closed') {
-      this.peers.sendError(socket, 'room_closed', 'Room is closed');
-      return;
-    }
-
-    if (
-      !this.peers.setAttachment(socket, {
-        role: 'host',
-        authenticated: true,
-        ...(message.broadcastSession && { broadcastSession: message.broadcastSession }),
-        ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
-      })
-    )
-      return;
-    if (this.streams?.tab !== message.broadcastSession) this.disposeStreams();
-    this.streams?.connected();
-    this.peers.replaceOlder(socket);
-    // A replacement host cannot resume another tab's local preparation.
-    if (state.preparation) this.releasePreparation(state);
-    const now = Date.now();
-    const expiryRefreshed = refreshRoomExpiry(state, now);
-    if (expiryRefreshed) {
-      state.revision += 1;
-      state.updatedAt = now;
-    }
-    const reconnected = state.hostDisconnectCheckAt !== undefined;
-    if (reconnected) {
-      state.hostDisconnectCheckAt = undefined;
-      state.revision += 1;
-      state.updatedAt = now;
-    }
-    if (reconnected || expiryRefreshed) this.writeState(state);
-    this.peers.send(socket, { type: 'snapshot', snapshot: roomSnapshot(state) });
-    if (reconnected || expiryRefreshed) await this.alarms.schedule(state);
-  }
-
-  private async handleGuestHello(
-    socket: RoomWebSocket,
-    message: Extract<RoomClientMessage, { type: 'hello' }>,
-    state: PersistedRoomState,
-    suppliedHash: string | null,
-    newGuest: { participantId: string; resumeToken: string; resumeTokenHash: string } | null
-  ): Promise<void> {
-    if (state.status === 'expired') {
-      this.peers.sendError(socket, 'room_expired', 'Room has expired');
-      return;
-    }
-    if (state.status === 'closed') {
-      this.peers.sendError(socket, 'room_closed', 'Room is not accepting guests');
-      return;
-    }
-
-    if (!hasRoomSource(state.mode, 'sharing')) {
-      this.peers.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
-      return;
-    }
-
-    if (message.participantId && message.resumeToken) {
-      const participant = state.participants.find((candidate) => candidate.participantId === message.participantId);
-      if (participant && !participant.source) {
-        if (suppliedHash && equalSecrets(suppliedHash, participant.resumeTokenHash)) {
-          if (
-            !this.peers.setAttachment(socket, {
-              role: 'guest',
-              authenticated: true,
-              participantId: participant.participantId,
-              ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
-            })
-          )
-            return;
-          this.peers.replaceOlder(socket, participant.participantId);
-          const now = Date.now();
-          const expiryRefreshed = refreshRoomExpiry(state, now);
-          if (expiryRefreshed) {
-            state.revision += 1;
-            state.updatedAt = now;
-            this.writeState(state);
-          }
-          this.peers.send(socket, {
-            type: 'joined',
-            participantId: participant.participantId,
-            resumeToken: message.resumeToken,
-            snapshot: roomSnapshot(state),
-          });
-          if (expiryRefreshed) await this.alarms.schedule(state);
-          return;
-        }
+      const { participant, resumeToken, resumed } = admission;
+      const { participantId } = participant;
+      if (resumed) this.peers.replaceOlder(socket, participantId);
+      this.peers.send(socket, { type: 'joined', participantId, resumeToken, snapshot: roomSnapshot(state) });
+      if (!resumed) {
+        this.peers.broadcast(rosterUpdate(state, [participant]), socket);
+        if (message.avatar)
+          this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image: message.avatar }] });
       }
-      this.peers.sendError(socket, 'roster_cleared', 'Your entry is no longer in the room. Join again to participate.');
-      return;
     }
+    if (admission.save) await this.alarms.schedule(state);
+  }
 
-    if (entriesPaused(state) || !state.joinsOpen) {
-      this.peers.sendError(
-        socket,
-        'joins_paused',
-        entriesPaused(state) ? 'Entries are paused until the round ends.' : 'QR entries are closed.'
-      );
-      return;
-    }
-    if (!message.displayName || !newGuest || !isValidRoomDisplayName(message.displayName)) {
-      this.peers.sendError(socket, 'invalid_name', 'Display name is invalid');
-      return;
-    }
-    if (roomMarbles(state.participants) >= SHARED_ROOM_MAX_PARTICIPANTS) {
-      this.peers.sendError(socket, 'room_full', 'Room participant limit reached');
-      return;
-    }
-
-    const displayName = normalizeRoomDisplayName(message.displayName);
-    const displayNameKey = displayName.toLowerCase();
-    if (state.participants.some((participant) => participant.displayName.toLowerCase() === displayNameKey)) {
-      this.peers.sendError(socket, 'name_duplicate', 'Display name is already in use');
-      return;
-    }
-
-    const { participantId, resumeToken, resumeTokenHash } = newGuest;
-    const participant: StoredMember = {
-      participantId,
-      displayName,
-      joinedAt: Date.now(),
-      order: state.nextParticipantOrder,
-      resumeTokenHash,
-    };
-    state.nextParticipantOrder += 1;
-    state.participants.push(participant);
-    state.revision += 1;
-    state.updatedAt = participant.joinedAt;
-    refreshRoomExpiry(state, participant.joinedAt);
+  /** Both serialization and SQLite can fail. Do not close anyone's previous
+   * transport or publish a new identity until both local steps succeed. */
+  private commitAdmission(
+    socket: RoomWebSocket,
+    message: Extract<RoomClientMessage, { type: 'hello' }>,
+    state: PersistedRoomState,
+    admission: Exclude<Admission, { type: 'error' }>
+  ): boolean {
     if (
       !this.peers.setAttachment(socket, {
-        role: 'guest',
+        role: admission.type,
         authenticated: true,
-        participantId,
-        ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
+        ...(admission.type === 'guest' && { participantId: admission.participant.participantId }),
+        ...(message.broadcastSession && { broadcastSession: message.broadcastSession }),
+        ...(message.supportsPhysicsTickCatchUp && { supportsPhysicsTickCatchUp: true }),
       })
     )
-      return;
+      return false;
     try {
-      this.writeState(
-        state,
-        message.avatar ? { type: 'store', order: participant.order, participantId, image: message.avatar } : undefined
-      );
+      if (admission.save) {
+        const avatar: AvatarChange | undefined =
+          admission.type === 'guest' && !admission.resumed && message.avatar
+            ? {
+                type: 'store',
+                order: admission.participant.order,
+                participantId: admission.participant.participantId,
+                image: message.avatar,
+              }
+            : undefined;
+        this.writeState(state, avatar);
+      }
+      return true;
     } catch (error) {
       this.peers.setAttachment(socket, { role: 'unknown', authenticated: false });
       throw error;
     }
-    const snapshot = roomSnapshot(state);
-    this.peers.send(socket, { type: 'joined', participantId, resumeToken, snapshot });
-    this.peers.broadcast(rosterUpdate(state, [participant]), socket);
-    if (message.avatar)
-      this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image: message.avatar }] });
-    await this.alarms.schedule(state);
   }
 
   private storeAvatar(member: StoredMember, image: string): void {
@@ -909,7 +767,7 @@ export class RoomDurableObject {
     let failed: PersistedSyncRequest[] = [];
     if (effect.type === 'finished' || effect.type === 'cancelled') {
       const id = effect.type === 'finished' ? effect.result.roundId : effect.roundId;
-      failed = this.takePendingSyncRequests(state, (pending) => pending.roundId === id);
+      failed = takeSyncRequests(state, (pending) => pending.roundId === id);
     }
     // Starting is an alarm transition, not renewed host activity.
     state.revision++;
@@ -1043,7 +901,7 @@ export class RoomDurableObject {
     }
 
     const [removed] = state.participants.splice(participantIndex, 1);
-    const failed = this.takePendingSyncRequests(state, (pending) => pending.participantId === attachment.participantId);
+    const failed = takeSyncRequests(state, (pending) => pending.participantId === attachment.participantId);
     this.saveRevision(state, Date.now(), { type: 'remove', order: removed.order });
     for (const request of failed) this.failSyncRequest(request, 'round_not_running');
     this.peers.setAttachment(socket, { role: 'guest', authenticated: false });
@@ -1061,15 +919,6 @@ export class RoomDurableObject {
     // a new room created while the deletion was pending. A retry is safe.
     this.storage.delete();
     await this.alarms.clear();
-  }
-
-  private takePendingSyncRequests(
-    state: PersistedRoomState,
-    shouldFail: (pending: PersistedSyncRequest) => boolean
-  ): PersistedSyncRequest[] {
-    const failed = state.pendingSyncRequests.filter(shouldFail);
-    if (failed.length) state.pendingSyncRequests = state.pendingSyncRequests.filter((pending) => !shouldFail(pending));
-    return failed;
   }
 
   private failSyncRequest(pending: PersistedSyncRequest, reason: SharedRoomSyncFailureReason): void {

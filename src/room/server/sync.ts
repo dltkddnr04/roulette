@@ -33,6 +33,22 @@ export function enqueueSync(
   return 'accepted';
 }
 
+// Remove the selected requests without disturbing the ordering of survivors.
+export function takeSyncRequests(
+  state: PersistedRoomState,
+  matches: (pending: PersistedSyncRequest) => boolean
+): PersistedSyncRequest[] {
+  const pending = state.pendingSyncRequests;
+  const taken: PersistedSyncRequest[] = [];
+  let kept = 0;
+  for (const request of pending) {
+    if (matches(request)) taken.push(request);
+    else pending[kept++] = request;
+  }
+  pending.length = kept;
+  return taken;
+}
+
 type SampleDecision =
   | { type: 'failed'; reason: SharedRoomSyncFailureReason }
   | { type: 'departed' }

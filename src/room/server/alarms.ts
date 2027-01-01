@@ -1,4 +1,12 @@
+import { SHARED_ROOM_TTL_MS } from '../protocol/constants';
 import type { PersistedRoomState } from './stateCodec';
+
+export function refreshRoomExpiry(state: PersistedRoomState, now: number): boolean {
+  const nextExpiry = Math.max(state.expiresAt, now + SHARED_ROOM_TTL_MS);
+  if (nextExpiry === state.expiresAt) return false;
+  state.expiresAt = nextExpiry;
+  return true;
+}
 
 export interface AlarmStorage {
   setAlarm(timestamp: number): Promise<void> | void;
