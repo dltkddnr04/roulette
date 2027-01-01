@@ -22,6 +22,7 @@ test('game preferences validate individual fields and recover from damaged stora
       skills: false,
       theme: 'light',
       showPhotos: false,
+      notifications: false,
       replay: { seed: 123 },
     })
   );
@@ -32,11 +33,16 @@ test('game preferences validate individual fields and recover from damaged stora
     skills: false,
     theme: 'light',
     showPhotos: false,
+    notifications: false,
   });
   assert.deepEqual(
-    parseGamePreferences('{"winner":{"type":"other","rank":1001,"start":0,"end":1.5},"skills":0,"theme":"other"}'),
+    parseGamePreferences(
+      '{"winner":{"type":"other","rank":1001,"start":0,"end":1.5},"skills":0,"theme":"other","notifications":"false"}'
+    ),
     defaults
   );
+  assert.equal(defaults.notifications, true);
+  assert.equal(parseGamePreferences('{"theme":"light"}').notifications, true);
 });
 
 test('requested winner ranks are independent of current roster and bounded to supported counts', () => {
@@ -86,6 +92,7 @@ test('storage failures leave defaults usable and successful writes contain only 
   });
   const prefs = readGamePreferences();
   prefs.skills = false;
+  prefs.notifications = false;
   assert.equal(writeGamePreferences(prefs), true);
   assert.deepEqual(readGamePreferences(), prefs);
   assert.deepEqual([...entries.keys()], [GAME_PREFERENCES_KEY]);

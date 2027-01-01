@@ -18,6 +18,7 @@ export type GamePreferences = {
   skills: boolean;
   theme: 'dark' | 'light';
   showPhotos: boolean;
+  notifications: boolean;
 };
 
 const defaults: GamePreferences = {
@@ -27,6 +28,7 @@ const defaults: GamePreferences = {
   skills: true,
   theme: 'dark',
   showPhotos: true,
+  notifications: true,
 };
 
 function validRank(value: unknown): value is number {
@@ -86,6 +88,7 @@ export function parseGamePreferences(raw: string | null): GamePreferences {
     skills: typeof value.skills === 'boolean' ? value.skills : defaults.skills,
     theme: value.theme === 'light' || value.theme === 'dark' ? value.theme : defaults.theme,
     showPhotos: typeof value.showPhotos === 'boolean' ? value.showPhotos : defaults.showPhotos,
+    notifications: typeof value.notifications === 'boolean' ? value.notifications : defaults.notifications,
   };
 }
 

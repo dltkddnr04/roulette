@@ -1,6 +1,7 @@
 import { translate } from '../../localization';
 import type { BrandingSettingsProps } from './BrandingSettings';
 import { BrandingSettings } from './BrandingSettings';
+import { EnvironmentSettings, type EnvironmentSettingsProps } from './EnvironmentSettings';
 import type { FairnessSettingsProps } from './FairnessSettings';
 import { FairnessSettings } from './FairnessSettings';
 import type { GeneralSettingsProps } from './GeneralSettings';
@@ -14,6 +15,7 @@ export type SettingsPanelProps = {
   onToggle: () => void;
   onTabChange: (id: string) => void;
   generalSettings: GeneralSettingsProps;
+  environmentSettings: EnvironmentSettingsProps;
   brandingSettings: BrandingSettingsProps;
   fairnessSettings: FairnessSettingsProps;
   sharingSettings: SharingSettingsProps;
@@ -24,6 +26,7 @@ export function SettingsPanel({
   onToggle,
   onTabChange,
   generalSettings,
+  environmentSettings,
   brandingSettings,
   fairnessSettings,
   sharingSettings,
@@ -33,6 +36,11 @@ export function SettingsPanel({
       id: 'general',
       label: 'General',
       content: <GeneralSettings {...generalSettings} />,
+    },
+    {
+      id: 'environment',
+      label: 'Preferences',
+      content: <EnvironmentSettings {...environmentSettings} />,
     },
     {
       id: 'fairness',

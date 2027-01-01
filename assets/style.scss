@@ -1,4 +1,5 @@
 @use "broadcast";
+@use "notifications";
 @use "participantRoster";
 @use "participantPhoto";
 
@@ -648,8 +649,9 @@ div.copyright a {
       }
     }
 
-    .settings-general-group-map, .settings-general-group-toggles, .settings-sponsor-controls {
+    .settings-general-group-map, .settings-general-group-toggles, .settings-general-group-theme, .settings-sponsor-controls {
       > .settings-row + .settings-row,
+      > .settings-row + .settings-toggle,
       > .settings-toggle + .settings-toggle {
         border-top: 1px solid rgb(255 255 255 / 16%);
       }
@@ -1143,7 +1145,7 @@ div.copyright a {
     .settings-tab {
       min-height: var(--control-height);
       @media (max-width: 390px) {
-        font-size: clamp(11px, 3.58vw, 13px);
+        font-size: clamp(11px, 3.4vw, 13px);
         padding-inline: 1px;
       }
     }

@@ -275,8 +275,13 @@ test('late guests follow the running race and enter the next round', async ({ pa
   const clients = [host, ...guests, late];
   for (const count of [2, 3]) {
     if (count === 3) {
+      const completed = await host.evaluate(() => roulette.getSeed());
+      await host.locator('#btnShuffle').click();
+      const shuffled = await host.evaluate(() => roulette.getSeed());
+      expect(shuffled).not.toBe(completed);
       await host.locator('#btnStart').click();
       await Promise.all(clients.map(running));
+      for (const client of clients) expect(await client.evaluate(() => roulette.getSeed())).toBe(shuffled);
     }
     const state = await host.evaluate(() => window.roulette.getState());
     expect(state.count).toBe(count);

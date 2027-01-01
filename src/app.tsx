@@ -2,6 +2,7 @@ import type { ChangeEvent } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BroadcastHost } from './broadcast/host';
 import { LanguagePicker, useLocale } from './components/LanguagePicker';
+import { RoomNotifications } from './components/RoomNotifications';
 import { type SharedRoomGuestSessionState, SharedRoomPanel } from './components/SharedRoomPanel';
 import { ParticipantInput } from './components/settings/ParticipantInput';
 import { ParticipantRoster } from './components/settings/ParticipantRoster';
@@ -94,7 +95,11 @@ export function App({ roulette }: { roulette: Roulette }) {
   const standby = sharedSnapshot?.mode === 'standby';
   const sharedClient = standby ? null : roomClient;
   const [showPhotos, setShowPhotos] = useState(initialPreferences.showPhotos);
-  const broadcast = useMemo(() => (roomClient?.role === 'host' ? new BroadcastHost(roomClient) : null), [roomClient]);
+  const [notifications, setNotifications] = useState(initialPreferences.notifications);
+  const broadcast = useMemo(
+    () => (roomClient?.role === 'host' ? new BroadcastHost(roomClient, preferencesRef.current.notifications) : null),
+    [roomClient]
+  );
   useEffect(() => () => broadcast?.dispose(), [broadcast]);
   useEffect(() => {
     if (sharedConnectionStatus === 'closed') broadcast?.dispose();
@@ -1414,12 +1419,6 @@ export function App({ roulette }: { roulette: Roulette }) {
                 setMapIndex(index);
                 savePreferences({ mapTitle: map.title });
               },
-              renderScale,
-              onRenderScaleChange: (value) => {
-                writeLocalStorage(RENDER_SCALE_STORAGE_KEY, String(value));
-                roulette.setRenderScale(value);
-                setRenderScale(value);
-              },
               autoRecording,
               onAutoRecordingChange: (value) => {
                 roulette.setAutoRecording(value);
@@ -1431,13 +1430,6 @@ export function App({ roulette }: { roulette: Roulette }) {
                 roulette.setSkillsEnabled(value);
                 setUseSkills(value);
                 savePreferences({ skills: value });
-              },
-              darkMode,
-              onDarkModeChange: (value) => {
-                roulette.setTheme(value ? 'dark' : 'light');
-                document.documentElement.classList.toggle('light', !value);
-                setDarkMode(value);
-                savePreferences({ theme: value ? 'dark' : 'light' });
               },
               winnerSettings: {
                 winnerType,
@@ -1453,6 +1445,28 @@ export function App({ roulette }: { roulette: Roulette }) {
                 },
                 onRangeChange: handleRangeChange,
                 onRangeBlur: handleRangeBlur,
+              },
+            }}
+            environmentSettings={{
+              disabled: sharedControlsLocked,
+              renderScale,
+              onRenderScaleChange: (value) => {
+                writeLocalStorage(RENDER_SCALE_STORAGE_KEY, String(value));
+                roulette.setRenderScale(value);
+                setRenderScale(value);
+              },
+              notifications,
+              onNotificationsChange: (enabled) => {
+                setNotifications(enabled);
+                savePreferences({ notifications: enabled });
+                broadcast?.setNotifications(enabled);
+              },
+              darkMode,
+              onDarkModeChange: (value) => {
+                roulette.setTheme(value ? 'dark' : 'light');
+                document.documentElement.classList.toggle('light', !value);
+                setDarkMode(value);
+                savePreferences({ theme: value ? 'dark' : 'light' });
               },
             }}
             brandingSettings={{
@@ -1575,7 +1589,7 @@ export function App({ roulette }: { roulette: Roulette }) {
         />
       ) : null}
       <div className="copyright">
-        <LanguagePicker />
+        {guestMode ? <LanguagePicker /> : null}
         <span className="copyright-owner">
           &copy; 2026 <a href="https://github.com/dltkddnr04">dltkddnr04</a>
         </span>
@@ -1585,6 +1599,9 @@ export function App({ roulette }: { roulette: Roulette }) {
           <a href="https://github.com/lazygyu">LazyGyu</a>
         </span>
       </div>
+      {notifications && roomClient?.role === 'host' && broadcast ? (
+        <RoomNotifications key={roomClient.roomCode} client={roomClient} host={broadcast} />
+      ) : null}
       {toast ? <Toast key={`${toastId}-${toast}`} message={toast} /> : null}
     </div>
   );

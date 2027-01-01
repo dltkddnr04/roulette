@@ -1,7 +1,7 @@
 import { Clock3, Image as ImageIcon, QrCode, Radio, Share2 } from 'lucide-react';
 import { type FormEvent, useEffect, useState, useSyncExternalStore } from 'react';
 import type { BroadcastHost } from '../../broadcast/host';
-import { type Platform, platforms } from '../../broadcast/platforms';
+import { displayPlatforms, type Platform, platforms } from '../../broadcast/platforms';
 import { forgetPlatform, onPlatformDisconnect, platformStatus } from '../../broadcast/remembered';
 import { translate } from '../../localization';
 import { createRoomJoinUrl, type SharedRoomConnectionStatus } from '../../sharedRoomClient';
@@ -37,13 +37,13 @@ export type SharingSettingsProps = {
   onJoinRoom: (roomCode: string) => void;
 };
 
-// An account can be forgotten on a shared computer without first opening
-// a room, signing in or starting the platform's chat and donation streams.
-function SavedPlatforms({ disabled }: { disabled: boolean }) {
+// Keep only the provider names from the preflight while the room starts.
+// The host still checks the server before attempting to restore any link.
+function useSavedPlatforms(enabled: boolean) {
   const [saved, setSaved] = useState<Platform[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
   useEffect(() => {
+    if (!enabled) return;
+    setSaved([]);
     const controller = new AbortController();
     const removed = new Set<Platform>();
     onPlatformDisconnect(controller.signal, (source) => {
@@ -52,12 +52,27 @@ function SavedPlatforms({ disabled }: { disabled: boolean }) {
     });
     void platformStatus(controller.signal).then(
       ({ saved }) => {
-        if (!controller.signal.aborted) setSaved(saved.filter((source) => !removed.has(source)));
+        if (!controller.signal.aborted)
+          setSaved(displayPlatforms.filter((id) => saved.includes(id) && !removed.has(id)));
       },
       () => {}
     );
     return () => controller.abort();
-  }, []);
+  }, [enabled]);
+  return [saved, setSaved] as const;
+}
+
+function SavedPlatforms({
+  saved,
+  onChange,
+  disabled,
+}: {
+  saved: Platform[];
+  onChange: (saved: Platform[]) => void;
+  disabled: boolean;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
   if (!saved.length) return null;
   return (
     <div className="settings-sharing-actions saved-broadcast">
@@ -74,7 +89,7 @@ function SavedPlatforms({ disabled }: { disabled: boolean }) {
         onClick={async () => {
           setBusy(true);
           const results = await Promise.all(saved.map(forgetPlatform));
-          setSaved(saved.filter((_, index) => !results[index]));
+          onChange(saved.filter((_, index) => !results[index]));
           setFailed(!results.every(Boolean));
           setBusy(false);
         }}
@@ -143,6 +158,8 @@ export function SharingSettings({
   const sharing = source === 'sharing';
   const waiting = !sharing && restoredHost && hasRoomSource(snapshot?.mode, source);
   const active = !waiting && hasRoomSource(snapshot?.mode, source);
+  const [saved, setSaved] = useSavedPlatforms(!sharing && !broadcast);
+  const starting = !sharing && !active && hasRoomSource(pendingMode ?? undefined, 'broadcast');
   const toggleId = sharing ? 'chkSharedRoom' : 'chkBroadcast';
   const shareUrl = sharing && active && hostRoomCode && snapshot?.joinsOpen ? createRoomJoinUrl(hostRoomCode) : null;
   const unavailable = !!hostRoomCode && (!snapshot || connectionStatus !== 'connected');
@@ -185,10 +202,21 @@ export function SharingSettings({
           className="settings-sharing-enabled"
         />
       </SettingsRow>
-      {creating ? (
-        <p className="settings-sharing-help">
-          {translate(pendingMode === 'broadcast' ? 'Starting broadcast mode…' : 'Creating room…')}
-        </p>
+      {!sharing && (starting || (active && (!unavailable || connectionStatus === 'reconnecting'))) ? (
+        <div className="settings-sharing-status">
+          <BroadcastSettings
+            host={broadcast}
+            snapshot={snapshot}
+            saved={saved}
+            starting={starting || unavailable}
+            locked={locked}
+            open={integrationsOpen}
+            onOpenChange={setIntegrationsOpen}
+          />
+        </div>
+      ) : null}
+      {starting ? null : creating ? (
+        <p className="settings-sharing-help">{translate('Creating room…')}</p>
       ) : unavailable ? (
         <div className="settings-sharing-actions">
           <span>{connectionLabel(connectionStatus)}</span>
@@ -197,18 +225,9 @@ export function SharingSettings({
           </button>
         </div>
       ) : active && snapshot ? (
-        <div className="settings-sharing-status">
+        <div className={sharing ? 'settings-sharing-status' : undefined}>
           {!sharing && broadcast ? (
-            <>
-              <BroadcastSettings
-                host={broadcast}
-                snapshot={snapshot}
-                locked={locked}
-                open={integrationsOpen}
-                onOpenChange={setIntegrationsOpen}
-              />
-              <BroadcastReset snapshot={snapshot} locked={locked} onRosterAction={onRosterAction} />
-            </>
+            <BroadcastReset snapshot={snapshot} locked={locked} onRosterAction={onRosterAction} />
           ) : null}
           {snapshot.mode === 'both' ? (
             <p className="settings-sharing-help">
@@ -293,7 +312,9 @@ export function SharingSettings({
               </button>
             </div>
           ) : null}
-          {!sharing && !broadcast ? <SavedPlatforms disabled={disabled || creating} /> : null}
+          {!sharing && !broadcast ? (
+            <SavedPlatforms saved={saved} onChange={setSaved} disabled={disabled || creating} />
+          ) : null}
           {!sharing && broadcast ? (
             <PausedBroadcast
               host={broadcast}

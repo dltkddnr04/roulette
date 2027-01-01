@@ -9,6 +9,8 @@ export type BroadcastError = 'auth' | 'network' | 'permission' | 'unavailable' |
 // pause either entry source without changing those grants or opening a socket.
 export type StreamSettings = EntryRules & {
   commands: string;
+  /** Opt in to private, transient activity notices for this host only. */
+  notifications?: boolean;
   participation?: Pick<EntryRules, 'chat' | 'donation'>;
 };
 type Link = { source: Platform; id: string };
@@ -20,7 +22,11 @@ export type StreamControl = Link & {
     | { action: 'stop' }
   );
 export type StreamStatus = BroadcastError | 'connecting' | 'live' | 'retrying' | 'unconfigured' | 'limited';
+export type StreamActivity =
+  | { kind: 'join'; source: Platform; displayName: string }
+  | { kind: 'donation'; source: Platform; displayName: string; amount: number; marbles: number };
 export type StreamNotice =
+  | { type: 'broadcast.activity'; items: readonly StreamActivity[] }
   | (Link & { type: 'broadcast.status'; status: StreamStatus })
   | { type: 'broadcast.warning'; limited: number; failed: boolean };
 
@@ -44,7 +50,7 @@ const statuses: readonly StreamStatus[] = [
 
 export function parseSettings(source: Platform, input: unknown): StreamSettings | null {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
-  const { chat, donation, multiply, step, wonPerUnit, cap, commands, participation } = input as Fields;
+  const { chat, donation, multiply, step, wonPerUnit, cap, commands, participation, notifications } = input as Fields;
   if (
     typeof chat !== 'boolean' ||
     (chat && !platforms[source].chat) ||
@@ -61,12 +67,22 @@ export function parseSettings(source: Platform, input: unknown): StreamSettings 
     !Number.isSafeInteger(cap) ||
     cap < 1 ||
     cap > 1000 ||
+    (notifications !== undefined && typeof notifications !== 'boolean') ||
     typeof commands !== 'string' ||
     commands.length > 120 ||
     /\p{Cc}/u.test(commands)
   )
     return null;
-  const settings = { chat, donation, multiply, step, cap, commands, ...(wonPerUnit !== undefined && { wonPerUnit }) };
+  const settings = {
+    chat,
+    donation,
+    multiply,
+    step,
+    cap,
+    commands,
+    ...(wonPerUnit !== undefined && { wonPerUnit }),
+    ...(notifications !== undefined && { notifications }),
+  };
   if (participation === undefined) return settings;
   if (!participation || typeof participation !== 'object' || Array.isArray(participation)) return null;
   const { chat: useChat, donation: useDonation } = participation as Fields;

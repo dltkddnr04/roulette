@@ -1,9 +1,21 @@
 const { test, expect } = require('@playwright/test');
 
+async function environmentSettings(page) {
+  const toggle = page.locator('.btn-toggle-settings');
+  await expect(page.locator('#in_names')).toBeVisible();
+  if ((await toggle.isVisible()) && (await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+  await expect(page.locator('.copyright select')).toHaveCount(0);
+  await page.locator('#settings-tabs-tab-environment').click();
+  const picker = page.locator('.settings-environment #sltLanguage');
+  await expect(picker).toBeVisible();
+  return picker;
+}
+
 test('language selection preserves participant input and survives reload', async ({ page }) => {
   await page.goto('/');
-  const picker = page.locator('.language-picker select');
-  await expect(picker).toBeVisible();
+  const picker = await environmentSettings(page);
+  await expect(picker).toHaveAccessibleName('언어');
+  await expect(picker.locator('option')).toHaveCount(4);
   const names = page.locator('#in_names');
   await names.fill('Alpha,Beta');
   await picker.selectOption('ja');
@@ -11,6 +23,7 @@ test('language selection preserves participant input and survives reload', async
   await expect(names).toHaveValue('Alpha,Beta');
   await expect(page.getByRole('button', { name: '開始', exact: true })).toBeVisible();
   await page.reload();
+  await environmentSettings(page);
   await expect(page.locator('html')).toHaveAttribute('lang', 'ja');
   await expect(picker).toHaveValue('ja');
   await picker.selectOption('ko');
@@ -25,7 +38,8 @@ test('only a fresh example roster uses the preferred language', async ({ page })
   await page.goto('/');
   const names = page.locator('#in_names');
   await expect(names).toHaveValue('スイカ*2,キウイ*2,みかん*2');
-  await page.locator('.language-picker select').selectOption('en');
+  const picker = await environmentSettings(page);
+  await picker.selectOption('en');
   await expect(names).toHaveValue('スイカ*2,キウイ*2,みかん*2');
   await page.evaluate(() => localStorage.setItem('mbr_names', 'A*3,B'));
   await page.reload();
@@ -44,7 +58,11 @@ test('join page language changes preserve form values', async ({ page }) => {
   await expect(page.locator('#participant-display-name')).toHaveValue('Alice');
 });
 
-test('an active race keeps running and displays its winner in the selected language', async ({ page }) => {
+test('an active race follows language changes in preferences in another tab', async ({ page, context }) => {
+  const settings = await context.newPage();
+  await settings.goto('/');
+  const picker = await environmentSettings(settings);
+  await page.bringToFront();
   await page.goto('/');
   await page.waitForFunction(() => window.roulette?.isReady);
   const seed = await page.evaluate(() => {
@@ -59,11 +77,12 @@ test('an active race keeps running and displays its winner in the selected langu
   });
   await page.locator('#btnStart').click();
   await page.waitForFunction(() => window.roulette.roundState === 'running');
-  await page.locator('.language-picker select').selectOption('ja');
+  await picker.selectOption('ja');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'ja');
   expect(await page.evaluate(() => window.roulette.getSeed())).toBe(seed);
   await page.evaluate(() => window.roulette.setSpeed(8));
   await page.waitForFunction(() => window.winnerLabels.includes('当選者'));
-  await page.locator('.language-picker select').selectOption('en');
+  await picker.selectOption('en');
   await page.waitForFunction(() => window.winnerLabels.at(-1) === 'Winner');
   expect(await page.evaluate(() => window.roulette.roundState)).toBe('finished');
 });

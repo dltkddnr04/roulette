@@ -29,6 +29,7 @@ export type SharedRoomConnectionStatus = 'idle' | 'connecting' | 'connected' | '
 export type SharedRoomClientEvent =
   | (Extract<RoomServerMessage, { type: 'room.avatars' }> & { nextPage?: () => void })
   | StreamNotice
+  | Readonly<{ type: 'qr.join'; displayName: string }>
   | Readonly<{ type: 'broadcast.sync'; ids: readonly string[] }>
   | Readonly<{ type: 'snapshot'; snapshot: RoomSnapshot }>
   | Readonly<{ type: 'joined'; participantId: string; snapshot: RoomSnapshot }>
@@ -683,6 +684,13 @@ export class SharedRoomClient extends EventTarget {
         }
         if (next === this.snapshot) return;
         this.snapshot = next;
+        // QR members in an accepted delta are always new. Full snapshots
+        // (refresh, resync, or a returning guest) must not replay joins.
+        if (this.role === 'host') {
+          for (const member of message.members) {
+            if (!member.source) this.emit({ type: 'qr.join', displayName: member.displayName });
+          }
+        }
         // Keep the authoritative view current for Start, but rebuild the
         // pre-race physics world at most once per burst of QR admissions.
         if (this.rosterTimer === null) {
@@ -739,6 +747,7 @@ export class SharedRoomClient extends EventTarget {
         resolve();
         break;
       }
+      case 'broadcast.activity':
       case 'broadcast.status':
       case 'broadcast.warning':
         if (this.role === 'host') this.emit(message);

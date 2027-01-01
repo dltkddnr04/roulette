@@ -22,10 +22,13 @@ test('general settings and requested winner range survive reload and roster chan
   await page.locator('#in_rangeEnd').fill('5');
   await page.locator('#in_rangeEnd').blur();
   await page.locator('#sltMap').selectOption('1');
-  await page.locator('#sltRenderScale').selectOption('1');
   await page.locator('#chkAutoRecording').check();
   await page.locator('#chkSkill').uncheck();
+  await page.locator('#settings-tabs-tab-environment').click();
+  await page.locator('#sltRenderScale').selectOption('1');
   await page.locator('#chkDarkMode').uncheck();
+  await expect(page.locator('#chkNotifications')).toBeChecked();
+  await page.locator('#chkNotifications').uncheck();
   await setNames(page, 'A,B');
   await page.reload();
   await openSettings(page);
@@ -33,10 +36,12 @@ test('general settings and requested winner range survive reload and roster chan
   await expect(page.locator('#in_rangeStart')).toHaveValue('3');
   await expect(page.locator('#in_rangeEnd')).toHaveValue('5');
   await expect(page.locator('#sltMap')).toHaveValue('1');
-  await expect(page.locator('#sltRenderScale')).toHaveValue('1');
   await expect(page.locator('#chkAutoRecording')).toBeChecked();
   await expect(page.locator('#chkSkill')).not.toBeChecked();
+  await page.locator('#settings-tabs-tab-environment').click();
+  await expect(page.locator('#sltRenderScale')).toHaveValue('1');
   await expect(page.locator('#chkDarkMode')).not.toBeChecked();
+  await expect(page.locator('#chkNotifications')).not.toBeChecked();
   await expect(page.locator('html')).toHaveClass(/light/);
   await expect.poll(() => page.evaluate(() => window.roulette.getWinnerRange())).toEqual({ start: 1, end: 1 });
   await expect.poll(() => page.evaluate(() => window.roulette.getCurrentMap().index)).toBe(1);

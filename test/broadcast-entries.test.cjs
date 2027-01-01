@@ -154,6 +154,36 @@ test('same account retains its name and has separate chat and donation limits ac
   assert.notEqual(state.participants[0].displayName, state.participants[1].displayName);
 });
 
+test('a donation followed by a chat command from the same viewer has only one first-join card', async (t) => {
+  const state = { participants: [], nextParticipantOrder: 0, donationIds: [], chatIds: [] };
+  const notices = [];
+  const room = {
+    status: 'connected',
+    roomCode: 'ABC',
+    currentSnapshot: { status: 'open', roundEntryPolicy: 'next' },
+    async submitEntries(entries, _admitted, awarded) {
+      assert.doesNotMatch(JSON.stringify(entries), /"amount"|private-account/);
+      return admitEntries(state, entries, 1, () => String(state.participants.length), awarded);
+    },
+  };
+  const queue = new EntryQueue(
+    room,
+    () => {},
+    (items) => notices.push(...items)
+  );
+  t.after(() => queue.close());
+  const options = { ...rules, notifications: true };
+  for (const event of [gift, chat, gift]) queue.receive('chzzk', event, options, commands);
+  await queue.flush();
+  assert.deepEqual(roomRoster(state.participants), ['Guest*5']);
+  assert.deepEqual(notices, [{ kind: 'donation', source: 'chzzk', displayName: 'Guest', amount: 4300, marbles: 4 }]);
+  queue.receive('chzzk', { ...gift, eventId: 'later' }, options, commands);
+  await queue.flush();
+  assert.equal(notices.length, 2);
+  assert.deepEqual(notices[1], notices[0]);
+  assert.doesNotMatch(JSON.stringify(state), /"amount"|private-account/);
+});
+
 function fixture(t, respond) {
   const reports = [];
   const batches = [];

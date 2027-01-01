@@ -432,3 +432,78 @@ test('saved login requires the active host, provider cookie and explicit restore
   assert.doesNotMatch(frames, providerSecret);
   assert.ok(!frames.includes(proof));
 });
+
+test(
+  'opted-in activity is host-only and reports each donation with its actual grant',
+  { timeout: 30000 },
+  async (t) => {
+    const { connect, authorize, mock } = await setup(t);
+    const host = await connect();
+    const guest = await connect(null);
+    const twitchId = linkId();
+    const twitch = start('twitch', twitchId, { ticket: await authorize('twitch', twitchId) });
+    twitch.settings.notifications = true;
+    host.send(twitch);
+    await host.wait('live', 'twitch');
+
+    const toonation = start('toonation', linkId(), { overlay: events.overlay });
+    toonation.settings.cap = 5;
+    toonation.settings.notifications = true;
+    host.send(toonation);
+    await host.wait('live', 'toonation');
+
+    const activity = () => host.messages.filter((m) => m.type === 'broadcast.activity').flatMap((m) => m.items);
+    await mock('twitch', [events.twitch[0]]);
+    await until(() => activity().length >= 1, 'chat activity');
+    assert.deepEqual(activity(), [{ kind: 'join', source: 'twitch', displayName: 'June' }]);
+
+    const first = events.gift('gift-1', 'Moon', 4200);
+    await mock('toonation', [
+      first,
+      first,
+      events.gift('gift-2', 'Moon', 2200),
+      events.gift('gift-3', 'Moon', 1000),
+      events.gift('gift-4', 'Moon', 200),
+    ]);
+    await until(() => activity().length >= 5, 'individual donation activity');
+    assert.deepEqual(activity(), [
+      { kind: 'join', source: 'twitch', displayName: 'June' },
+      { kind: 'donation', source: 'toonation', displayName: 'Moon', amount: 4200, marbles: 4 },
+      { kind: 'donation', source: 'toonation', displayName: 'Moon', amount: 2200, marbles: 1 },
+      { kind: 'donation', source: 'toonation', displayName: 'Moon', amount: 1000, marbles: 0 },
+      { kind: 'donation', source: 'toonation', displayName: 'Moon', amount: 200, marbles: 0 },
+    ]);
+    await until(
+      () => guest.messages.some((m) => m.type === 'roster.update' && m.people === 3 && m.marbles === 7),
+      'public roster after gifts'
+    );
+
+    const small = events.gift('gift-small', 'Small', 500);
+    await mock('toonation', [small, small]);
+    await until(() => activity().length >= 6, 'below-threshold donation without a roster change');
+    assert.deepEqual(activity().slice(5), [
+      { kind: 'donation', source: 'toonation', displayName: 'Small', amount: 500, marbles: 0 },
+    ]);
+    const before = activity().length;
+    host.send({
+      type: 'host.broadcast',
+      source: 'toonation',
+      id: toonation.id,
+      action: 'configure',
+      settings: { ...toonation.settings, notifications: false },
+    });
+    // Wait for the configure frame to be processed before delivering the next gift.
+    host.send({ type: 'ping', id: 'configured', clientSentAt: Date.now() });
+    await until(() => host.messages.some((m) => m.type === 'pong' && m.id === 'configured'), 'configuration barrier');
+    await mock('toonation', [events.gift('gift-5', 'Quiet', 1000)]);
+    await until(
+      () => guest.messages.some((m) => m.type === 'roster.update' && m.people === 4 && m.marbles === 8),
+      'roster update with activity disabled'
+    );
+    await delay(350);
+    assert.equal(activity().length, before);
+    assert.ok(!guest.messages.some((m) => m.type === 'broadcast.activity'));
+    assert.doesNotMatch(JSON.stringify(guest.messages), providerSecret);
+    assert.doesNotMatch(JSON.stringify(host.messages.filter((m) => m.type !== 'broadcast.activity')), providerSecret);
+  }
+);

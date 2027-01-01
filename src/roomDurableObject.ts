@@ -2,7 +2,7 @@ import { validLinkId } from './broadcast/control';
 import { isPlatform } from './broadcast/platforms';
 import type { BroadcastBindings } from './broadcast/server/authorization';
 import { admitEntries, type StoredMember } from './broadcast/server/enrollment';
-import type { BroadcastEntry, EntryTarget } from './broadcast/server/entries';
+import type { BroadcastEntry, EntryAward, EntryTarget } from './broadcast/server/entries';
 import { reply } from './broadcast/server/http';
 import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
@@ -1379,7 +1379,7 @@ export class RoomDurableObject {
         get status() {
           return room.streams?.tab === tab ? 'connected' : 'closed';
         },
-        submitEntries: (entries, admitted) => this.applyStreamEntries(entries, admitted),
+        submitEntries: (entries, admitted, awarded) => this.applyStreamEntries(entries, admitted, awarded),
         saveProfile: (participantId, image) => {
           const targets = this.profileTargets;
           if (this.streams?.tab !== tab || !targets || targets.expiresAt <= Date.now()) return;
@@ -1410,7 +1410,8 @@ export class RoomDurableObject {
   // arbitrary payment count or raw platform message crosses the wire.
   private async applyStreamEntries(
     entries: readonly BroadcastEntry[],
-    admitted?: (index: number, participantId: string) => void
+    admitted?: (index: number, participantId: string) => void,
+    awarded?: EntryAward
   ) {
     const state = this.readState();
     const now = Date.now();
@@ -1423,7 +1424,17 @@ export class RoomDurableObject {
     )
       return { added: 0, skipped: entries.length, limited: 0 };
     const previous = state.participants.slice();
-    const result = admitEntries(state, entries, now, () => generateToken(18));
+    let hasReceipt = false;
+    const result = admitEntries(
+      state,
+      entries,
+      now,
+      () => generateToken(18),
+      (index, name, marbles) => {
+        hasReceipt = true;
+        awarded?.(index, name, marbles);
+      }
+    );
     if (result.added) {
       this.saveRoster(state, now);
       this.broadcastRoster(
@@ -1439,6 +1450,9 @@ export class RoomDurableObject {
         }
       }
       await this.scheduleAlarm(state);
+    } else if (hasReceipt) {
+      // A zero grant only updates the bounded receipt history.
+      this.writeState(state);
     }
     return result;
   }

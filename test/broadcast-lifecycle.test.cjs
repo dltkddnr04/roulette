@@ -78,6 +78,54 @@ test('the client reconciles acknowledged links on clock sync without replaying o
   assert.equal(status(), 'network');
 });
 
+test('an interrupted status check finishes after reconnection only for a pending switch-on', async (t) => {
+  const { host, room, emit, change } = client(t);
+  const lookup = t.mock.method(globalThis, 'fetch', async () => Response.json({ available: ['toonation'], saved: [] }));
+  room.currentSnapshot = { mode: 'broadcast' };
+  const activation = host.activate();
+  change('reconnecting');
+  await activation;
+  assert.equal(host.snapshot().activation, 'waiting');
+  change('connected');
+  await new Promise(setImmediate);
+  assert.equal(host.snapshot().activation, 'ready');
+  assert.equal(host.snapshot().setup, true);
+  assert.equal(lookup.mock.callCount(), 2);
+  const another = host.activate();
+  change('reconnecting');
+  await another;
+  room.currentSnapshot = { mode: 'standby' };
+  change('connected');
+  emit({ type: 'snapshot', snapshot: room.currentSnapshot });
+  await new Promise(setImmediate);
+  assert.equal(host.snapshot().activation, 'idle');
+  assert.equal(host.snapshot().setup, false);
+  assert.equal(lookup.mock.callCount(), 3);
+});
+
+test('a paused link takes the latest notification setting without another login', async (t) => {
+  const { host, room, frames, emit } = client(t);
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ available: ['toonation'], saved: [] }));
+  room.currentSnapshot = { mode: 'broadcast' };
+  host.connect('toonation', overlay);
+  const { id, settings } = frames[0];
+  assert.equal(settings.notifications, true);
+  emit({ type: 'broadcast.status', id, source: 'toonation', status: 'live' });
+  room.currentSnapshot = { mode: 'standby' };
+  emit({ type: 'snapshot', snapshot: room.currentSnapshot });
+  host.setNotifications(false);
+  assert.equal(frames.length, 1);
+  room.currentSnapshot = { mode: 'broadcast' };
+  await host.activate();
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].id, id);
+  assert.equal(frames[1].action, 'configure');
+  assert.deepEqual(frames[1].settings, { ...settings, notifications: false });
+  assert.equal(frames[1].overlay, undefined);
+  host.setNotifications(true);
+  assert.deepEqual(frames.at(-1).settings, settings);
+});
+
 test('pausing entries does not change the subscription or lose the preferred rules on resume', (t) => {
   const { frames, host, emit, change, status } = client(t);
   host.connect('toonation', overlay);
@@ -167,6 +215,8 @@ test('host controls are bounded and strip unused fields, and status sync contain
     { participation: { chat: true, donation: true } },
     { participation: { chat: false } },
     { participation: { chat: false, donation: 'true' } },
+    { notifications: 'true' },
+    { notifications: null },
     { participation: null },
     { step: 0 },
     { cap: 1001 },
@@ -193,6 +243,28 @@ test('host controls are bounded and strip unused fields, and status sync contain
     parseRoomServerMessage({ type: 'broadcast.status', source: 'twitch', id: tab, status: 'provider error raw' }),
     null
   );
+});
+
+test('host activity accepts bounded, normalized notices and cannot be submitted by a viewer', () => {
+  const join = { kind: 'join', source: 'chzzk', displayName: 'A' };
+  const donation = { kind: 'donation', source: 'twitch', displayName: 'B', amount: 50, marbles: 0 };
+  const valid = { type: 'broadcast.activity', items: [join, donation] };
+  assert.deepEqual(parseRoomServerMessage(valid), valid);
+  assert.equal(parseRoomClientMessage(valid), null);
+  for (const items of [
+    [],
+    Array(65).fill(join),
+    [null],
+    [{ ...join, displayName: '' }],
+    [{ ...join, source: 'unknown' }],
+    [{ ...join, kind: 'unknown' }],
+    [{ ...donation, amount: 0 }],
+    [{ ...donation, amount: Number.MAX_SAFE_INTEGER + 1 }],
+    [{ ...donation, marbles: -1 }],
+    [{ ...donation, marbles: 1.5 }],
+    [{ ...donation, marbles: 1001 }],
+  ])
+    assert.equal(parseRoomServerMessage({ ...valid, items }), null);
 });
 
 function server(t) {

@@ -5,7 +5,14 @@
  * is safe to bundle in both a browser and a Cloudflare Worker.
  */
 
-import { parseControl, parseNotice, type StreamControl, type StreamNotice, validLinkId } from './broadcast/control';
+import {
+  parseControl,
+  parseNotice,
+  type StreamActivity,
+  type StreamControl,
+  type StreamNotice,
+  validLinkId,
+} from './broadcast/control';
 import { isPlatform, MAX_ENTRY_BATCH, type Platform, platformIds } from './broadcast/platforms';
 import { AVATAR_PAGE_SIZE, isQrAvatar, isRoomAvatar, type RoomAvatar } from './roomAvatar';
 import { isSimulationRuleset, type SimulationRuleset } from './simulationRules';
@@ -895,6 +902,26 @@ export function parseRoomClientMessage(value: unknown): RoomClientMessage | null
 export function parseRoomServerMessage(value: unknown): RoomServerMessage | null {
   if (!isRecord(value) || typeof value.type !== 'string') return null;
   if (value.type === 'broadcast.status' || value.type === 'broadcast.warning') return parseNotice(value);
+  if (value.type === 'broadcast.activity') {
+    if (!Array.isArray(value.items) || !value.items.length || value.items.length > MAX_ENTRY_BATCH) return null;
+    const items: StreamActivity[] = [];
+    for (const item of value.items) {
+      if (!isRecord(item) || !isPlatform(item.source) || !isValidRoomDisplayName(item.displayName)) return null;
+      const { kind, source, displayName, amount, marbles } = item;
+      if (kind === 'join') items.push({ kind, source, displayName });
+      else if (
+        kind === 'donation' &&
+        isSafeInteger(amount) &&
+        amount > 0 &&
+        isSafeInteger(marbles) &&
+        marbles >= 0 &&
+        marbles <= SHARED_ROOM_MAX_PARTICIPANTS
+      )
+        items.push({ kind, source, displayName, amount, marbles });
+      else return null;
+    }
+    return { type: 'broadcast.activity', items };
+  }
   if (value.type === 'room.avatars') {
     if (
       !Array.isArray(value.images) ||

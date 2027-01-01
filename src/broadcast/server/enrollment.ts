@@ -5,7 +5,7 @@ import {
   SHARED_ROOM_MAX_PARTICIPANTS,
 } from '../../sharedRoomProtocol';
 import { isPlatform, type Platform, platforms } from '../platforms';
-import type { BroadcastEntry } from './entries';
+import type { BroadcastEntry, EntryAward } from './entries';
 
 // A retired source is valid only for saved rooms. Never use it to authorize an entry.
 export type StoredMember = Omit<RoomParticipant, 'source'> &
@@ -35,7 +35,13 @@ function distinctName(entry: BroadcastEntry, taken: Set<string>): string {
 }
 
 /** Mutates only the current roster. A scheduled replay owns an independent copy. */
-export function admitEntries(state: Enrollment, entries: readonly BroadcastEntry[], now: number, makeId: () => string) {
+export function admitEntries(
+  state: Enrollment,
+  entries: readonly BroadcastEntry[],
+  now: number,
+  makeId: () => string,
+  awarded?: EntryAward
+) {
   const byAccount = new Map<string, number>();
   const taken = new Set<string>();
   const receipts = new Set(state.donationIds);
@@ -48,7 +54,7 @@ export function admitEntries(state: Enrollment, entries: readonly BroadcastEntry
   let added = 0;
   let skipped = 0;
   let limited = 0;
-  for (const entry of entries) {
+  for (const [entryIndex, entry] of entries.entries()) {
     if (!isPlatform(entry.source)) {
       skipped++;
       continue;
@@ -67,7 +73,16 @@ export function admitEntries(state: Enrollment, entries: readonly BroadcastEntry
     const earned = viewer?.donationCredit ?? (viewer?.marbles ?? 0) - (viewer?.chatJoined ? 1 : 0);
     const grant = Math.min(available, chat ? 1 : Math.max(0, Math.min(entry.count, entry.cap - earned)));
     if (grant < entry.count) limited++;
-    if (grant === 0) continue;
+    // Remember a valid donation even when the allocation rounds down to zero
+    // or a cap is full. A duplicate must not trigger another notice or payout.
+    if (!chat) {
+      receipts.add(entry.eventId);
+      state.donationIds.push(entry.eventId);
+    }
+    if (grant === 0) {
+      if (!chat) awarded?.(entryIndex, viewer?.displayName ?? entry.displayName, 0);
+      continue;
+    }
     if (viewer && index !== undefined) {
       state.participants[index] = {
         ...viewer,
@@ -93,9 +108,11 @@ export function admitEntries(state: Enrollment, entries: readonly BroadcastEntry
     if (chat) {
       chats.add(entry.eventId);
       state.chatIds.push(entry.eventId);
-    } else {
-      receipts.add(entry.eventId);
-      state.donationIds.push(entry.eventId);
+    }
+    // Each accepted gift produces one card, even if it also created the viewer.
+    if (!chat || !viewer) {
+      const name = viewer?.displayName ?? state.participants[state.participants.length - 1].displayName;
+      awarded?.(entryIndex, name, grant);
     }
     available -= grant;
     added += grant;

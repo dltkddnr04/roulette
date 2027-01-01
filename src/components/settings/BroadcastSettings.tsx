@@ -2,7 +2,13 @@ import { Coins, Heart, MessageCircle, Radio, X } from 'lucide-react';
 import { type ReactNode, useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import type { BroadcastHost } from '../../broadcast/host';
-import { type DonationUnit, donationUnits, type Platform, platformIds, platforms } from '../../broadcast/platforms';
+import {
+  type DonationUnit,
+  displayPlatforms,
+  donationUnits,
+  type Platform,
+  platforms,
+} from '../../broadcast/platforms';
 import { parseCommands, validWonRate } from '../../broadcast/rules';
 import { active, type SessionStatus } from '../../broadcast/session';
 import { translate as t } from '../../localization';
@@ -13,7 +19,7 @@ import { SettingsRow } from './SettingsRow';
 import { SettingsTabs } from './SettingsTabs';
 import { SettingsToggle } from './SettingsToggle';
 
-const badges = platformIds.map((id) => ({ id, style: broadcastBadge(platforms[id].badgeColor) }));
+const badges = displayPlatforms.map((id) => ({ id, style: broadcastBadge(platforms[id].badgeColor) }));
 
 const labels: Record<SessionStatus, string> = {
   idle: 'Disconnected',
@@ -34,28 +40,54 @@ const labels: Record<SessionStatus, string> = {
   cancelled: 'Disconnected',
 };
 
-type Props = {
+type ConnectedProps = {
   host: BroadcastHost;
-  snapshot: RoomSnapshot;
+  state: ReturnType<BroadcastHost['snapshot']>;
+};
+
+// The launch button stays mounted from the moment the switch is turned on,
+// including while a new room is being created and has no host yet.
+const noHost = { subscribe: () => () => {}, snapshot: () => null };
+
+type BroadcastSettingsProps = {
+  host: BroadcastHost | null;
+  snapshot: RoomSnapshot | null;
+  starting: boolean;
+  saved: readonly Platform[];
   locked: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 };
 
-export function BroadcastSettings({ host, snapshot, locked, open: manual, onOpenChange }: Props) {
-  const state = useSyncExternalStore(host.subscribe, host.snapshot);
-  const open = manual || state.setup;
-  const [selected, select] = useState<string>('twitch');
+export function BroadcastSettings({
+  host,
+  snapshot,
+  starting,
+  saved,
+  locked,
+  open: manual,
+  onOpenChange,
+}: BroadcastSettingsProps) {
+  const store = host ?? noHost;
+  const state = useSyncExternalStore(store.subscribe, store.snapshot);
+  const open = !starting && (manual || state?.setup);
+  const restoring = starting || state?.activation !== 'ready';
+  const [selected, select] = useState<string>(displayPlatforms[0]);
   const [confirmClear, setConfirmClear] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
-  const livePlatforms = badges.filter(({ id }) => state.connections[id].status === 'live');
-  const hasViewers = snapshot.participants.some((member) => member.source);
+  const visible = badges.filter(({ id }) => {
+    const connection = state?.connections[id];
+    if (connection?.forgetting) return false;
+    if (connection && ['live', 'connecting', 'retrying'].includes(connection.status)) return true;
+    return restoring && (connection?.saved ?? saved.includes(id)) && (state?.available?.includes(id) ?? true);
+  });
+  const hasViewers = snapshot?.participants.some((member) => member.source);
   const onTabChange = useCallback((next: string) => {
     select(next);
     setConfirmClear(false);
   }, []);
   useEffect(() => {
-    if (!open) return;
+    if (!open || !host) return;
     dialog.current?.showModal();
     void host.checkAvailable();
   }, [host, open]);
@@ -65,22 +97,34 @@ export function BroadcastSettings({ host, snapshot, locked, open: manual, onOpen
       <button
         type="button"
         className="broadcast-open"
-        disabled={state.restoring}
+        disabled={restoring}
         onClick={() => onOpenChange(true)}
         aria-haspopup="dialog"
       >
         <Radio size={16} aria-hidden="true" />
-        {t(state.restoring ? 'Reconnecting…' : 'Stream integrations')}
-        {livePlatforms.map(({ id, style }) => (
-          <span className="broadcast-platform" key={id} style={style}>
-            {t(platforms[id].label)}
-          </span>
-        ))}
+        {t(
+          restoring && !visible.length ? (host ? 'Reconnecting…' : 'Starting broadcast mode…') : 'Stream integrations'
+        )}
+        {visible.map(({ id, style }) => {
+          const status = state?.connections[id].status;
+          const pending = starting || status !== 'live';
+          return (
+            <span
+              className="broadcast-platform"
+              key={id}
+              style={style}
+              aria-busy={pending}
+              title={t(pending ? (status === 'retrying' ? 'Reconnecting…' : 'Connecting…') : 'Connected')}
+            >
+              {t(platforms[id].label)}
+            </span>
+          );
+        })}
       </button>
-      {state.limited > 0 && !open ? (
+      {state && state.limited > 0 && !open ? (
         <output className="settings-sharing-help">{t('Check missed or capped entries.')}</output>
       ) : null}
-      {open
+      {open && host && snapshot && state
         ? createPortal(
             <dialog
               className="broadcast settings-dialog"
@@ -114,7 +158,7 @@ export function BroadcastSettings({ host, snapshot, locked, open: manual, onOpen
                   listClassName="broadcast-sources"
                   defaultTabId={selected}
                   onTabChange={onTabChange}
-                  tabs={platformIds.map((id) => ({
+                  tabs={displayPlatforms.map((id) => ({
                     id,
                     data: { 'data-provider': id },
                     label: (
@@ -167,15 +211,7 @@ export function BroadcastSettings({ host, snapshot, locked, open: manual, onOpen
   );
 }
 
-function ProviderSettings({
-  id,
-  host,
-  state,
-  locked,
-}: Pick<Props, 'host' | 'locked'> & {
-  id: Platform;
-  state: ReturnType<BroadcastHost['snapshot']>;
-}) {
+function ProviderSettings({ id, host, state, locked }: ConnectedProps & { id: Platform; locked: boolean }) {
   const overlay = useRef<HTMLInputElement>(null);
   const platform = platforms[id];
   const { status, saving, saved, forgetting, storageError } = state.connections[id];
@@ -275,14 +311,10 @@ function ProviderSettings({
   );
 }
 
-function EntrySettings({
-  host,
-  state,
-  snapshot,
-}: Pick<Props, 'host' | 'snapshot'> & { state: ReturnType<BroadcastHost['snapshot']> }) {
+function EntrySettings({ host, state, snapshot }: ConnectedProps & { snapshot: RoomSnapshot }) {
   const { rules } = state;
   const [showRates, setShowRates] = useState(false);
-  const live = platformIds.filter((id) => state.connections[id].status === 'live');
+  const live = displayPlatforms.filter((id) => state.connections[id].status === 'live');
   const canChat = live.some((id) => platforms[id].chat);
   const canDonate = live.some((id) => platforms[id].donation);
   const chatEnabled = canChat && rules.chat;

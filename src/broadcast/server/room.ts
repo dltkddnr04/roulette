@@ -67,17 +67,25 @@ export class RoomStreams {
     private readonly room: EntryTarget,
     private readonly notify: (notice: StreamNotice) => void
   ) {
-    this.queue = new EntryQueue(room, (limited, failed) => {
-      if (this.retired) return;
-      this.limited += limited;
-      this.failed ||= failed;
-      // If a burst fills the queue, bound warning traffic as well as writes.
-      if (this.warning === undefined)
-        this.warning = setTimeout(() => {
-          notify({ type: 'broadcast.warning', limited: this.limited, failed: this.failed });
-          this.resetWarning();
-        }, 200);
-    });
+    this.queue = new EntryQueue(
+      room,
+      (limited, failed) => {
+        if (this.retired) return;
+        this.limited += limited;
+        this.failed ||= failed;
+        // If a burst fills the queue, bound warning traffic as well as writes.
+        if (this.warning === undefined)
+          this.warning = setTimeout(() => {
+            notify({ type: 'broadcast.warning', limited: this.limited, failed: this.failed });
+            this.resetWarning();
+          }, 200);
+      },
+      (items) => {
+        if (this.retired || this.paused) return;
+        const visible = items.filter((item) => this.links.get(item.source)?.settings.notifications);
+        if (visible.length) this.notify({ type: 'broadcast.activity', items: visible });
+      }
+    );
   }
 
   private resetWarning() {

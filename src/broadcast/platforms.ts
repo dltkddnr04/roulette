@@ -34,10 +34,15 @@ export const platforms = {
 export type Platform = keyof typeof platforms;
 export const platformIds = Object.keys(platforms) as Platform[];
 
+// The settings order is independent of the API and connection order.
+const firstPlatform: Platform = 'chzzk';
+export const displayPlatforms: Platform[] = [firstPlatform, ...platformIds.filter((id) => id !== firstPlatform)];
+
 export type DonationUnit = (typeof platforms)[Platform]['unit'];
-export const donationUnits = platformIds.filter(
+export const donationUnits = displayPlatforms.filter(
   (id, index) =>
-    platforms[id].donation && platformIds.findIndex((other) => platforms[other].unit === platforms[id].unit) === index
+    platforms[id].donation &&
+    displayPlatforms.findIndex((other) => platforms[other].unit === platforms[id].unit) === index
 );
 
 export function isPlatform(value: unknown): value is Platform {

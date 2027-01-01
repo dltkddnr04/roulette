@@ -19,7 +19,7 @@ interface HostState {
   connections: Record<Platform, Connection>;
   rules: BroadcastPreferences;
   setup: boolean;
-  restoring: boolean;
+  activation: 'idle' | 'checking' | 'waiting' | 'ready';
   limited: number;
   failed: boolean;
 }
@@ -29,7 +29,7 @@ function initial(): HostState {
   for (const id of platformIds) connections[id] = { status: 'idle' };
   return {
     setup: false,
-    restoring: false,
+    activation: 'idle',
     available: null,
     connections,
     rules: readBroadcastPreferences(),
@@ -61,7 +61,17 @@ export class BroadcastHost {
   private activation = 0;
   private watching = false;
 
-  constructor(private readonly room: SharedRoomClient) {}
+  constructor(
+    private readonly room: SharedRoomClient,
+    private notifications = true
+  ) {}
+
+  setNotifications(enabled: boolean) {
+    if (this.notifications === enabled) return;
+    this.notifications = enabled;
+    if (!hasRoomSource(this.room.currentSnapshot?.mode, 'broadcast')) return;
+    for (const [source, link] of this.links) this.sync(source, link, 'configure');
+  }
 
   readonly snapshot = () => this.state;
   readonly subscribe = (listener: () => void) => {
@@ -107,14 +117,16 @@ export class BroadcastHost {
   // Only the user's switch starts restoration. Mounting settings, reconnecting
   // to a room or visiting a shared page must never start a provider session.
   async activate() {
-    if (this.lifetime.signal.aborted || this.state.restoring) return;
+    if (this.lifetime.signal.aborted || this.state.activation === 'checking') return;
     const turn = ++this.activation;
     this.room.addEventListener('room', this.onRoom);
-    this.update({ restoring: true, setup: false });
+    this.update({ activation: 'checking', setup: false });
+    // Preferences may have changed while the provider sockets were paused.
+    for (const [source, link] of this.links) this.sync(source, link, 'configure');
     await this.checkAvailable(true);
     if (turn !== this.activation || this.lifetime.signal.aborted) return;
     if (this.room.status !== 'connected' || !hasRoomSource(this.room.currentSnapshot?.mode, 'broadcast')) {
-      this.update({ restoring: false });
+      this.update({ activation: this.room.status === 'reconnecting' ? 'waiting' : 'idle' });
       return;
     }
     for (const source of platformIds) {
@@ -128,7 +140,7 @@ export class BroadcastHost {
         continue;
       this.connect(source, '', true);
     }
-    this.update({ restoring: false, setup: !this.hasSessions() });
+    this.update({ activation: 'ready', setup: !this.hasSessions() });
   }
 
   closeSetup() {
@@ -162,7 +174,7 @@ export class BroadcastHost {
     const detail = (event as CustomEvent<SharedRoomClientEvent>).detail;
     if (detail.type === 'snapshot' && !hasRoomSource(detail.snapshot.mode, 'broadcast')) {
       this.activation++;
-      if (this.state.setup || this.state.restoring) this.update({ setup: false, restoring: false });
+      if (this.state.setup || this.state.activation !== 'idle') this.update({ setup: false, activation: 'idle' });
       for (const [source, link] of this.links) {
         // An unfinished authorization is not a login we can resume.
         if (this.state.connections[source].status === 'authorizing') this.drop(source);
@@ -194,6 +206,10 @@ export class BroadcastHost {
             this.pendingStops.delete(source);
         }
         for (const [source, link] of this.links) this.sync(source, link, 'resume');
+        // Complete only a switch-on that was interrupted during the status check.
+        if (this.state.activation === 'waiting' && hasRoomSource(this.room.currentSnapshot?.mode, 'broadcast')) {
+          void this.activate();
+        }
       } else if (detail.status === 'reconnecting') {
         for (const [source, link] of this.links) {
           if (this.state.connections[source].status === 'authorizing') this.status(source, link.id, 'network');
@@ -237,6 +253,7 @@ export class BroadcastHost {
       step: rules.step,
       wonPerUnit: rules.rates[unit],
       commands: rules.commands,
+      notifications: this.notifications,
       participation: { chat: chat && rules.chat, donation: donation && rules.donation },
     };
   }

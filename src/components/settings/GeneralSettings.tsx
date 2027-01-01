@@ -1,6 +1,5 @@
-import { Camera, Gauge, Map as MapIcon, Moon, Palette, Sparkles, Sun } from 'lucide-react';
+import { Camera, Map as MapIcon, Sparkles } from 'lucide-react';
 import { translate } from '../../localization';
-import { isRenderScale, type RenderScale } from '../../options';
 import type { Roulette } from '../../roulette';
 import { SettingsRow } from './SettingsRow';
 import { SettingsToggle } from './SettingsToggle';
@@ -12,14 +11,10 @@ export type GeneralSettingsProps = {
   maps: ReturnType<Roulette['getMaps']>;
   mapIndex: number;
   onMapChange: (index: number) => void;
-  renderScale: RenderScale;
-  onRenderScaleChange: (value: RenderScale) => void;
   autoRecording: boolean;
   onAutoRecordingChange: (value: boolean) => void;
   useSkills: boolean;
   onSkillsChange: (value: boolean) => void;
-  darkMode: boolean;
-  onDarkModeChange: (value: boolean) => void;
   winnerSettings: WinnerSettingsProps;
 };
 
@@ -28,14 +23,10 @@ export function GeneralSettings({
   maps,
   mapIndex,
   onMapChange,
-  renderScale,
-  onRenderScaleChange,
   autoRecording,
   onAutoRecordingChange,
   useSkills,
   onSkillsChange,
-  darkMode,
-  onDarkModeChange,
   winnerSettings,
 }: GeneralSettingsProps) {
   return (
@@ -59,20 +50,6 @@ export function GeneralSettings({
               ))}
             </select>
           </SettingsRow>
-          <SettingsRow label={<span>{translate('Render quality')}</span>} htmlFor="sltRenderScale" icon={Gauge}>
-            <select
-              id="sltRenderScale"
-              value={renderScale}
-              disabled={disabled}
-              onChange={(event) => {
-                const value = Number(event.currentTarget.value);
-                if (isRenderScale(value)) onRenderScaleChange(value);
-              }}
-            >
-              <option value="0.5">{translate('Performance')}</option>
-              <option value="1">{translate('Native')}</option>
-            </select>
-          </SettingsRow>
         </div>
         <div className="settings-general-group settings-general-group-toggles">
           <SettingsToggle
@@ -91,22 +68,6 @@ export function GeneralSettings({
             disabled={disabled}
             onChange={onSkillsChange}
           />
-        </div>
-        <div className="settings-general-group settings-general-group-theme">
-          <SettingsRow icon={Palette} label={<span>{translate('Theme')}</span>} htmlFor="chkDarkMode">
-            <div className="theme">
-              <Sun className="settings-icon" aria-hidden="true" />
-              <input
-                type="checkbox"
-                id="chkDarkMode"
-                checked={darkMode}
-                disabled={disabled}
-                aria-label={translate('Dark mode')}
-                onChange={(event) => onDarkModeChange(event.currentTarget.checked)}
-              />
-              <Moon className="settings-icon" aria-hidden="true" />
-            </div>
-          </SettingsRow>
         </div>
       </div>
     </div>

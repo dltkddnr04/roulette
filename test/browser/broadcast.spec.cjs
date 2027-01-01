@@ -2,7 +2,7 @@ const { test, expect } = require('@playwright/test');
 const events = require('../worker/frames.cjs');
 
 function platformNames(lang) {
-  return lang === 'ko' ? ['트위치', '치지직', '투네이션'] : ['Twitch', 'CHZZK', 'Toonation'];
+  return lang === 'ko' ? ['치지직', '트위치', '투네이션'] : ['CHZZK', 'Twitch', 'Toonation'];
 }
 
 async function openSettings(page) {
@@ -30,6 +30,12 @@ async function expectRoster(page, expected, options) {
   await expect(page.locator('.left .participant-roster')).toHaveCount(1);
   await expect(page.locator('#in_names')).toHaveCount(0);
   await expect.poll(() => rosterNames(page), options).toEqual(expected ? expected.split('\n') : []);
+}
+
+async function selectLanguage(page, language) {
+  await page.locator('#settings-tabs-tab-environment').click();
+  await page.locator('#sltLanguage').selectOption(language);
+  await page.locator('#settings-tabs-tab-broadcast').click();
 }
 
 async function setSharing(page, enabled) {
@@ -207,19 +213,132 @@ test('broadcast-only races run without a QR invitation or a sharing session', as
   expect(await page.evaluate(() => roulette.exportReplay().participants)).toEqual(['Runner*2']);
   await page.evaluate(() => roulette.setSpeed(8));
   await expect(page.locator('#btnStart')).toBeEnabled({ timeout: 45000 });
+  const finished = await page.evaluate(() => roulette.getSeed());
+  await page.locator('#btnShuffle').click();
+  const shuffled = await page.evaluate(() => roulette.getState());
+  expect(shuffled.seed).not.toBe(finished);
+  expect(shuffled.seedMode).toBe('random');
+  expect(shuffled.roundState).toBe('ready');
+  expect(await page.evaluate(() => roulette.exportReplay().seed)).toBe(shuffled.seed);
   await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
   await setBroadcast(page, false);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
+});
+
+test('host activity announces only completed connections, new participants and one card per donation', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  await fakeLogins(context, baseURL);
+  const room = await createHost(page);
+  const feed = page.getByRole('log', { name: '알림' });
+  await expect(feed).toBeAttached();
+  await page.evaluate(() => {
+    window.notices = [];
+    new MutationObserver((records) => {
+      for (const record of records)
+        for (const node of record.addedNodes) {
+          if (node.classList?.contains('room-notification')) window.notices.push([node.dataset.kind, node.textContent]);
+        }
+    }).observe(document.querySelector('.room-notifications'), { childList: true });
+  });
+  const history = () => page.evaluate(() => window.notices);
+  await page.locator('.broadcast-open').click();
+  await link(page, 'twitch');
+  await link(page, 'toonation');
+  await page.locator('.broadcast-x').click();
+  await expect.poll(history).toEqual([
+    ['connected', '트위치연결 완료'],
+    ['connected', '투네이션연결 완료'],
+  ]);
+  const first = events.gift('gift-notice-1', 'Moon', 4200);
+  await provider(page, 'toonation', [first, first]);
+  await expectRoster(page, 'Moon*4');
+  const card = feed.locator('[data-kind=donation]');
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText('4,200캐시 후원');
+  await expect(card).toContainText('구슬 +4개');
+  await expect(card).toHaveCSS('pointer-events', 'none');
+  await provider(page, 'twitch', events.twitch);
+  await expectRoster(page, 'Moon*4\nJune*4');
+  const guest = await context.newPage();
+  await guest.goto(`/join?room=${room}`);
+  await guest.locator('#participant-display-name').fill('Star');
+  await guest.locator('button[type=submit]').click();
+  await expect(guest.locator('.shared-room-guest')).toBeVisible();
+  await expect(guest.locator('.room-notifications')).toHaveCount(0);
+  await page.bringToFront();
+  await expect.poll(history).toEqual([
+    ['connected', '트위치연결 완료'],
+    ['connected', '투네이션연결 완료'],
+    ['donation', '투네이션Moon4,200캐시 후원구슬 +4개'],
+    ['join', '트위치June참가'],
+    ['donation', '트위치June300비트 후원구슬 +3개'],
+    ['join', 'QRStar참가'],
+  ]);
+  await page.locator('#settings-tabs-tab-environment').click();
+  const toggle = page.locator('#chkNotifications');
+  await toggle.uncheck();
+  await expect(feed).toHaveCount(0);
+  await gift(page, 'gift-notice-2', 'Quiet', 1000);
+  await expectRoster(page, 'Moon*4\nJune*4\nStar\nQuiet');
+  await toggle.check();
+  await expect(feed).toBeAttached();
+  await expect(feed.locator('.room-notification')).toHaveCount(0);
+  await gift(page, 'gift-notice-3', 'Moon', 1000);
+  await expect(feed.locator('.room-notification')).toHaveText(['투네이션Moon1,000캐시 후원구슬 +1개']);
+});
+
+test('activity rises from below, fades on overflow and expires after ten seconds', async ({ page }) => {
+  await page.setViewportSize({ width: 1365, height: 850 });
+  await openSettings(page);
+  await setBroadcast(page, true);
+  await link(page, 'toonation');
+  await page.locator('.broadcast-x').click();
+  const feed = page.locator('.room-notifications');
+  const cards = feed.locator('.room-notification');
+  await expect(cards).toHaveText(['투네이션연결 완료']);
+  await page.evaluate(() => {
+    window.arrivals = [];
+    window.fades = [];
+    const region = document.querySelector('.room-notifications');
+    region.addEventListener('animationstart', (event) => {
+      if (event.animationName !== 'room-arrival') return;
+      const animation = event.target.getAnimations().find((a) => a.animationName === event.animationName);
+      const first = animation?.effect.getKeyframes()[0].transform;
+      window.arrivals.push({ name: event.target.querySelector('bdi')?.textContent, first });
+    });
+    region.addEventListener('transitionstart', (event) => {
+      if (event.propertyName === 'opacity' && event.target.classList.contains('leaving'))
+        window.fades.push(event.target.textContent);
+    });
+  });
+  const names = ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven'];
+  await provider(
+    page,
+    'toonation',
+    names.map((name, i) => events.gift(`burst-${i}`, name, 1000))
+  );
+  await expect.poll(() => page.evaluate(() => window.arrivals.map((item) => item.name))).toEqual(names);
+  await expect(cards).toHaveCount(5);
+  await expect(feed.locator('bdi')).toHaveText(names.slice(-5));
+  const boxes = await cards.evaluateAll((items) => items.map((card) => card.getBoundingClientRect().bottom));
+  expect(boxes).toEqual([...boxes].sort((a, b) => a - b));
+  expect(await page.evaluate(() => window.arrivals.every(({ first }) => first && first !== 'none'))).toBe(true);
+  await expect.poll(() => page.evaluate(() => window.fades.length)).toBe(3);
+  await expect(cards).toHaveCount(0, { timeout: 13000 });
+  expect(await page.evaluate(() => window.fades.length)).toBe(8);
 });
 
 test('settings tabs and the three platforms fit on narrow screens in every language', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await createHost(page);
   for (const lang of ['ko', 'en', 'ja']) {
-    await page.locator('.language-picker select').selectOption(lang);
+    await selectLanguage(page, lang);
     await expect(page.locator('html')).toHaveAttribute('lang', lang);
     const tabs = page.locator('.settings-tab-list');
-    await expect(tabs.getByRole('tab')).toHaveCount(5);
+    await expect(tabs.getByRole('tab')).toHaveCount(6);
     for (const width of [751, 320]) {
       await page.setViewportSize({ width, height: 740 });
       expect(await tabs.evaluate((list) => list.scrollWidth - list.clientWidth), lang).toBeLessThanOrEqual(1);
@@ -308,7 +427,7 @@ test('entry settings stay shared across tabs and use the capabilities of all liv
   const step = dialog.locator('#broadcast-step');
   const cap = dialog.locator('#broadcast-cap');
   const overlay = dialog.locator('input[type=password]');
-  for (const id of ['twitch', 'chzzk', 'toonation']) {
+  for (const id of ['chzzk', 'twitch', 'toonation']) {
     const tab = dialog.locator(`[data-provider=${id}]`);
     await expect(tab).toHaveAttribute('aria-selected', 'true');
     for (const field of [chat, donation, commands, perGift, byAmount, step, cap]) {
@@ -430,8 +549,8 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   await page.locator('.broadcast-open').click();
   const sources = page.locator('dialog.broadcast .broadcast-sources button');
   expect(await sources.evaluateAll((buttons) => buttons.map((b) => b.dataset.provider))).toEqual([
-    'twitch',
     'chzzk',
+    'twitch',
     'toonation',
   ]);
   await expect(page.locator('dialog.broadcast')).not.toContainText(/SOOP|아프리카|별풍선|Browser Run/i);
@@ -463,8 +582,14 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   expect(controls.filter((m) => m.ticket?.length === 43)).toHaveLength(2);
   expect(sent.join('')).not.toMatch(/host\.entries|test-access|test-refresh|private-|"amount"|MockSecret|[a-z]+-code"/);
   expect(received.join('')).not.toMatch(
-    /test-access|test-refresh|fixture-key|private-|!참가|!참여|!join|"amount"|Bearer|MockSecret|"ticket"/
+    /test-access|test-refresh|fixture-key|private-|!참가|!참여|!join|Bearer|MockSecret|"ticket"/
   );
+  const messages = received.map((frame) => JSON.parse(frame));
+  expect(JSON.stringify(messages.filter((m) => m.type !== 'broadcast.activity'))).not.toContain('"amount"');
+  const items = messages.filter((m) => m.type === 'broadcast.activity').flatMap((m) => m.items);
+  expect(items.filter((item) => item.source === 'toonation')).toEqual([
+    { kind: 'donation', source: 'toonation', displayName: 'Moon', amount: 4200, marbles: 4 },
+  ]);
   const saved = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
   expect(saved).not.toMatch(
     /test-access|test-refresh|fixture-key|private-|!참가|!참여|!join|"amount"|Bearer|MockSecret|"ticket"/
@@ -480,15 +605,15 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
       })
     )
   ).toEqual([
-    ['rgb(145, 70, 255)', 'rgb(255, 255, 255)'],
     ['rgb(0, 255, 163)', 'rgb(0, 0, 0)'],
+    ['rgb(145, 70, 255)', 'rgb(255, 255, 255)'],
     ['rgb(81, 156, 255)', 'rgb(0, 0, 0)'],
   ]);
   await expect(page.locator('.roster-list')).toHaveCSS('background-color', 'rgb(144, 144, 144)');
   await page.setViewportSize({ width: 320, height: 740 });
   await expandSettings(page);
   for (const lang of ['en', 'ja', 'ko']) {
-    await page.locator('.language-picker select').selectOption(lang);
+    await selectLanguage(page, lang);
     const expected = platformNames(lang);
     await expect(labels).toHaveText(expected);
     expect((await page.locator('.roster-source').allTextContents()).sort()).toEqual([...expected].sort());
@@ -498,7 +623,7 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
       await button.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)
     ).toBe(true);
   }
-  await page.locator('.language-picker select').selectOption('en');
+  await selectLanguage(page, 'en');
   await page.setViewportSize({ width: 751, height: 420 });
   const heading = page.locator('.roster-heading');
   expect(await heading.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1);
@@ -507,9 +632,9 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   await expect(search).toBeFocused();
   await search.fill('트위치');
   await expect(page.locator('.roster-row')).toHaveCount(0);
-  await page.locator('.language-picker select').selectOption('ko');
+  await selectLanguage(page, 'ko');
   await expect(page.locator('.roster-source')).toHaveText(['트위치']);
-  await page.locator('.language-picker select').selectOption('ja');
+  await selectLanguage(page, 'ja');
   await expect(page.locator('.roster-row')).toHaveCount(0);
   await search.fill('twitch');
   await expect(page.locator('.roster-source')).toHaveText(['Twitch']);
@@ -537,6 +662,7 @@ test('a blocked, mismatched or cancelled OAuth login never exchanges a code or s
   await createHost(page);
   await page.locator('.broadcast-open').click();
   const dialog = page.locator('dialog.broadcast');
+  await dialog.locator('[data-provider=twitch]').click();
   await page.evaluate(() => {
     window.realOpen = window.open;
     window.open = () => null;
@@ -571,6 +697,7 @@ test('concurrent tabs cannot overwrite the same provider cookie, and cancel rele
   await createHost(other);
   await page.locator('.broadcast-open').click();
   await other.locator('.broadcast-open').click();
+  for (const tab of [page, other]) await tab.locator('[data-provider=twitch]').click();
   let wait = true;
   let consents = 0;
   await context.route('https://id.twitch.tv/oauth2/authorize**', (route) => {
@@ -777,7 +904,7 @@ test('switching broadcast mode off and on resumes the same login while releasing
   await page.locator('#btnShuffle').click();
   expect(await page.evaluate(() => !!roulette.roomPhotos.find('June'))).toBe(false);
   await setBroadcast(page, true);
-  await expect(page.locator('.broadcast-platform')).toHaveText(['트위치', '치지직']);
+  await expect(page.locator('.broadcast-platform[aria-busy=false]')).toHaveText(['치지직', '트위치']);
   await expect(page.locator('dialog.broadcast')).toHaveCount(0);
   expect((await provider(page)).exchanges).toBe(baseline.exchanges);
   await expectRoster(page, 'June*4');
@@ -791,7 +918,7 @@ test('switching broadcast mode off and on resumes the same login while releasing
   await setBroadcast(page, false);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
   await setBroadcast(page, true);
-  await expect(page.locator('.broadcast-platform')).toHaveText(['트위치', '치지직']);
+  await expect(page.locator('.broadcast-platform[aria-busy=false]')).toHaveText(['치지직', '트위치']);
   await expect(page.locator('dialog.broadcast')).toHaveCount(0);
   expect((await provider(page)).exchanges).toBe(baseline.exchanges);
   await expect(page.locator('.shared-room-code')).toHaveText(code);
@@ -1114,7 +1241,7 @@ test('remembered providers reconnect only on switch-on and use one shared KRW po
   expect((await provider(next)).active).toEqual([]);
   expect(uploads.join(' ')).not.toContain('/restore');
   await setBroadcast(next, true);
-  await expect(next.locator('.broadcast-platform')).toHaveText(platformNames('ko'));
+  await expect(next.locator('.broadcast-platform[aria-busy=false]')).toHaveText(platformNames('ko'));
   await expect(next.locator('dialog.broadcast')).toHaveCount(0);
   expect((await provider(next)).exchanges).toBe(initial.exchanges);
   expect((await provider(next)).renewals).toBe(initial.renewals + 2);
@@ -1141,6 +1268,7 @@ test('remembered providers reconnect only on switch-on and use one shared KRW po
   await expectRoster(next, 'June*2\nChzzkGuest*2');
   await gift(next, 'shared-krw', 'Moon', 8500);
   await expectRoster(next, 'June*2\nChzzkGuest*2\nMoon*2');
+  await restored.locator('[data-provider=twitch]').click();
   await restored.locator('.broadcast-stop').click();
   await expect.poll(async () => (await cookies()).length).toBe(2);
   expect((await cookies()).some((cookie) => cookie.name.endsWith('twitch'))).toBe(false);
@@ -1154,6 +1282,79 @@ test('remembered providers reconnect only on switch-on and use one shared KRW po
   await setBroadcast(next, true);
   await expect(next.locator('dialog.broadcast')).toBeVisible();
   expect((await provider(next)).active).toEqual([]);
+});
+
+test('saved badges pulse before room creation and settle independently as providers reconnect', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  await fakeLogins(context, baseURL);
+  await openSettings(page);
+  await setBroadcast(page, true);
+  for (const source of ['twitch', 'toonation', 'chzzk']) await link(page, source);
+  await expect.poll(async () => (await context.cookies()).filter((c) => c.name.includes('mr_saved_')).length).toBe(3);
+  await page.locator('.broadcast-x').click();
+  await setBroadcast(page, false);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
+  await page.close();
+
+  const next = await context.newPage();
+  await openSettings(next);
+  await next.locator('#settings-tabs-tab-broadcast').click();
+  await expect(next.locator('.saved-broadcast')).toContainText('치지직, 트위치, 투네이션');
+  const badges = next.locator('.broadcast-platform');
+  const pending = next.locator('.broadcast-platform[aria-busy=true]');
+  const live = next.locator('.broadcast-platform[aria-busy=false]');
+  await expect(badges).toHaveCount(0);
+
+  const room = Promise.withResolvers();
+  const check = Promise.withResolvers();
+  const twitch = Promise.withResolvers();
+  const hold = (gate) => async (route) => {
+    await gate.promise;
+    await route.continue();
+  };
+  await next.route('**/api/rooms?mode=broadcast*', hold(room));
+  await next.route('**/api/broadcast/platforms', hold(check));
+  await next.route('**/broadcast/twitch/restore', hold(twitch));
+  await next.route('**/broadcast/toonation/restore', (route) => route.fulfill({ status: 401 }));
+  try {
+    await next.locator('#chkBroadcast').check();
+    await expect(pending).toHaveText(platformNames('ko'));
+    await expect(next.locator('#in_names')).toBeVisible();
+    await expect(pending.first()).not.toHaveCSS('animation-name', 'none');
+    const badge = await pending.nth(1).elementHandle();
+    const status = next.waitForRequest('**/api/broadcast/platforms');
+    room.resolve();
+    await status;
+    await expect(pending).toHaveText(platformNames('ko'));
+    await expect(next.locator('.broadcast-open')).toBeDisabled();
+    check.resolve();
+    await expect(live).toHaveText(['치지직']);
+    await expect(live).toHaveCSS('opacity', '1');
+    await expect(live).toHaveCSS('animation-name', 'none');
+    await expect(pending).toHaveText(['트위치']);
+    await expect(pending).toHaveAttribute('title', '연결 중…');
+    await expect(badges).toHaveText(['치지직', '트위치']);
+    expect(await pending.evaluate((node, previous) => node === previous, badge)).toBe(true);
+    const initial = await pending.evaluate((node) => getComputedStyle(node).opacity);
+    await expect.poll(() => pending.evaluate((node) => getComputedStyle(node).opacity)).not.toBe(initial);
+    await next.emulateMedia({ reducedMotion: 'reduce' });
+    await expect(pending).toHaveCSS('animation-name', 'none');
+    await expect(pending).toHaveCSS('opacity', '0.65');
+    twitch.resolve();
+    await expect(live).toHaveText(['치지직', '트위치']);
+    await expect(live.last()).toHaveCSS('opacity', '1');
+    await expect(pending).toHaveCount(0);
+    await expect(next.locator('dialog.broadcast')).toHaveCount(0);
+    await setBroadcast(next, false);
+    await expect(badges).toHaveCount(0);
+  } finally {
+    room.resolve();
+    check.resolve();
+    twitch.resolve();
+  }
 });
 
 test('saved connections can be erased with the broadcast switch off and no active room', async ({ page, context }) => {

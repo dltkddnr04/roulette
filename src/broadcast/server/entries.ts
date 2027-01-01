@@ -4,6 +4,7 @@ import {
   normalizeRoomDisplayName,
   SHARED_ROOM_MAX_PARTICIPANTS,
 } from '../../sharedRoomProtocol';
+import type { StreamActivity } from '../control';
 import { isPlatform, MAX_ENTRY_BATCH, type Platform, platforms } from '../platforms';
 import { type EntryRules, validWonRate } from '../rules';
 import type { BroadcastEvent } from './types';
@@ -20,6 +21,11 @@ export type BroadcastEntry = Readonly<{
 }>;
 
 export function donationMarbles(amount: number, rules: EntryRules): number {
+  return calculateGrant(amount, rules) ?? 0;
+}
+
+// A valid gift below the threshold still has a receipt and a zero-marble notice.
+function calculateGrant(amount: number, rules: EntryRules): number | null {
   if (
     !rules.donation ||
     !Number.isSafeInteger(amount) ||
@@ -28,11 +34,11 @@ export function donationMarbles(amount: number, rules: EntryRules): number {
     rules.cap < 1 ||
     rules.cap > SHARED_ROOM_MAX_PARTICIPANTS
   )
-    return 0;
+    return null;
   if (!rules.multiply) return 1;
-  if (!Number.isSafeInteger(rules.step) || rules.step <= 0 || rules.step > 1_000_000_000) return 0;
+  if (!Number.isSafeInteger(rules.step) || rules.step <= 0 || rules.step > 1_000_000_000) return null;
   if (rules.wonPerUnit === undefined) return Math.min(rules.cap, Math.floor(amount / rules.step));
-  if (!validWonRate(rules.wonPerUnit)) return 0;
+  if (!validWonRate(rules.wonPerUnit)) return null;
   // Count hundredths of a won. Apply the cap before multiplication to keep
   // even the largest accepted donation inside the safe integer range.
   const rate = Math.round(rules.wonPerUnit * 100);
@@ -61,8 +67,9 @@ export function prepareEntry(
   if (event.type === 'chat') {
     if (!rules.chat || !platforms[source].chat || !commands.includes(event.text.trim().toLowerCase())) return null;
   } else {
-    count = donationMarbles(event.amount, rules);
-    if (!count) return null;
+    const grant = calculateGrant(event.amount, rules);
+    if (grant === null) return null;
+    count = grant;
   }
   if (!event.userId.trim() || event.userId.length > 256 || !event.eventId || event.eventId.length > 1024) return null;
   // Preserve legitimate punctuation visually without ever injecting replay
@@ -86,13 +93,16 @@ export function prepareEntry(
   };
 }
 
+export type EntryAward = (index: number, displayName: string, marbles: number) => void;
+
 export interface EntryTarget {
   readonly currentSnapshot: ({ status: string } & Parameters<typeof entriesPaused>[0]) | null;
   readonly roomCode: string;
   readonly status: 'connected' | 'closed';
   submitEntries(
     entries: readonly BroadcastEntry[],
-    admitted?: (index: number, participantId: string) => void
+    admitted?: (index: number, participantId: string) => void,
+    awarded?: EntryAward
   ): Promise<{ limited: number }>;
   saveProfile?(participantId: string, image: string): void;
 }
@@ -100,7 +110,12 @@ export interface EntryTarget {
 /** Coalesce bursts into a single write and fan-out, retaining order across
  * async hashing and retrying a transient room write. */
 export class EntryQueue {
-  private readonly queue: { resolve: PendingEntry; admitted?: (participantId: string) => void }[] = [];
+  private readonly queue: {
+    resolve: PendingEntry;
+    admitted?: (participantId: string) => void;
+    // The original amount never enters the normalized roster or a replay.
+    notice?: { amount?: number };
+  }[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private pending: Promise<void> | undefined;
   private closed = false;
@@ -109,13 +124,14 @@ export class EntryQueue {
 
   constructor(
     private readonly room: EntryTarget,
-    private readonly report: (limited: number, failed: boolean) => void
+    private readonly report: (limited: number, failed: boolean) => void,
+    private readonly publish?: (items: StreamActivity[]) => void
   ) {}
 
   receive(
     source: Platform,
     event: BroadcastEvent,
-    rules: EntryRules,
+    rules: EntryRules & { notifications?: boolean },
     commands: readonly string[],
     admitted?: (participantId: string) => void
   ): void {
@@ -127,7 +143,8 @@ export class EntryQueue {
       this.report(1, true);
       return;
     }
-    this.queue.push({ resolve: entry, admitted });
+    const notice = rules.notifications ? { amount: event.type === 'donation' ? event.amount : undefined } : undefined;
+    this.queue.push({ resolve: entry, admitted, notice });
     this.schedule(180);
   }
 
@@ -159,14 +176,29 @@ export class EntryQueue {
           this.acknowledged += batch.length;
           return;
         }
-        const receipt = await this.room.submitEntries(entries, (index, participantId) => {
-          if (!retired()) batch[index]?.admitted?.(participantId);
-        });
+        const items: StreamActivity[] = [];
+        const receipt = await this.room.submitEntries(
+          entries,
+          (index, participantId) => {
+            if (!retired()) batch[index]?.admitted?.(participantId);
+          },
+          (index, displayName, marbles) => {
+            const notice = batch[index].notice;
+            if (!notice) return;
+            const { source } = entries[index];
+            items.push(
+              notice.amount === undefined
+                ? { kind: 'join', source, displayName }
+                : { kind: 'donation', source, displayName, amount: notice.amount, marbles }
+            );
+          }
+        );
         if (retired()) return;
         this.acknowledged += batch.length;
         this.queue.splice(0, batch.length);
         this.retries = 0;
         if (receipt.limited) this.report(receipt.limited, false);
+        if (items.length) this.publish?.(items);
       })
       .catch(() => {
         if (retired()) return;
