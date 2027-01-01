@@ -1,9 +1,9 @@
-import type { FairnessProjection } from '../fairness';
 import { createSeededRandom } from '../utils/random';
 import { createMarbleOrder } from '../utils/utils';
 import type { FairnessSearchContext } from './context';
 import type { PreparedDrawDraft } from './draw';
-import { createEligibilityCheck, type SearchResult } from './eligibility';
+import { consumeFinishOrder, type SearchResult } from './eligibility';
+import type { FairnessJournal } from './journal';
 import { sameStrings } from './roster';
 
 // Call only after the v2 shape and the exact policy key have been checked.
@@ -12,13 +12,13 @@ import { sameStrings } from './roster';
 export function reservationMatchesDraw(
   context: FairnessSearchContext,
   reservation: SearchResult & { draft: PreparedDrawDraft },
-  projection: FairnessProjection
+  journal: FairnessJournal
 ): boolean {
   const { draft, seed, winnerEntryIds, winnerMarbleIds } = reservation;
   const { request, syncedInputs } = context;
   if (
     !draft.fairnessEnabledAtDraw ||
-    draft.epochId !== projection.currentEpochId ||
+    draft.epochId !== journal.projection.currentEpochId ||
     draft.seed !== seed ||
     draft.mapIndex !== request.mapIndex ||
     draft.mapTitle !== request.stage.title ||
@@ -27,11 +27,12 @@ export function reservationMatchesDraw(
     draft.winnerRange.end !== request.winnerRange.end ||
     !sameStrings(draft.rawParticipantInputs, request.participantInputs) ||
     draft.entries.length !== syncedInputs.length ||
-    draft.members.length !== projection.participants.length
+    draft.members.length !== journal.projection.participants.length
   )
     return false;
   const included = new Set<string>();
   const order = createMarbleOrder(context.totalCount, createSeededRandom(seed));
+  const owners = context.mustSearch ? new Array<string>(context.totalCount) : null;
   for (let i = 0; i < syncedInputs.length; i++) {
     const row = syncedInputs[i];
     const entry = draft.entries[i];
@@ -45,22 +46,33 @@ export function reservationMatchesDraw(
     )
       return false;
     for (const id of row.memberIds) included.add(id);
-    for (const marble of entry.marbleIds) if (marble !== order.pop()) return false;
+    for (const marble of entry.marbleIds) {
+      if (marble !== order.pop()) return false;
+      if (owners) owners[marble] = row.entryId;
+    }
   }
-  if (order.length || !matchesMembers(projection, draft, included)) return false;
-  if (!context.mustSearch) return winnerEntryIds.length === 0 && winnerMarbleIds.length === 0;
-  const verified = createEligibilityCheck(context)(seed, winnerMarbleIds);
-  return !!verified && sameStrings(verified.winnerEntryIds, winnerEntryIds);
+  if (order.length || !matchesMembers(journal, draft, included)) return false;
+  if (!owners) return winnerEntryIds.length === 0 && winnerMarbleIds.length === 0;
+  return matchesFinish(context, owners, winnerMarbleIds, winnerEntryIds);
 }
 
-function matchesMembers(
-  projection: FairnessProjection,
-  draft: PreparedDrawDraft,
-  included: ReadonlySet<string>
+// The scratch owner table already came from the verified physical shuffle.
+// Do not advance the seed or build a second permutation for the finish order.
+function matchesFinish(
+  context: FairnessSearchContext,
+  owners: string[],
+  ids: readonly number[],
+  expected: readonly string[]
 ): boolean {
-  const byId = new Map(projection.participants.map((member) => [member.id, member]));
+  const rank = context.request.winnerRange.end;
+  if (ids.length !== expected.length || ids.length <= rank || ids.length > owners.length) return false;
+  const actual = consumeFinishOrder(owners, ids);
+  return !!actual && context.eligibleEntryIds.includes(actual[rank]) && sameStrings(actual, expected);
+}
+
+function matchesMembers(journal: FairnessJournal, draft: PreparedDrawDraft, included: ReadonlySet<string>): boolean {
   return draft.members.every((member) => {
-    const participant = byId.get(member.participantId);
+    const participant = journal.participant(member.participantId);
     return (
       participant !== undefined &&
       member.active === participant.active &&

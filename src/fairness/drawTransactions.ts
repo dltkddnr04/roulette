@@ -58,7 +58,7 @@ export class DrawTransactions {
     allowPersistedSeed = false
   ): DurableFairnessReservation | null {
     if (!this.session.reservations.canClaim) return null;
-    return this.session.reservations.find(context, this.session.history.projection, requestedSeed, allowPersistedSeed);
+    return this.session.reservations.find(context, this.session.history, requestedSeed, allowPersistedSeed);
   }
 
   private async refreshForWrite(ownership: FairnessDrawOwnership) {
@@ -120,12 +120,7 @@ export class DrawTransactions {
       try {
         const records = await this.refreshForWrite(ownership);
         this.assertFresh(context);
-        const persisted = this.session.reservations.selectForWrite(
-          records,
-          context,
-          this.session.history.projection,
-          result.seed
-        );
+        const persisted = this.session.reservations.selectForWrite(records, context, this.session.history, result.seed);
         this.assertFresh(context);
         if (persisted) return persisted;
         await reserve.call(this.session.store, reservation);

@@ -2,7 +2,6 @@ import {
   FAIRNESS_DATA_VERSION,
   FAIRNESS_SIMULATION_RULESET_VERSION,
   type FairnessDrawPreparedEvent,
-  type FairnessProjection,
   validateFairnessEvent,
 } from '../fairness';
 import type { Seed } from '../utils/random';
@@ -69,10 +68,9 @@ function decodeReservation(reservation: FairnessReservationRecord): DurableFairn
 function canRecover(record: DurableFairnessReservation, journal: FairnessJournal): boolean {
   const prepared = journal.prepared(record.drawId);
   if (prepared) return prepared.seed === record.seed;
-  const { epochs, participants } = journal.projection;
+  const { epochs } = journal.projection;
   if (!epochs.some((epoch) => epoch.id === record.draft.epochId)) return false;
-  const known = new Set(participants.map((participant) => participant.id));
-  return record.draft.members.every((member) => known.has(member.participantId));
+  return record.draft.members.every((member) => journal.participant(member.participantId) !== undefined);
 }
 
 export type ReservationSnapshot = { records: readonly FairnessReservationRecord[]; quarantined: boolean };
@@ -178,23 +176,23 @@ export class ReservationCatalog {
   private reusable(
     context: FairnessSearchContext,
     reservation: DurableFairnessReservation,
-    projection: FairnessProjection
+    journal: FairnessJournal
   ): boolean {
     if (this.verified.has(reservation)) return true;
-    if (!reservationMatchesDraw(context, reservation, projection)) return false;
+    if (!reservationMatchesDraw(context, reservation, journal)) return false;
     this.verified.add(reservation);
     return true;
   }
 
   find(
     context: FairnessSearchContext,
-    projection: FairnessProjection,
+    journal: FairnessJournal,
     requestedSeed: Seed,
     allowPersistedSeed = false
   ): DurableFairnessReservation | null {
     let fallback: DurableFairnessReservation | null = null;
     for (const reservation of this.ready.values()) {
-      if (!matchesSearchKey(context, reservation.key) || !this.reusable(context, reservation, projection)) continue;
+      if (!matchesSearchKey(context, reservation.key) || !this.reusable(context, reservation, journal)) continue;
       if (context.mustSearch || reservation.seed === requestedSeed) return reservation;
       if (allowPersistedSeed) fallback ??= reservation;
     }
@@ -226,7 +224,7 @@ export class ReservationCatalog {
   selectForWrite(
     records: readonly FairnessReservationRecord[],
     context: FairnessSearchContext,
-    projection: FairnessProjection,
+    journal: FairnessJournal,
     seed: Seed
   ): DurableFairnessReservation | null {
     let selected: DurableFairnessReservation | null = null;
@@ -238,7 +236,7 @@ export class ReservationCatalog {
         record.rulesetVersion === FAIRNESS_SIMULATION_RULESET_VERSION && (context.mustSearch || record.seed === seed)
           ? decodeReservation(record)
           : null;
-      if (!valid || !this.reusable(context, valid, projection)) {
+      if (!valid || !this.reusable(context, valid, journal)) {
         this.discard(record);
         continue;
       }

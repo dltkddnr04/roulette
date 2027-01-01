@@ -333,3 +333,48 @@ test('persistent contention bounds retries and never disables Fair mode', async 
   assert.ok(attempts() > 1 && attempts() <= 5);
   assert.equal((await coordinator.getState()).enabled, true);
 });
+
+for (const fault of ['none', 'duplicate', 'swapped', 'truncated', 'foreign', 'changed-balance', 'ineligible']) {
+  test(`a restored second-rank search validates the entire finish order (${fault})`, async (t) => {
+    const input = { ...request(), winnerRange: { start: 1, end: 1 } };
+    const finish = ({ seed }) => {
+      const [b] = winnerB({ seed });
+      return [1 - b, b];
+    };
+    const { coordinator, store } = await setup({ headlessRunner: async (input) => finish(input) });
+    const plan = await coordinator.precompute(input);
+    await coordinator.dispose();
+    const [row] = await store.loadReservations();
+    await store.removeReservation(row.reservationId);
+    if (fault === 'duplicate') row.winnerMarbleIds[0] = row.winnerMarbleIds[1];
+    if (fault === 'swapped') row.winnerEntryIds.reverse();
+    if (fault === 'truncated') {
+      row.winnerMarbleIds.pop();
+      row.winnerEntryIds.pop();
+    }
+    if (fault === 'foreign') row.winnerMarbleIds[0] = 2;
+    if (fault === 'changed-balance') row.draft.members[0].effectiveBalance++;
+    if (fault === 'ineligible') {
+      row.winnerMarbleIds.reverse();
+      row.winnerEntryIds.reverse();
+    }
+    await store.reserve(row);
+    let runs = 0;
+    const owner = new FairnessCoordinator({
+      store,
+      createCandidateSeed: () => 'fallback',
+      headlessRunner: async (request) => {
+        runs++;
+        return finish(request);
+      },
+    });
+    t.after(() => owner.dispose());
+    owner.setCurrentParticipantInputs(input.participantInputs);
+    await owner.setEnabled(true);
+    const draw = await owner.prepareDraw(input, owner.beginStart());
+    assert.equal(draw.seed, fault === 'none' ? plan.seed : 'fallback');
+    assert.equal(runs, fault === 'none' ? 0 : 1);
+    assert.deepEqual(draw.expectedWinnerEntryIds, ['entry-1']);
+    assert.ok((await owner.confirmDraw(draw.drawId, winnerB(draw), draw.operationToken)).confirmed);
+  });
+}

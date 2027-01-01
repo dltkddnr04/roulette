@@ -8,6 +8,18 @@ export type SearchResult = Readonly<{
   winnerEntryIds: readonly string[];
 }>;
 
+/** Consume only scratch storage. Clearing each visited slot checks range
+ * and uniqueness without allocating a second membership structure. */
+export function consumeFinishOrder(owners: string[], winners: readonly number[]): string[] | null {
+  const entries: string[] = [];
+  for (const id of winners) {
+    if (!Number.isSafeInteger(id) || id < 0 || id >= owners.length || !owners[id]) return null;
+    entries.push(owners[id]);
+    owners[id] = '';
+  }
+  return entries;
+}
+
 /**
  * The simulation assigns labels in entry order as it pops the shuffled IDs.
  * This inverse lookup reuses two buffers for an entire search. Rejected
@@ -34,14 +46,8 @@ export function createEligibilityCheck(context: FairnessSearchContext) {
     if (winners.length === 1) return { seed, winnerMarbleIds: [id], winnerEntryIds: [selected] };
 
     for (let i = 0; i < count; i++) owners[order[count - 1 - i]] = slots[i];
-    const winnerEntryIds: string[] = [];
-    for (const marble of winners) {
-      if (!Number.isSafeInteger(marble) || marble < 0 || marble >= count || !owners[marble]) return null;
-      winnerEntryIds.push(owners[marble]);
-      // Mark this ID consumed so a malformed worker response cannot count it twice.
-      owners[marble] = '';
-    }
-    return { seed, winnerMarbleIds: winners.slice(), winnerEntryIds };
+    const winnerEntryIds = consumeFinishOrder(owners, winners);
+    return winnerEntryIds ? { seed, winnerMarbleIds: winners.slice(), winnerEntryIds } : null;
   };
 }
 
