@@ -1,14 +1,11 @@
+import { type Json, object } from './http';
+import { RecentEventIds } from './recentEventIds';
 import { closeSocket, listenSocket, upgradeSocket, type WorkerSocket } from './socket';
 import type { BroadcastConnection, BroadcastEvent } from './types';
 
-type ObjectValue = Record<string, unknown>;
 type Failure = Parameters<BroadcastConnection['onError']>[0];
 
-function object(value: unknown): ObjectValue {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as ObjectValue) : {};
-}
-
-function decode(value: unknown): ObjectValue {
+function decode(value: unknown): Json {
   if (typeof value !== 'string') return object(value);
   try {
     return object(JSON.parse(value));
@@ -56,7 +53,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
   const controller = new AbortController();
   const expected = new Set<string>([...(chat ? ['CHAT'] : []), ...(donation ? ['DONATION'] : [])]);
   const subscribed = new Set<string>();
-  const seenChat = new Set<string>();
+  const seenChat = new RecentEventIds();
   let socket: WorkerSocket | null = null;
   let detach: (() => void) | undefined;
   let stopped = false;
@@ -139,7 +136,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
     }
   }
 
-  function system(data: ObjectValue) {
+  function system(data: Json) {
     const details = decode(data.data);
     if (data.type === 'connected') {
       if (sessionKey || typeof details.sessionKey !== 'string' || !/^[^\s\p{Cc}]{1,256}$/u.test(details.sessionKey)) {
@@ -162,7 +159,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
     }
   }
 
-  function chatEvent(data: ObjectValue): BroadcastEvent | null {
+  function chatEvent(data: Json): BroadcastEvent | null {
     const profile = object(data.profile);
     if (
       !identifier(data.senderChannelId) ||
@@ -177,9 +174,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
       typeof data.messageTime === 'number' && Number.isSafeInteger(data.messageTime) ? data.messageTime : undefined;
     if (timestamp !== undefined) {
       const key = JSON.stringify([data.senderChannelId, data.messageTime, data.content]);
-      if (seenChat.has(key)) return null;
-      seenChat.add(key);
-      if (seenChat.size > 2048) seenChat.delete(seenChat.values().next().value as string);
+      if (!seenChat.accept(key)) return null;
     }
     return {
       type: 'chat',
@@ -191,7 +186,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
     };
   }
 
-  function donationEvent(data: ObjectValue): BroadcastEvent | null {
+  function donationEvent(data: Json): BroadcastEvent | null {
     if (
       (data.donationType !== undefined && data.donationType !== 'CHAT' && data.donationType !== 'VIDEO') ||
       !identifier(data.donatorChannelId) ||
@@ -214,7 +209,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
     };
   }
 
-  function event(name: unknown, data: ObjectValue) {
+  function event(name: unknown, data: Json) {
     if (!ready || data.channelId !== channelId) return;
     const result =
       name === 'CHAT' && chat ? chatEvent(data) : name === 'DONATION' && donation ? donationEvent(data) : null;

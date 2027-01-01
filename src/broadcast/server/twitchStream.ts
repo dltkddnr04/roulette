@@ -1,4 +1,5 @@
-import { providerJson } from './http';
+import { type Json, object, providerJson } from './http';
+import { RecentEventIds } from './recentEventIds';
 import { closeSocket, listenSocket, upgradeSocket, type WorkerSocket } from './socket';
 import type { BroadcastConnection, BroadcastEvent } from './types';
 
@@ -7,12 +8,6 @@ const SUBSCRIPTIONS = 'https://api.twitch.tv/helix/eventsub/subscriptions';
 const VALIDATE = 'https://id.twitch.tv/oauth2/validate';
 const VALIDATION_INTERVAL = 60 * 60 * 1000;
 type Failure = Parameters<BroadcastConnection['onError']>[0];
-type RecordValue = Record<string, unknown>;
-
-function record(value: unknown): RecordValue {
-  return value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as RecordValue) : {};
-}
-
 function id(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 }
@@ -35,11 +30,11 @@ function reconnectUrl(value: unknown): string | null {
   }
 }
 
-function chatNotification(event: RecordValue): BroadcastEvent | null {
+function chatNotification(event: Json): BroadcastEvent | null {
   // Shared Chat messages from other channels must not trigger this channel's game.
   if (event.source_broadcaster_user_id != null && event.source_broadcaster_user_id !== event.broadcaster_user_id)
     return null;
-  const message = record(event.message);
+  const message = object(event.message);
   if (
     !id(event.message_id) ||
     !id(event.chatter_user_id) ||
@@ -59,7 +54,7 @@ function chatNotification(event: RecordValue): BroadcastEvent | null {
   };
 }
 
-function cheerNotification(event: RecordValue, metadata: RecordValue): BroadcastEvent | null {
+function cheerNotification(event: Json, metadata: Json): BroadcastEvent | null {
   if (
     event.is_anonymous !== false ||
     !id(metadata.message_id) ||
@@ -83,15 +78,15 @@ function cheerNotification(event: RecordValue, metadata: RecordValue): Broadcast
 }
 
 function decodeNotification(
-  metadata: RecordValue,
-  payload: RecordValue,
+  metadata: Json,
+  payload: Json,
   broadcaster: string,
   chat: boolean,
   donation: boolean
 ): BroadcastEvent | null {
-  const subscription = record(payload.subscription);
-  const condition = record(subscription.condition);
-  const event = record(payload.event);
+  const subscription = object(payload.subscription);
+  const condition = object(subscription.condition);
+  const event = object(payload.event);
   if (
     subscription.version !== '1' ||
     condition.broadcaster_user_id !== broadcaster ||
@@ -117,7 +112,7 @@ export function connectTwitch(connection: BroadcastConnection): void {
   const sockets = new Set<WorkerSocket>();
   const listeners = new Map<WorkerSocket, () => void>();
   const timers = new Map<WorkerSocket, ReturnType<typeof setTimeout>>();
-  const seen = new Set<string>();
+  const seen = new RecentEventIds();
   let validationTimer: ReturnType<typeof setInterval> | undefined;
 
   function clearSocketTimer(socket: WorkerSocket) {
@@ -235,13 +230,11 @@ export function connectTwitch(connection: BroadcastConnection): void {
     }
   }
 
-  function notify(metadata: RecordValue, payload: RecordValue) {
+  function notify(metadata: Json, payload: Json) {
     const result = decodeNotification(metadata, payload, broadcaster, chat, donation);
     if (!result) return;
     const key = `${result.type}:${result.eventId}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    if (seen.size > 2048) seen.delete(seen.values().next().value as string);
+    if (!seen.accept(key)) return;
     connection.onEvent(result);
   }
 
@@ -272,7 +265,7 @@ export function connectTwitch(connection: BroadcastConnection): void {
       );
     }
     watchdog(15_000);
-    function welcome(session: RecordValue) {
+    function welcome(session: Json) {
       if (
         welcomed ||
         !id(session.id) ||
@@ -296,7 +289,7 @@ export function connectTwitch(connection: BroadcastConnection): void {
       } else void subscribe(session.id);
     }
 
-    function reconnect(session: RecordValue) {
+    function reconnect(session: Json) {
       const next = reconnectUrl(session.reconnect_url);
       if (next && next === handoffUrl && socket === active) return;
       if (!next || pending || handoffUrl || socket !== active) {
@@ -306,16 +299,16 @@ export function connectTwitch(connection: BroadcastConnection): void {
       void open(next, true);
     }
 
-    function sessionMessage(type: unknown, metadata: RecordValue, payload: RecordValue) {
+    function sessionMessage(type: unknown, metadata: Json, payload: Json) {
       if (!welcomed) {
         fail('network');
         return;
       }
       watchdog((keepaliveSeconds + 5) * 1000);
       if (type === 'notification') notify(metadata, payload);
-      else if (type === 'session_reconnect') reconnect(record(payload.session));
+      else if (type === 'session_reconnect') reconnect(object(payload.session));
       else if (type === 'revocation') {
-        const status = record(payload.subscription).status;
+        const status = object(payload.subscription).status;
         // Explicit revocation ends consent.
         fail(status === 'user_removed' ? 'ended' : status === 'version_removed' ? 'unavailable' : 'permission');
       }
@@ -327,17 +320,17 @@ export function connectTwitch(connection: BroadcastConnection): void {
         fail('network');
         return;
       }
-      let frame: RecordValue;
+      let frame: Json;
       try {
-        frame = record(JSON.parse(message.data));
+        frame = object(JSON.parse(message.data));
       } catch {
         fail('network');
         return;
       }
-      const metadata = record(frame.metadata);
-      const payload = record(frame.payload);
+      const metadata = object(frame.metadata);
+      const payload = object(frame.payload);
       const type = metadata.message_type;
-      if (type === 'session_welcome') welcome(record(payload.session));
+      if (type === 'session_welcome') welcome(object(payload.session));
       else if (
         type === 'session_keepalive' ||
         type === 'notification' ||
