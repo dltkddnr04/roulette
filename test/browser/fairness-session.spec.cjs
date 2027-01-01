@@ -355,3 +355,48 @@ test('loss of a dispatched worker retries the same candidate on the main thread 
   expect(replayed.selected.name).not.toBe('Alpha');
   expect(ready.winnerMarbleIds).toEqual([replayed.selected.marbleId]);
 });
+
+test('an ordinary result survives the origin lock of a strict draw in another tab', async ({ page, context }) => {
+  await page.goto('/');
+  await page.waitForFunction(() => window.roulette?.isReady);
+  const race = await page.evaluate(async () => {
+    const game = window.roulette;
+    game.setMarbles(['Alpha', 'Beta', 'Gamma']);
+    game.setSpeed(8);
+    return game.prepareRoundForSharedStart();
+  });
+  expect(race).toBeTruthy();
+  const ledger = () => page.evaluate(async () => (await window.roulette.exportFairnessData()).events);
+  const ordinary = async () =>
+    (await ledger()).find((event) => event.type === 'drawPrepared' && !event.fairnessEnabledAtDraw);
+  await expect.poll(ordinary).toBeTruthy();
+  const { drawId } = await ordinary();
+
+  const peer = await context.newPage();
+  await enableConstrainedFairness(peer);
+  await expect.poll(async () => !!constrainedReady(await readReservations(peer)), { timeout: 45000 }).toBe(true);
+  const held = await peer.evaluate(() => window.roulette.prepareRoundForSharedStart());
+  expect(held).toBeTruthy();
+  expect((await readReservations(peer)).some((r) => r.state === 'claimed')).toBe(true);
+  await page.bringToFront();
+  const winners = await page.evaluate(
+    (token) =>
+      new Promise((resolve, reject) => {
+        const game = window.roulette;
+        game.addEventListener('goal', (event) => resolve(event.detail.winners), { once: true });
+        if (!game.activatePreparedRound(token)) reject(new Error('ordinary start no longer current'));
+      }),
+    race.token
+  );
+  const status = async () => (await ledger()).filter((event) => event.drawId === drawId).map((event) => event.type);
+  // Reads must still return while Web Locks is waiting. No terminal event can
+  // commit until the other tab releases its claim.
+  expect(await status()).toEqual(['drawPrepared']);
+  expect(await peer.evaluate((token) => window.roulette.cancelPreparedRound(token), held.token)).toBe(true);
+  await expect.poll(status).toEqual(['drawPrepared', 'drawConfirmed']);
+  const result = (await ledger()).find((event) => event.type === 'drawConfirmed' && event.drawId === drawId);
+  expect(result.winners.map((winner) => winner.entryDisplayName)).toEqual(winners);
+  await page.reload();
+  await page.waitForFunction(() => window.roulette?.isReady);
+  expect(await status()).toEqual(['drawPrepared', 'drawConfirmed']);
+});

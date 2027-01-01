@@ -304,8 +304,7 @@ export class DrawTransactions {
       expectedWinnerParticipantIds,
       expectedWinnerMarbleIds,
     } = finish;
-    return this.session.run(async () => {
-      await this.session.ensureLoaded();
+    const outcome = this.session.runTerminal(drawId, async () => {
       if (!this.session.available && !this.session.history.ownsPreparation(drawId))
         return { confirmed: false, reason: this.session.error ?? DEFAULT_RECENT_ERROR };
       const draw = this.session.history.draw(drawId);
@@ -352,11 +351,11 @@ export class DrawTransactions {
       this.onConfirmed();
       return { confirmed: true };
     });
+    return outcome.then((result) => result ?? { confirmed: false, reason: 'Fairness draw is no longer prepared' });
   }
 
   async cancel(drawId: string, reason: string): Promise<void> {
-    await this.session.run(async () => {
-      await this.session.ensureLoaded();
+    await this.session.runTerminal(drawId, async () => {
       if (!this.session.available && !this.session.history.ownsPreparation(drawId)) return;
       const draw = this.session.history.draw(drawId);
       if (!draw || draw.status !== 'prepared') return;
@@ -396,30 +395,24 @@ export class DrawTransactions {
   private async finalizeUnclaimedDraw(drawId: string, terminal: FairnessReservationTerminalEvent): Promise<boolean> {
     const prepared = this.session.history.prepared(drawId);
     if (!prepared) return false;
-    const ownership = await this.session.acquire('draw-finalize', { drawId });
-    if (!ownership) throw new FairnessStateBusyError();
-    try {
-      this.session.diagnostic('draw.finalize.start', { drawId });
-      await this.session.refreshHistory();
-      if (!this.session.history.canSettle(drawId, prepared)) return false;
-      if (
-        terminal.type === 'drawConfirmed' &&
-        prepared.fairnessEnabledAtDraw &&
-        !strictPolicyStillCurrent(prepared, this.session.history.projection)
-      ) {
-        await this.session.appendTerminal({
-          ...createBaseEvent('drawCancelled', this.session.now, this.session.createId),
-          drawId,
-          reason: 'Fairness policy changed during the draw',
-        });
-        return false;
-      }
-      await this.session.appendTerminal(terminal);
-      this.session.diagnostic('draw.finalize.ready', { drawId });
-      return true;
-    } finally {
-      await this.session.release(ownership, 'finalize', { drawId });
+    this.session.diagnostic('draw.finalize.start', { drawId });
+    await this.session.refreshHistory();
+    if (!this.session.history.canSettle(drawId, prepared)) return false;
+    if (
+      terminal.type === 'drawConfirmed' &&
+      prepared.fairnessEnabledAtDraw &&
+      !strictPolicyStillCurrent(prepared, this.session.history.projection)
+    ) {
+      await this.session.appendTerminal({
+        ...createBaseEvent('drawCancelled', this.session.now, this.session.createId),
+        drawId,
+        reason: 'Fairness policy changed during the draw',
+      });
+      return false;
     }
+    await this.session.appendTerminal(terminal);
+    this.session.diagnostic('draw.finalize.ready', { drawId });
+    return true;
   }
 
   // A failed search has no claim. Record it only if its policy and roster

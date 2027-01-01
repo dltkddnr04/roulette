@@ -13,8 +13,13 @@ import {
   isCancellationError,
 } from './errors';
 import { FairnessJournal, loadHistorySnapshot } from './journal';
-import type { FairnessEvent } from './model';
-import { acquireFairnessDrawLock, type FairnessDrawOwnership, supportsFairnessDrawLock } from './ownership';
+import type { FairnessEvent, FairnessProjectedDraw } from './model';
+import {
+  acquireFairnessDrawLock,
+  type FairnessDrawOwnership,
+  supportsFairnessDrawLock,
+  waitForFairnessDrawLock,
+} from './ownership';
 import { ProfileDirectory } from './profiles';
 import { recoverInterruptedDraws } from './recovery';
 import { ReservationCatalog, type ReservationSnapshot, reviewReservations } from './reservations';
@@ -44,6 +49,8 @@ export class DurableFairnessSession {
   private readonly ownsStore: boolean;
   private readonly queue = new SerialOperations();
   private readonly reads = new Set<Promise<boolean>>();
+  private readonly waitingTerminals = new Set<Promise<unknown>>();
+  private readonly stopWaiting = new AbortController();
   private shutdown: Promise<void> | null = null;
   private changePending = false;
   private recoveryRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -118,6 +125,9 @@ export class DurableFairnessSession {
       // The next owner can recover a claim whose terminal transaction failed.
       this.markUnavailable(error);
     } finally {
+      this.stopWaiting.abort();
+      if (this.lock && this.reservations.ownsDraw) await this.release(this.lock, 'dispose');
+      await Promise.allSettled(this.waitingTerminals);
       if (this.lock) await this.release(this.lock, 'dispose');
       this.reservations.claimed.clear();
       this.reservations.clear();
@@ -206,6 +216,59 @@ export class DurableFairnessSession {
    * attempting to acquire that non-reentrant lock a second time. */
   run<T>(operation: () => Promise<T>): Promise<T> {
     return this.queue.run(operation);
+  }
+
+  /** The active claim has its own lock. A result from an earlier, unclaimed
+   * draw must not wait inside the local queue: the claim may need that queue
+   * to finish. Return the pending promise in a box to free this queue slot. */
+  async runTerminal<T>(drawId: string, operation: () => Promise<T>): Promise<T | undefined> {
+    const outcome = await this.queue.run(async () => {
+      await this.ensureLoaded();
+      const prepared = this.history.prepared(drawId);
+      if (!prepared || this.reservations.claimed.has(drawId)) return { value: await operation() };
+      const ownership = await this.acquire('draw-finalize', { drawId });
+      if (ownership) {
+        try {
+          return { value: await operation() };
+        } finally {
+          await this.release(ownership, 'finalize', { drawId });
+        }
+      }
+      const deferred = this.waitForTerminal(drawId, prepared, operation);
+      this.waitingTerminals.add(deferred);
+      return { deferred };
+    });
+    if (!outcome.deferred) return outcome.value;
+    try {
+      return await outcome.deferred;
+    } finally {
+      this.waitingTerminals.delete(outcome.deferred);
+    }
+  }
+
+  private async waitForTerminal<T>(
+    drawId: string,
+    prepared: FairnessProjectedDraw,
+    operation: () => Promise<T>
+  ): Promise<T | undefined> {
+    const profile = this.directory.activeId;
+    const signal = this.stopWaiting.signal;
+    const ownership = await waitForFairnessDrawLock(this.lock, signal);
+    if (!ownership) {
+      if (signal.aborted) throw new FairnessCancelledError();
+      throw new FairnessStateBusyError();
+    }
+    return this.queue.run(async () => {
+      try {
+        if (this.lock || profile !== this.directory.activeId || !this.history.canSettle(drawId, prepared)) return;
+        this.lock = ownership;
+        // The terminal transaction refreshes the durable journal again before
+        // writing. An identical ID in a replaced profile is not the same draw.
+        return await operation();
+      } finally {
+        await this.release(ownership, 'finalize', { drawId });
+      }
+    });
   }
 
   private async mutateNow<T>(purpose: string, operation: () => Promise<T>): Promise<T> {
