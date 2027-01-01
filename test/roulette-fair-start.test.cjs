@@ -179,3 +179,42 @@ test('a policy failure or a superseded storage response never starts an ordinary
   await game.start();
   assert.equal(calls.filter((x) => x[0] === 'active').length, 0);
 });
+
+test('a shared start exposes data only and accepts a token exactly once', async (t) => {
+  const { game, calls } = await fixture(t);
+  const offered = await game.prepareRoundForSharedStart();
+  assert.deepEqual(Object.keys(offered).sort(), ['generation', 'replay', 'token']);
+  const token = offered.token;
+  offered.token = 'mutated';
+  offered.generation++;
+  assert.equal(game.activatePreparedRound('mutated'), false);
+  assert.equal(game.activatePreparedRound(token), true);
+  assert.equal(game.activatePreparedRound(token), false);
+  assert.deepEqual(
+    calls.filter((entry) => entry[0] === 'active'),
+    [['active', 1]]
+  );
+  await game._roundHistory.cancel('test end');
+});
+
+test('late recording startup cannot hand an old caller the next host preparation', async (t) => {
+  const { game, store } = await fixture(t);
+  const pending = Promise.withResolvers();
+  const starting = Promise.withResolvers();
+  game._autoRecording = true;
+  game.startRecording = () => {
+    starting.resolve();
+    return pending.promise;
+  };
+  const original = game.prepareRoundForSharedStart();
+  await starting.promise;
+  await game.cancelPreparedRound(game._sharedPreparedRound.token);
+  game._autoRecording = false;
+  const next = await game.prepareRoundForSharedStart();
+  pending.resolve();
+  assert.equal(await original, null);
+  assert.equal(next.generation, 2);
+  assert.equal(await game.cancelPreparedRound(next.token), true);
+  assert.equal((await store.load()).filter((event) => event.type === 'drawCancelled').length, 2);
+  assert.deepEqual(await store.loadReservations(), []);
+});

@@ -87,3 +87,56 @@ test('cancelling a yielding replay prevents late completion resetting a newer ro
   assert.deepEqual(f.stats().resets, 1);
   assert.equal(f.stats().frames, 1);
 });
+
+test('a guest sample cannot replace a world prepared by the host', async () => {
+  const { game, stats } = fixture();
+  game._sharedPreparedRound = { token: 'reserved' };
+  await assert.rejects(
+    game.startSharedReplayCatchUp(replay, 1, playback, () => 0),
+    /preparation is in progress/
+  );
+  assert.equal(game._sharedPreparedRound.token, 'reserved');
+  assert.deepEqual(stats(), { tick: 0, resets: 0, snapshots: 0, frames: 0 });
+});
+
+test('setup failure releases catch-up and lets the next validated replay run', async () => {
+  const { game, stats } = fixture();
+  game._createStepCallbacks = () => {
+    throw new Error('step setup');
+  };
+  await assert.rejects(
+    game.startSharedReplayCatchUp(replay, 1, playback, () => 0),
+    /step setup/
+  );
+  assert.equal(game._catchUp, null);
+  game._createStepCallbacks = () => ({});
+  assert.equal(await game.startSharedReplayCatchUp(replay, 7, playback, () => 0), 7);
+  assert.equal(stats().resets, 1);
+});
+
+test('an interrupted local draw is cancelled only after the guest sample passes validation', async () => {
+  const { game } = fixture();
+  const cancelled = [];
+  game._roundSession.roundState = 'running';
+  game._cancelActiveFairnessDraw = (reason) => cancelled.push(reason);
+  await assert.rejects(game.startSharedReplayCatchUp(replay, -1, playback, () => 0));
+  assert.equal(cancelled.length, 0);
+  assert.equal(await game.startSharedReplayCatchUp(replay, 4, playback, () => 0), 4);
+  assert.equal(cancelled.length, 1);
+});
+
+test('a synchronous goal listener cannot overwrite the completed catch-up tick', async () => {
+  const { game } = fixture();
+  game._createStepCallbacks = (onGoal) => ({ onGoal });
+  const step = game._roundSession.advanceExactSteps;
+  game._roundSession.advanceExactSteps = (count, callbacks) => {
+    callbacks.onGoal({ winner: 'Alice', winners: ['Alice'] });
+    return step(count);
+  };
+  game.dispatchEvent = (event) => {
+    assert.equal(event.type, 'goal');
+    game._roundSession.getPhysicsTick = () => 0;
+  };
+  assert.equal(await game.startSharedReplayCatchUp(replay, 7, playback, () => 0), 7);
+  assert.equal(game.getPhysicsTick(), 0);
+});

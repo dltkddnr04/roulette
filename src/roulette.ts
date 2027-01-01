@@ -109,7 +109,7 @@ export class Roulette extends EventTarget {
   private _fairnessBatchPrecomputeDelay: number | null = null;
   private _pendingReplayRuleset: SimulationRuleset | null = null;
   private _applyingReplay = false;
-  private _sharedPreparedRound: (SharedPreparedRound & { activate: () => boolean }) | null = null;
+  private _sharedPreparedRound: SharedPreparedRound | null = null;
 
   private _lastTime?: number;
   private _idleGeneration?: number;
@@ -667,7 +667,8 @@ export class Roulette extends EventTarget {
     playback: SharedPlaybackState,
     elapsedSinceSampleProvider: () => number
   ): Promise<number> {
-    if (!this._roundSession.isInitialized) throw new Error('Roulette is not ready');
+    if (this._disposed || !this._roundSession.isInitialized) throw new Error('Roulette is not ready');
+    if (this._sharedPreparedRound) throw new Error('Shared round preparation is in progress');
     if (this._catchUp) throw new Error('Shared replay catch-up is already running');
     if (!Number.isSafeInteger(physicsTick) || physicsTick < 0) throw new Error('Shared physics tick is invalid');
     const validatedPlayback = validateSharedPlaybackState(playback);
@@ -676,15 +677,17 @@ export class Roulette extends EventTarget {
 
     const catchUp = new AbortController();
     this._catchUp = catchUp;
-    this._invalidateRecording();
-    this._presentationEffects.clear();
-    this._pendingReplayRuleset = null;
-    let goalDetail: { winner: string; winners: string[] } | null = null;
-    const callbacks = this._createStepCallbacks((detail) => {
-      goalDetail = detail;
-    });
-
     try {
+      if (this._fairnessStartPromise || this._roundSession.roundState === 'running') {
+        this._cancelActiveFairnessDraw('Local round was replaced by a shared replay');
+      }
+      this._invalidateRecording();
+      this._presentationEffects.clear();
+      this._pendingReplayRuleset = null;
+      let goalDetail: { winner: string; winners: string[] } | null = null;
+      const callbacks = this._createStepCallbacks((detail) => {
+        goalDetail = detail;
+      });
       this._roundSession.setSeed(descriptor.seed);
       this._roundSession.setSkillsEnabled(descriptor.skillsEnabled);
       this._roundSession.setMap(stages[descriptor.mapIndex]);
@@ -711,12 +714,13 @@ export class Roulette extends EventTarget {
       );
       if (catchUp.signal.aborted) throw new Error('Shared replay was cancelled');
 
+      const completedTick = this._roundSession.getPhysicsTick();
       this._roundSession.resetInterpolationSnapshots();
       this._lastTime = performance.now();
       this._catchUp = null;
       this._scheduleUpdateFrame();
       if (goalDetail) this.dispatchEvent(new CustomEvent('goal', { detail: goalDetail }));
-      return this._roundSession.getPhysicsTick();
+      return completedTick;
     } catch (error) {
       // A newer round may already own the simulation when a yield returns.
       if (this._catchUp === catchUp) this.cancelSharedReplayCatchUp();
@@ -749,8 +753,12 @@ export class Roulette extends EventTarget {
       this._startWithoutFairness(true, true);
     }
     // Complete recorder startup before the server chooses a shared start time.
-    if (this._sharedPreparedRound && this._autoRecording) await this.startRecording();
-    return this._sharedPreparedRound;
+    const prepared = this._sharedPreparedRound;
+    if (!prepared) return null;
+    if (this._autoRecording) await this.startRecording();
+    // A cancellation can complete and be followed by a different start while
+    // the recorder is pending. Do not hand a later start to this caller.
+    return this._sharedPreparedRound === prepared ? { ...prepared } : null;
   }
 
   /** Activate the exact local world returned by prepareRoundForSharedStart. */
@@ -758,7 +766,7 @@ export class Roulette extends EventTarget {
     const prepared = this._sharedPreparedRound;
     if (!prepared || prepared.token !== token) return false;
     this._sharedPreparedRound = null;
-    if (!prepared.activate()) return false;
+    if (!this._activateRound(prepared.generation)) return false;
     this._fairnessCoordinator.recordDiagnostic('shared-round.activate', { generation: prepared.generation });
     return true;
   }
@@ -895,18 +903,16 @@ export class Roulette extends EventTarget {
     try {
       this._recorder?.stopFinishingRound();
       this._camera.startFollowingMarbles();
-      const activate = () => this._activateRound(generation);
       if (deferActivation) {
         this._sharedPreparedRound = {
           token: createLocalRoundToken(),
           replay: this.exportReplay(),
           generation,
-          activate,
         };
       } else if (this._autoRecording) {
-        void this.startRecording().then(activate);
+        void this.startRecording().then(() => this._activateRound(generation));
       } else {
-        activate();
+        this._activateRound(generation);
       }
     } catch (error) {
       this._abortPreparedStart(generation, error);
