@@ -375,3 +375,26 @@ test('a plan is frozen at registration for workers that initialize after caller 
   assert.equal(configured().length, 2);
   assert.equal(configured()[1].requestWithoutSeed.stage.finish.y, 200);
 });
+
+test('denied idle scheduling cannot stall worker readiness behind a hidden frame', async (t) => {
+  const { pool, workers } = setup(t);
+  t.after(() => pool.dispose());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  pool.concurrency = 2;
+  globalThis.requestIdleCallback = () => {
+    throw new Error('restricted');
+  };
+  const previous = globalThis.requestAnimationFrame;
+  globalThis.requestAnimationFrame = () => 0;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = previous;
+  });
+  const ready = pool.waitForReadyConcurrency(2);
+  ready.catch(() => {});
+  workers[0].emit({ type: 'ready' });
+  t.mock.timers.tick(16);
+  assert.equal(workers.length, 2);
+  workers[1].emit({ type: 'ready' });
+  await ready;
+});

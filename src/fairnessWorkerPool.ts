@@ -5,6 +5,7 @@ import {
   type WorkerSetup,
 } from './fairness/workerProtocol';
 import { HeadlessSimulationCancelledError, type HeadlessSimulationRequest } from './headlessSimulation';
+import { scheduleBackgroundWork } from './utils/backgroundWork';
 import type { Seed } from './utils/random';
 
 export const MAX_FAIRNESS_WORKERS = 4;
@@ -146,7 +147,6 @@ export class FairnessWorkerPool {
   private resolveReady: (() => void) | null = null;
   private rejectReady: ((error: unknown) => void) | null = null;
   private failure: WorkerPoolUnavailableError | null = null;
-  private workerSpawnScheduled = false;
   private cancelScheduledSpawn: (() => void) | null = null;
   private planEpoch = 0;
 
@@ -425,30 +425,18 @@ export class FairnessWorkerPool {
   }
 
   private scheduleAdditionalWorker(): void {
-    if (this.failure || this.workerSpawnScheduled || this.slots.length >= this.concurrency) return;
+    if (this.failure || this.cancelScheduledSpawn || this.slots.length >= this.concurrency) return;
     if (this.slots.some((slot) => !slot.alive || !slot.ready)) return;
-    this.workerSpawnScheduled = true;
-
-    const spawn = () => {
-      this.workerSpawnScheduled = false;
-      this.cancelScheduledSpawn = null;
-      if (this.failure || this.slots.length >= this.concurrency) return;
-      if (this.slots.some((slot) => !slot.alive || !slot.ready)) return;
-      this.createWorkerSlot();
-    };
-
-    const idle = globalThis as unknown as {
-      requestIdleCallback?: (callback: () => void, options: { timeout: number }) => number;
-      cancelIdleCallback?: (id: number) => void;
-    };
-    if (typeof idle.requestIdleCallback === 'function') {
-      // A busy animation loop can otherwise defer extra slots indefinitely.
-      const id = idle.requestIdleCallback(spawn, { timeout: 1000 });
-      this.cancelScheduledSpawn = () => idle.cancelIdleCallback?.(id);
-    } else if (typeof setTimeout === 'function') {
-      const id = setTimeout(spawn, FAIRNESS_WORKER_WARMUP_DELAY_MS);
-      this.cancelScheduledSpawn = () => clearTimeout(id);
-    } else void Promise.resolve().then(spawn);
+    // Readiness can be awaited even when a hidden tab is not painting.
+    this.cancelScheduledSpawn = scheduleBackgroundWork(
+      () => {
+        this.cancelScheduledSpawn = null;
+        if (this.slots.some((slot) => !slot.alive || !slot.ready)) return;
+        this.createWorkerSlot();
+      },
+      FAIRNESS_WORKER_WARMUP_DELAY_MS,
+      'timer'
+    );
   }
 
   private startPlanSync(slot: WorkerSlot): Promise<void> {
@@ -732,7 +720,6 @@ export class FairnessWorkerPool {
     this.failure = error instanceof WorkerPoolUnavailableError ? error : new WorkerPoolUnavailableError();
     this.cancelScheduledSpawn?.();
     this.cancelScheduledSpawn = null;
-    this.workerSpawnScheduled = false;
     this.plans.clear();
     this.planEpoch++;
     this.rejectReady?.(this.failure);

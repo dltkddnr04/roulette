@@ -170,3 +170,28 @@ test('zero-valued handles and queued callbacks cannot restart a disposed frame l
     ['idle', 0],
   ]);
 });
+
+test('a host refusing cancellation cannot strand frame resources during teardown', (t) => {
+  const cancelled = [];
+  global.window = {
+    requestAnimationFrame: () => 0,
+    requestIdleCallback: () => 1,
+    cancelAnimationFrame: () => {
+      cancelled.push('frame');
+      throw new Error('restricted');
+    },
+    cancelIdleCallback: () => {
+      cancelled.push('idle');
+      throw new Error('restricted');
+    },
+  };
+  t.after(() => {
+    delete global.window;
+  });
+  const frames = new FrameScheduler(assert.fail, assert.fail);
+  frames.request();
+  frames.offerPhysics(100, 8, 1000, 1);
+  frames.dispose();
+  frames.dispose();
+  assert.deepEqual(cancelled, ['frame', 'idle']);
+});

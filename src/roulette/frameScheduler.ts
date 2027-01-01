@@ -57,9 +57,16 @@ export class FrameScheduler {
   };
 
   dispose(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    if (this.frame !== null) window.cancelAnimationFrame(this.frame);
-    if (this.idle !== null) window.cancelIdleCallback?.(this.idle);
+    // A refused cancellation must not interrupt teardown of the other
+    // callback or the world. Both callbacks also check disposed on entry.
+    try {
+      if (this.frame !== null) window.cancelAnimationFrame(this.frame);
+    } catch {}
+    try {
+      if (this.idle !== null) window.cancelIdleCallback?.(this.idle);
+    } catch {}
     this.frame = this.idle = null;
   }
 }
