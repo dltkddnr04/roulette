@@ -11,13 +11,14 @@ import type { BroadcastEntry } from './entries';
 export type StoredMember = Omit<RoomParticipant, 'source'> &
   (
     | { source?: undefined; resumeTokenHash: string }
-    | { source: Platform | 'soop'; marbles: number; identity: string; chatJoined: boolean }
+    | { source: Platform | 'soop'; marbles: number; identity: string; chatJoined: boolean; donationCredit?: number }
   );
 
 type Enrollment = {
   participants: StoredMember[];
   nextParticipantOrder: number;
   donationIds: string[];
+  chatIds: string[];
 };
 
 function distinctName(entry: BroadcastEntry, taken: Set<string>): string {
@@ -38,6 +39,7 @@ export function admitEntries(state: Enrollment, entries: readonly BroadcastEntry
   const byAccount = new Map<string, number>();
   const taken = new Set<string>();
   const receipts = new Set(state.donationIds);
+  const chats = new Set(state.chatIds);
   state.participants.forEach((member, index) => {
     if (member.source) byAccount.set(`${member.source}:${member.identity}`, index);
     taken.add(member.displayName.toLowerCase());
@@ -56,16 +58,23 @@ export function admitEntries(state: Enrollment, entries: readonly BroadcastEntry
     const existing = index === undefined ? undefined : state.participants[index];
     const viewer = existing?.source ? existing : undefined;
     const chat = entry.kind === 'chat';
-    if (chat ? viewer?.chatJoined : receipts.has(entry.eventId)) {
+    if (chat ? viewer?.chatJoined || chats.has(entry.eventId) : receipts.has(entry.eventId)) {
       skipped++;
       continue;
     }
-    const earned = (viewer?.marbles ?? 0) - (viewer?.chatJoined ? 1 : 0);
+    // Manual adjustments change the visible count without consuming or
+    // replenishing the viewer's automatic donation allowance.
+    const earned = viewer?.donationCredit ?? (viewer?.marbles ?? 0) - (viewer?.chatJoined ? 1 : 0);
     const grant = Math.min(available, chat ? 1 : Math.max(0, Math.min(entry.count, entry.cap - earned)));
     if (grant < entry.count) limited++;
     if (grant === 0) continue;
     if (viewer && index !== undefined) {
-      state.participants[index] = { ...viewer, marbles: viewer.marbles + grant, chatJoined: chat || viewer.chatJoined };
+      state.participants[index] = {
+        ...viewer,
+        marbles: viewer.marbles + grant,
+        chatJoined: chat || viewer.chatJoined,
+        ...(viewer.donationCredit !== undefined && !chat && { donationCredit: earned + grant }),
+      };
     } else {
       const displayName = distinctName(entry, taken);
       taken.add(displayName.toLowerCase());
@@ -81,17 +90,23 @@ export function admitEntries(state: Enrollment, entries: readonly BroadcastEntry
         chatJoined: chat,
       });
     }
-    if (!chat) {
+    if (chat) {
+      chats.add(entry.eventId);
+      state.chatIds.push(entry.eventId);
+    } else {
       receipts.add(entry.eventId);
       state.donationIds.push(entry.eventId);
     }
     available -= grant;
     added += grant;
   }
-  // At most 1,000 successful donations can fit before a reset. Keep the
-  // previous roster's receipts as well so a delayed delivery cannot refill it.
+  // Keep a bounded history across manual edits, removals and resets so a
+  // delayed duplicate delivery cannot immediately refill the roster.
   if (state.donationIds.length > SHARED_ROOM_MAX_PARTICIPANTS * 2) {
     state.donationIds = state.donationIds.slice(-SHARED_ROOM_MAX_PARTICIPANTS * 2);
+  }
+  if (state.chatIds.length > SHARED_ROOM_MAX_PARTICIPANTS * 2) {
+    state.chatIds = state.chatIds.slice(-SHARED_ROOM_MAX_PARTICIPANTS * 2);
   }
   return { added, skipped, limited };
 }

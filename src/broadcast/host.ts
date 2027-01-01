@@ -1,4 +1,5 @@
 import type { SharedRoomClient, SharedRoomClientEvent } from '../sharedRoomClient';
+import { hasRoomSource } from '../sharedRoomProtocol';
 import type { StreamSettings } from './control';
 import { LoginFailure, login } from './login';
 import { isPlatform, type Platform, platformIds, platforms } from './platforms';
@@ -66,7 +67,13 @@ export class BroadcastHost {
 
   private readonly onRoom = (event: Event) => {
     const detail = (event as CustomEvent<SharedRoomClientEvent>).detail;
-    if (detail.type === 'broadcast.warning') {
+    if (detail.type === 'snapshot' && !hasRoomSource(detail.snapshot.mode, 'broadcast')) {
+      for (const [source, link] of this.links) {
+        // An unfinished authorization is not a login we can resume.
+        if (this.state.connections[source].status === 'authorizing') this.disconnect(source);
+        else if (link.acknowledged) clearTimeout(link.timeout);
+      }
+    } else if (detail.type === 'broadcast.warning') {
       this.update({ limited: this.state.limited + detail.limited, failed: this.state.failed || detail.failed });
     } else if (detail.type === 'broadcast.status') {
       const link = this.links.get(detail.source);
@@ -185,9 +192,16 @@ export class BroadcastHost {
     this.stop(source, link.id);
     this.change(source, { status: 'idle' });
   }
-  clear() {
+  hasSessions() {
+    for (const source of this.links.keys()) if (this.state.connections[source].status !== 'authorizing') return true;
+    return false;
+  }
+  disconnectAll() {
+    for (const source of this.links.keys()) this.disconnect(source);
+  }
+  clear(expectedRevision: number) {
     if (this.lifetime.signal.aborted || this.room.status !== 'connected') return;
-    this.room.changeRoster('clear-broadcast');
+    this.room.changeRoster('clear-broadcast', expectedRevision);
     this.dismiss();
   }
   dismiss() {
@@ -196,7 +210,7 @@ export class BroadcastHost {
   dispose() {
     this.lifetime.abort();
     this.room.removeEventListener('room', this.onRoom);
-    for (const source of this.links.keys()) this.disconnect(source);
+    this.disconnectAll();
     this.pendingStops.clear();
     this.listeners.clear();
   }

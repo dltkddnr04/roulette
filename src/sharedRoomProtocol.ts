@@ -7,6 +7,7 @@
 
 import { parseControl, parseNotice, type StreamControl, type StreamNotice, validLinkId } from './broadcast/control';
 import { isPlatform, MAX_ENTRY_BATCH, type Platform, platformIds } from './broadcast/platforms';
+import { AVATAR_PAGE_SIZE, isQrAvatar, isRoomAvatar, type RoomAvatar } from './roomAvatar';
 import { isSimulationRuleset, type SimulationRuleset } from './simulationRules';
 
 // V6 makes QR access and streaming independent server-enforced options.
@@ -92,11 +93,28 @@ export function roomRoster(participants: readonly Pick<RoomParticipant, 'display
 
 export type RoundEntryPolicy = 'next' | 'pause';
 export type RoomSource = 'sharing' | 'broadcast';
-export type RoomMode = RoomSource | 'both';
-export type RoomRosterAction = 'open-qr' | 'close-qr' | 'clear-broadcast' | RoundEntryPolicy | RoomMode;
+// A host may put the room on standby while keeping its server-side logins.
+// Standby never accepts a participant, a race, or a new authorization.
+export type RoomMode = RoomSource | 'both' | 'standby';
+// A zero count removes exactly this viewer. expected guards against racing a
+// donation or another host adjustment while the editor is open.
+export type RoomViewerEdit = Readonly<{
+  type: 'edit-broadcast';
+  participantId: string;
+  expected: number;
+  marbles: number;
+}>;
+export type RoomRosterAction =
+  | 'open-qr'
+  | 'close-qr'
+  | 'clear-broadcast'
+  | 'clear-all'
+  | RoomViewerEdit
+  | RoundEntryPolicy
+  | RoomMode;
 
 export function isRoomMode(value: unknown): value is RoomMode {
-  return value === 'sharing' || value === 'broadcast' || value === 'both';
+  return value === 'sharing' || value === 'broadcast' || value === 'both' || value === 'standby';
 }
 
 export function hasRoomSource(mode: RoomMode | undefined, source: RoomSource): boolean {
@@ -168,6 +186,7 @@ export type RoomHelloMessage = Readonly<{
   resumeToken?: string;
   participantId?: string;
   displayName?: string;
+  avatar?: string;
   supportsPhysicsTickCatchUp?: true;
 }>;
 
@@ -228,10 +247,11 @@ export type RoomLeaveMessage = Readonly<{
 }>;
 
 export type RoomClientMessage =
+  | Readonly<{ type: 'avatar.sync' }>
   | Readonly<{ type: 'host.prepare'; requestId: string }>
   | Readonly<{ type: 'host.release'; requestId: string }>
   | StreamControl
-  | Readonly<{ type: 'host.roster'; action: RoomRosterAction }>
+  | Readonly<{ type: 'host.roster'; action: RoomRosterAction; expectedRevision?: number }>
   | RoomHelloMessage
   | RoomPingMessage
   | RoomHostScheduleMessage
@@ -338,6 +358,7 @@ export type RoomConnectionMessage = Readonly<{
 }>;
 
 export type RoomServerMessage =
+  | Readonly<{ type: 'room.avatars'; images: readonly RoomAvatar[]; more?: true }>
   | RoomRosterUpdate
   | StreamNotice
   | RoomSnapshotMessage
@@ -569,6 +590,15 @@ function parseHello(value: RecordLike): RoomHelloMessage | null {
   if (value.resumeToken !== undefined && !isValidToken(value.resumeToken)) return null;
   if (value.participantId !== undefined && !isValidToken(value.participantId)) return null;
   if (value.displayName !== undefined && !isValidRoomDisplayName(value.displayName)) return null;
+  if (
+    value.avatar !== undefined &&
+    (value.role !== 'guest' ||
+      !value.displayName ||
+      value.participantId ||
+      value.resumeToken ||
+      !isQrAvatar(value.avatar))
+  )
+    return null;
   if (value.supportsPhysicsTickCatchUp !== undefined && value.supportsPhysicsTickCatchUp !== true) return null;
 
   return {
@@ -580,6 +610,7 @@ function parseHello(value: RecordLike): RoomHelloMessage | null {
     ...(typeof value.resumeToken === 'string' ? { resumeToken: value.resumeToken } : {}),
     ...(typeof value.participantId === 'string' ? { participantId: value.participantId } : {}),
     ...(typeof value.displayName === 'string' ? { displayName: value.displayName } : {}),
+    ...(typeof value.avatar === 'string' ? { avatar: value.avatar } : {}),
     ...(value.supportsPhysicsTickCatchUp === true ? { supportsPhysicsTickCatchUp: true as const } : {}),
   } satisfies RoomHelloMessage;
 }
@@ -597,7 +628,7 @@ function parseRoomSnapshot(value: unknown): RoomSnapshot | null {
     (value.status !== 'open' && value.status !== 'closed' && value.status !== 'expired') ||
     !isRoomMode(value.mode) ||
     typeof value.joinsOpen !== 'boolean' ||
-    (value.mode === 'broadcast' && value.joinsOpen) ||
+    (!hasRoomSource(value.mode, 'sharing') && value.joinsOpen) ||
     (value.roundEntryPolicy !== undefined && value.roundEntryPolicy !== 'next' && value.roundEntryPolicy !== 'pause') ||
     !Array.isArray(value.participants) ||
     value.participants.length > SHARED_ROOM_MAX_PARTICIPANTS
@@ -751,15 +782,40 @@ export function parseRoomClientMessage(value: unknown): RoomClientMessage | null
   if (!isRecord(value) || typeof value.type !== 'string') return null;
 
   if (value.type === 'hello') return parseHello(value);
+  if (value.type === 'avatar.sync') return { type: 'avatar.sync' };
   if (value.type === 'host.prepare' || value.type === 'host.release') {
     return isValidRequestId(value.requestId) ? { type: value.type, requestId: value.requestId } : null;
   }
   if (value.type === 'host.roster') {
     const action = value.action;
+    if (value.expectedRevision !== undefined) {
+      if (
+        (action !== 'clear-broadcast' && action !== 'clear-all') ||
+        !isSafeInteger(value.expectedRevision) ||
+        value.expectedRevision < 0
+      )
+        return null;
+      return { type: 'host.roster', action, expectedRevision: value.expectedRevision };
+    }
+    if (isRecord(action) && action.type === 'edit-broadcast') {
+      const { participantId, expected, marbles } = action;
+      if (
+        !isValidToken(participantId) ||
+        !isSafeInteger(expected) ||
+        expected < 1 ||
+        expected > SHARED_ROOM_MAX_PARTICIPANTS ||
+        !isSafeInteger(marbles) ||
+        marbles < 0 ||
+        marbles > SHARED_ROOM_MAX_PARTICIPANTS
+      )
+        return null;
+      return { type: 'host.roster', action: { type: 'edit-broadcast', participantId, expected, marbles } };
+    }
     return isRoomMode(action) ||
       action === 'open-qr' ||
       action === 'close-qr' ||
       action === 'clear-broadcast' ||
+      action === 'clear-all' ||
       action === 'pause' ||
       action === 'next'
       ? { type: 'host.roster', action }
@@ -839,6 +895,21 @@ export function parseRoomClientMessage(value: unknown): RoomClientMessage | null
 export function parseRoomServerMessage(value: unknown): RoomServerMessage | null {
   if (!isRecord(value) || typeof value.type !== 'string') return null;
   if (value.type === 'broadcast.status' || value.type === 'broadcast.warning') return parseNotice(value);
+  if (value.type === 'room.avatars') {
+    if (
+      !Array.isArray(value.images) ||
+      !value.images.length ||
+      value.images.length > AVATAR_PAGE_SIZE ||
+      (value.more !== undefined && value.more !== true)
+    )
+      return null;
+    const images: RoomAvatar[] = [];
+    for (const item of value.images) {
+      if (!isRecord(item) || !isValidToken(item.participantId) || !isRoomAvatar(item.image)) return null;
+      images.push({ participantId: item.participantId, image: item.image });
+    }
+    return { type: 'room.avatars', images, ...(value.more && { more: true as const }) };
+  }
   if (value.type === 'roster.update') {
     const { roomCode, revision, updatedAt, expiresAt, people, marbles } = value;
     if (

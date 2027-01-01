@@ -86,6 +86,48 @@ export class MockProvider {
         scopes: ['user:read:chat', 'bits:read'],
       });
     }
+    if (
+      url.host === 'api.twitch.tv' &&
+      url.pathname === '/helix/users' &&
+      /^Bearer test-access-twitch(-renewed)?$/.test(auth) &&
+      req.headers.get('Client-Id') === 'twitchExample'
+    ) {
+      return Response.json({
+        data: url.searchParams.getAll('id').map((id) => ({
+          id,
+          profile_image_url: 'https://static-cdn.jtvnw.net/private-photo-profile_image-300x300.png',
+        })),
+      });
+    }
+    if (
+      url.host === 'openapi.chzzk.naver.com' &&
+      url.pathname === '/open/v1/channels' &&
+      req.headers.get('Client-Id') === 'chzzkExample' &&
+      req.headers.get('Client-Secret') === 'chzzkMockSecret'
+    ) {
+      return Response.json({
+        code: 200,
+        content: {
+          data: (url.searchParams.get('channelIds') ?? '').split(',').map((channelId) => ({
+            channelId,
+            channelImageUrl: 'https://nng-phinf.pstatic.net/private-photo.png',
+          })),
+        },
+      });
+    }
+    if (
+      url.href === 'https://static-cdn.jtvnw.net/private-photo-profile_image-70x70.png' ||
+      url.href === 'https://nng-phinf.pstatic.net/private-photo.png'
+    ) {
+      if (auth || req.headers.has('Client-Secret') || req.headers.has('Client-Id') || req.headers.has('Cookie'))
+        return denied();
+      const png =
+        'iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAFElEQVR4AWISOt34H4aZGJAACgcAAAD//yMmOXsAAAAGSURBVAMA43MHHpFR+BUAAAAASUVORK5CYII=';
+      return new Response(
+        Uint8Array.from(atob(png), (char) => char.charCodeAt(0)),
+        { headers: { 'Content-Type': 'image/png' } }
+      );
+    }
     if (url.href === 'https://eventsub.wss.twitch.tv/ws' && upgrade) {
       return this.socket('twitch', [
         JSON.stringify({

@@ -7,9 +7,25 @@ async function openSettings(page) {
 }
 
 async function expandSettings(page) {
-  await expect(page.locator('#in_names')).toBeVisible();
+  await expect(page.locator('#in_names, .participant-roster')).toBeVisible();
   const toggle = page.locator('.btn-toggle-settings');
   if ((await toggle.isVisible()) && (await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+}
+
+function rosterNames(page) {
+  return page.locator('.participant-roster .roster-row').evaluateAll((rows) =>
+    rows.map((row) => {
+      const name = row.querySelector('.roster-name').textContent;
+      const count = Number(row.querySelector('.roster-tools input')?.value ?? 1);
+      return count > 1 ? `${name}*${count}` : name;
+    })
+  );
+}
+
+async function expectRoster(page, expected, options) {
+  await expect(page.locator('.left .participant-roster')).toHaveCount(1);
+  await expect(page.locator('#in_names')).toHaveCount(0);
+  await expect.poll(() => rosterNames(page), options).toEqual(expected ? expected.split('\n') : []);
 }
 
 async function setSharing(page, enabled) {
@@ -28,6 +44,8 @@ async function createHost(page) {
   await setSharing(page, true);
   const code = await page.locator('.shared-room-code').innerText();
   await setBroadcast(page, true);
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
+  await page.locator('.broadcast-x').click();
   await expect(page.locator('dialog.broadcast')).toHaveCount(0);
   return code;
 }
@@ -106,6 +124,11 @@ test('sharing and broadcasting can be enabled independently and switched in the 
   await openSettings(page);
   await page.locator('#in_names').fill('Local');
   await setBroadcast(page, true);
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
+  await page.locator('.broadcast-x').click();
+  await page.locator('#settings-tabs-tab-general').click();
+  await page.locator('#settings-tabs-tab-broadcast').click();
+  await expect(page.locator('dialog.broadcast')).toHaveCount(0);
   await expect(page.locator('.shared-room-host, .shared-room-code, .settings-sharing-actions a')).toHaveCount(0);
   await expect(page.locator('#round-entry-policy')).toBeEnabled();
   expect(creations).toEqual(['broadcast']);
@@ -119,7 +142,7 @@ test('sharing and broadcasting can be enabled independently and switched in the 
   await link(page, 'toonation');
   await page.locator('.broadcast-x').click();
   await gift(page, 'mode-first', 'Runner', 2000);
-  await expect(page.locator('#in_names')).toHaveValue('Runner*2');
+  await expectRoster(page, 'Runner*2');
   const roomSocket = sockets.at(-1);
   const socketCount = sockets.length;
   await setSharing(page, true);
@@ -138,7 +161,7 @@ test('sharing and broadcasting can be enabled independently and switched in the 
   await guest.locator('#participant-display-name').fill('QR');
   await guest.locator('button[type=submit]').click();
   await expect(guest.locator('.shared-room-guest')).toBeVisible();
-  await expect(page.locator('#in_names')).toHaveValue('Runner*2\nQR');
+  await expectRoster(page, 'Runner*2\nQR');
   const joinedSocket = guestSocket;
   await setSharing(page, false);
   await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
@@ -148,13 +171,17 @@ test('sharing and broadcasting can be enabled independently and switched in the 
   await setSharing(page, true);
   await setBroadcast(page, false);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
-  await expect(page.locator('#in_names')).toHaveValue('Runner*2\nQR');
+  await expectRoster(page, 'Runner*2\nQR');
   await setSharing(page, false);
   await expect(page.locator('#in_names')).toHaveValue('Local');
   await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
   await setSharing(page, true);
   await expect(page.locator('.shared-room-code')).toBeVisible();
-  expect(creations.at(-1)).toBe('sharing');
+  // The last active mode can park a linked room. It returns to the
+  // editable local game, then reactivates the same authenticated tab.
+  expect(creations).toEqual(['broadcast']);
+  await expect(page.locator('.shared-room-code')).toHaveText(code);
+  await expectRoster(page, 'Runner*2\nQR');
   await expect(page.locator('#round-entry-policy')).toBeEnabled();
   await page.locator('#settings-tabs-tab-broadcast').click();
   await expect(page.locator('#chkBroadcast')).not.toBeChecked();
@@ -164,11 +191,11 @@ test('sharing and broadcasting can be enabled independently and switched in the 
 test('broadcast-only races run without a QR invitation or a sharing session', async ({ page }) => {
   await openSettings(page);
   await setBroadcast(page, true);
-  await page.locator('.broadcast-open').click();
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
   await link(page, 'toonation');
   await page.locator('.broadcast-x').click();
   await gift(page, 'stream-only', 'Runner', 2000);
-  await expect(page.locator('#in_names')).toHaveValue('Runner*2');
+  await expectRoster(page, 'Runner*2');
   await page.locator('#btnStart').click();
   await page.waitForFunction(() => roulette.roundState === 'running');
   await expect(page.locator('.shared-room-host, .shared-room-code')).toHaveCount(0);
@@ -253,7 +280,7 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   await gift(page, 'private-1', 'Moon', 4200);
   await gift(page, 'private-1', 'Moon', 4200);
   await expect.poll(() => page.evaluate(() => roulette.getCount())).toBe(11);
-  const names = (await page.locator('#in_names').inputValue()).split('\n');
+  const names = await rosterNames(page);
   expect(names).toContain('Moon*4');
   expect(names.filter((name) => name.startsWith('June'))).toHaveLength(2);
   expect(names).toHaveLength(3);
@@ -274,7 +301,21 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   const saved = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
   expect(saved).not.toMatch(/test-access|test-refresh|fixture-key|private-|!참가|"amount"|Bearer|MockSecret|"ticket"/);
   await page.locator('#settings-tabs-tab-broadcast').click();
-  await expect(page.locator('.broadcast-count')).toHaveText('3');
+  const labels = page.locator('.broadcast-open .broadcast-platform');
+  await expect(labels).toHaveText(['Twitch', '치지직', '투네이션']);
+  await page.setViewportSize({ width: 320, height: 740 });
+  await expandSettings(page);
+  for (const lang of ['en', 'ja', 'ko']) {
+    await page.locator('.language-picker select').selectOption(lang);
+    await expect(labels).toHaveText(
+      lang === 'ko' ? ['Twitch', '치지직', '투네이션'] : ['Twitch', 'CHZZK', 'Toonation']
+    );
+    const button = page.locator('.broadcast-open');
+    await expect(button).not.toContainText(/\d/);
+    expect(
+      await button.evaluate((el) => el.scrollWidth <= el.clientWidth + 1 && el.scrollHeight <= el.clientHeight + 1)
+    ).toBe(true);
+  }
   await setBroadcast(page, false);
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
   expect(errors).toEqual([]);
@@ -375,7 +416,7 @@ test('pause closes QR and donation entries for this race, then automatically acc
   await link(page, 'toonation');
   await page.locator('.broadcast-x').click();
   await gift(page, 'one', 'Runner', 2000);
-  await expect(page.locator('#in_names')).toHaveValue('Runner*2');
+  await expectRoster(page, 'Runner*2');
   await delayPreparation(page);
   await expect(page.locator('.shared-room-paused')).toBeVisible();
   await gift(page, 'paused', 'Not admitted', 4000);
@@ -393,7 +434,7 @@ test('pause closes QR and donation entries for this race, then automatically acc
   await guest.locator('button[type=submit]').click();
   await expect(guest.locator('.shared-room-guest')).toBeVisible();
   await gift(page, 'two', 'Runner', 3000);
-  await expect(page.locator('#in_names')).toHaveValue('Runner*5\nQR');
+  await expectRoster(page, 'Runner*5\nQR');
   await page.locator('#btnStart').click();
   await page.waitForFunction(() => roulette.roundState === 'running');
   await guest.waitForFunction(() => roulette.roundState === 'running');
@@ -412,7 +453,7 @@ test('the next-round option freezes the current replay and accepts new QR viewer
   await link(page, 'toonation');
   await page.locator('.broadcast-x').click();
   await gift(page, 'first', 'Runner', 2000);
-  await expect(page.locator('#in_names')).toHaveValue('Runner*2');
+  await expectRoster(page, 'Runner*2');
   await delayPreparation(page);
   const guest = await context.newPage();
   await guest.goto(`/join?room=${code}`);
@@ -427,7 +468,7 @@ test('the next-round option freezes the current replay and accepts new QR viewer
   for (const client of [page, guest])
     expect(await client.evaluate(() => roulette.exportReplay().participants)).toEqual(['Runner*2']);
   await page.evaluate(() => roulette.setSpeed(8));
-  await expect(page.locator('#in_names')).toHaveValue('Runner*5\nLate QR\nLate donor*2', { timeout: 45000 });
+  await expectRoster(page, 'Runner*5\nLate QR\nLate donor*2', { timeout: 45000 });
   await page.locator('#btnStart').click();
   for (const client of [page, guest]) {
     await client.waitForFunction(() => roulette.roundState === 'running' && roulette.getCount() === 8);
@@ -449,7 +490,7 @@ test('missing app keys leave the overlay usable, and clearing stream entries pre
   await guest.goto(`/join?room=${code}`);
   await guest.locator('#participant-display-name').fill('QR');
   await guest.locator('button[type=submit]').click();
-  await expect(page.locator('#in_names')).toHaveValue('QR');
+  await expectRoster(page, 'QR');
   await page.locator('.broadcast-open').click();
   const dialog = page.locator('dialog.broadcast');
   for (const id of ['twitch', 'chzzk']) {
@@ -461,14 +502,14 @@ test('missing app keys leave the overlay usable, and clearing stream entries pre
   }
   await link(page, 'toonation');
   await gift(page, 'first', 'Runner', 2500);
-  await expect(page.locator('#in_names')).toHaveValue('QR\nRunner*2');
+  await expectRoster(page, 'QR\nRunner*2');
   await dialog.locator('.broadcast-reset').click();
   await gift(page, 'queued', 'Other', 1000);
   await dialog.locator('.broadcast-reset').click();
-  await expect(page.locator('#in_names')).toHaveValue('QR');
+  await expectRoster(page, 'QR');
   await gift(page, 'first', 'Runner', 2500);
   await gift(page, 'fresh', 'After', 1900);
-  await expect(page.locator('#in_names')).toHaveValue('QR\nAfter');
+  await expectRoster(page, 'QR\nAfter');
   await dialog.locator('.broadcast-stop').click();
   await expect.poll(async () => (await provider(page)).active).toEqual([]);
 });
@@ -483,18 +524,315 @@ test('editing a live donation unit keeps the previous rule until commit and neve
   await unit.fill('');
   await unit.pressSequentially('2');
   await gift(page, 'first', 'One', 2200);
-  await expect(page.locator('#in_names')).toHaveValue('One*2');
+  await expectRoster(page, 'One*2');
   await unit.pressSequentially('000');
   await unit.press('Enter');
   await expect(page.locator('.broadcast-connection output')).toHaveText('연결됨');
   await cap.fill('4');
   await cap.press('Enter');
   await gift(page, 'second', 'One', 9000);
-  await expect(page.locator('#in_names')).toHaveValue('One*4');
+  await expectRoster(page, 'One*4');
   await expect(page.locator('.broadcast-warning')).toBeVisible();
   await gift(page, 'third', 'Two', 2400);
-  await expect(page.locator('#in_names')).toHaveValue('One*4\nTwo');
+  await expectRoster(page, 'One*4\nTwo');
   await unit.fill('0');
   await unit.press('Enter');
   await expect(unit).toHaveValue('2000');
+});
+
+test('switching broadcast mode off and on resumes the same login while releasing the local controls', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  await fakeLogins(context, baseURL);
+  await openSettings(page);
+  await page.locator('#in_names').fill('Local');
+  await setBroadcast(page, true);
+  await expect(page.locator('#btnShuffle')).toBeDisabled();
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
+  await link(page, 'twitch');
+  await link(page, 'chzzk');
+  await page.locator('.broadcast-x').click();
+  const baseline = await provider(page);
+  await provider(
+    page,
+    'twitch',
+    events.twitch.map((frame) => frame.replaceAll('private-acct', '72567195'))
+  );
+  await expectRoster(page, 'June*4');
+  await expect.poll(() => page.evaluate(() => !!roulette.roomPhotos.find('June'))).toBe(true);
+  const original = await page.evaluate(() => roulette.exportReplay());
+  await expect(page.locator('#btnShuffle')).toBeEnabled();
+  await page.locator('#btnShuffle').click();
+  const shuffled = await page.evaluate(() => roulette.exportReplay());
+  expect(shuffled.seed).not.toEqual(original.seed);
+  expect(shuffled.participants).toEqual(original.participants);
+  expect(JSON.stringify(shuffled)).not.toMatch(/data:image|72567195|private-|static-cdn/);
+  await setBroadcast(page, false);
+  await expect(page.locator('.paused-broadcast')).toBeVisible();
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
+  await expect(page.locator('#in_names')).toHaveValue('Local');
+  await expect(page.locator('#in_names')).toBeEditable();
+  await page.locator('#in_names').fill('Local2,June');
+  await page.locator('#btnShuffle').click();
+  expect(await page.evaluate(() => !!roulette.roomPhotos.find('June'))).toBe(false);
+  await setBroadcast(page, true);
+  await expect(page.locator('.broadcast-platform')).toHaveText(['Twitch', '치지직']);
+  await expect(page.locator('dialog.broadcast')).toHaveCount(0);
+  expect((await provider(page)).exchanges).toBe(baseline.exchanges);
+  await expectRoster(page, 'June*4');
+  await expect(page.locator('#in_names')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => !!roulette.roomPhotos.find('June'))).toBe(true);
+  await provider(page, 'chzzk', events.chzzk);
+  await expectRoster(page, 'June*4\nJune (CHZZK)*3');
+  await expect.poll(() => page.evaluate(() => !!roulette.roomPhotos.find('June (CHZZK)'))).toBe(true);
+  await setSharing(page, true);
+  const code = await page.locator('.shared-room-code').innerText();
+  await setBroadcast(page, false);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
+  await setBroadcast(page, true);
+  await expect(page.locator('.broadcast-platform')).toHaveText(['Twitch', '치지직']);
+  await expect(page.locator('dialog.broadcast')).toHaveCount(0);
+  expect((await provider(page)).exchanges).toBe(baseline.exchanges);
+  await expect(page.locator('.shared-room-code')).toHaveText(code);
+  await setSharing(page, false);
+  await setBroadcast(page, false);
+  await expect(page.locator('#in_names')).toHaveValue('Local2\nJune');
+  await page.locator('.paused-broadcast button').click();
+  await expect(page.locator('.paused-broadcast')).toHaveCount(0);
+  await setBroadcast(page, true);
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
+  await page.locator('.broadcast-x').click();
+  await expect(page.locator('.broadcast-platform')).toHaveCount(0);
+  await expectRoster(page, '');
+  await setBroadcast(page, false);
+});
+
+test('the broadcast tab edits individual counts, removes viewers and resets either roster without ending the stream', async ({
+  page,
+  context,
+}) => {
+  const code = await createHost(page);
+  const guest = await context.newPage();
+  await guest.goto(`/join?room=${code}`);
+  await guest.locator('#participant-display-name').fill('QR');
+  await page.evaluate(() => {
+    const main = roulette._renderer.canvas.getContext('2d');
+    const draw = main.drawImage.bind(main);
+    window.photoDraws = 0;
+    main.drawImage = (image, ...args) => {
+      if (image && image === roulette.roomPhotos.find('QR')) window.photoDraws++;
+      return draw(image, ...args);
+    };
+  });
+  const png = await guest.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 200;
+    canvas.height = 150;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fc1818';
+    ctx.fillRect(0, 0, 200, 150);
+    return canvas.toDataURL().split(',')[1];
+  });
+  await guest
+    .locator('#participant-photo')
+    .setInputFiles({ name: 'red.png', mimeType: 'image/png', buffer: Buffer.from(png, 'base64') });
+  await expect(guest.locator('.participant-photo-preview img')).toBeVisible();
+  await guest.locator('button[type=submit]').click();
+  await expect(guest.locator('.shared-room-guest')).toBeVisible();
+  await expectRoster(page, 'QR');
+  for (const client of [page, guest]) {
+    await expect
+      .poll(() =>
+        client.evaluate(() => {
+          const canvas = window.roulette?.roomPhotos.find('QR');
+          if (!canvas) return false;
+          const ctx = canvas.getContext('2d');
+          const center = ctx.getImageData(48, 48, 1, 1).data;
+          return canvas.width === 96 && center[0] > 220 && center[1] < 55 && ctx.getImageData(1, 1, 1, 1).data[3] === 0;
+        })
+      )
+      .toBe(true);
+    expect(await client.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toContain('data:image');
+  }
+  await expect.poll(() => page.evaluate(() => window.photoDraws)).toBeGreaterThan(0);
+  await page.locator('#show-member-photos').uncheck();
+  await expect.poll(() => page.evaluate(() => !!roulette.roomPhotos.find('QR'))).toBe(false);
+  await page.locator('#show-member-photos').check();
+  await expect.poll(() => page.evaluate(() => !!roulette.roomPhotos.find('QR'))).toBe(true);
+  await page.locator('.broadcast-open').click();
+  await link(page, 'toonation');
+  await page.locator('.broadcast-x').click();
+  await provider(page, 'toonation', [events.gift('a', 'Alex', 2000), events.gift('b', 'Bob', 1000)]);
+  await expectRoster(page, 'QR\nAlex*2\nBob');
+  const panel = page.locator('.participant-roster');
+  const reset = page.locator('.broadcast-reset-actions');
+  await expect(panel.locator('.roster-row')).toHaveCount(3);
+  await expect(panel.locator('.roster-row').first().locator('.roster-portrait canvas')).toBeVisible();
+  await expect(panel.locator('.roster-single')).toHaveText('×1');
+  await page.locator('#settings-tabs-tab-general').click();
+  await expect(panel).toBeVisible();
+  const row = panel.locator('.roster-row').filter({ hasText: 'Alex' });
+  await row.getByRole('button', { name: 'Alex 구슬 수 늘리기' }).click();
+  await expectRoster(page, 'QR\nAlex*3\nBob');
+  await row.getByRole('button', { name: 'Alex 구슬 수 줄이기' }).click();
+  await expectRoster(page, 'QR\nAlex*2\nBob');
+  await row.getByRole('spinbutton').fill('12');
+  await row.getByRole('button', { name: '적용' }).click();
+  await expectRoster(page, 'QR\nAlex*12\nBob');
+  await gift(page, 'c', 'Alex', 1000);
+  await expectRoster(page, 'QR\nAlex*13\nBob');
+  await panel.getByRole('button', { name: '참가자 검색' }).click();
+  await panel.getByRole('searchbox').fill('Alex');
+  await expect(panel.locator('.roster-row')).toHaveCount(1);
+  const confirm = page.locator('.roster-confirm').getByRole('button', { name: '확인' });
+  await row.locator('.roster-delete').click();
+  await panel.getByRole('button', { name: '취소' }).click();
+  await panel.getByRole('searchbox').fill('');
+  await expectRoster(page, 'QR\nAlex*13\nBob');
+  await row.locator('.roster-delete').click();
+  await confirm.click();
+  await expectRoster(page, 'QR\nBob');
+  await page.locator('#settings-tabs-tab-broadcast').click();
+  await reset.getByRole('button', { name: '방송 참가자 초기화' }).click();
+  await confirm.click();
+  await expectRoster(page, 'QR');
+  expect(await page.evaluate(() => !!roulette.roomPhotos.find('QR'))).toBe(true);
+  await gift(page, 'after-clear', 'Bob', 2000);
+  await expectRoster(page, 'QR\nBob*2');
+  const seed = await page.evaluate(() => roulette.getSeed());
+  await page.locator('#btnShuffle').click();
+  expect(await page.evaluate(() => roulette.getSeed())).not.toEqual(seed);
+  await expectRoster(page, 'QR\nBob*2');
+  expect(await page.evaluate(() => !!roulette.roomPhotos.find('QR'))).toBe(true);
+  await reset.getByRole('button', { name: '전체 명단 초기화' }).click();
+  await confirm.click();
+  await expectRoster(page, '');
+  await expect(page.locator('#btnShuffle')).toBeDisabled();
+  await expect(guest.locator('.shared-room-error')).toContainText('명단이 초기화');
+  expect(await page.evaluate(() => !!roulette.roomPhotos.find('QR'))).toBe(false);
+  await expect(page.locator('.shared-room-code')).toHaveText(code);
+  await expect(page.locator('.broadcast-open .broadcast-platform')).toHaveText(['투네이션']);
+  await guest.locator('.shared-room-guest button').click();
+  await expect(guest.locator('#participant-display-name')).toBeVisible();
+  await guest.locator('#participant-display-name').fill('QR');
+  await guest.locator('button[type=submit]').click();
+  await expectRoster(page, 'QR');
+  expect(await page.evaluate(() => !!roulette.roomPhotos.find('QR'))).toBe(false);
+  await gift(page, 'fresh', 'Bob', 3000);
+  await expectRoster(page, 'QR\nBob*3');
+  await setBroadcast(page, false);
+  await page.locator('.paused-broadcast button').click();
+  await setSharing(page, false);
+});
+
+test('the in-place roster scrolls within its parent, supports long lists and leaves the local editor untouched', async ({
+  page,
+}) => {
+  await openSettings(page);
+  const local = await page.locator('#in_names').inputValue();
+  await setBroadcast(page, true);
+  await expect(page.locator('.left textarea')).toHaveCount(0);
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
+  await link(page, 'toonation');
+  await page.locator('.broadcast-x').click();
+  const frames = Array.from({ length: 65 }, (_, i) => events.gift(`item-${i}`, `Guest${i + 1}`, 1000));
+  await provider(page, 'toonation', frames);
+  await expect(page.locator('.roster-total')).toContainText('65명');
+  await expect(page.locator('.roster-row')).toHaveCount(30);
+  await page.locator('.roster-pages button').last().click();
+  await expect(page.locator('.roster-name').first()).toHaveText('Guest31');
+  await page.locator('.roster-search-toggle').click();
+  await page.locator('.roster-search input').fill('Guest65');
+  await expect(page.locator('.roster-name')).toHaveText('Guest65');
+  await page.locator('.roster-search-toggle').click();
+  for (const [width, height] of [
+    [1365, 850],
+    [820, 680],
+    [390, 844],
+    [320, 568],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const layout = await page.evaluate(() => {
+      const bounds = (selector) => document.querySelector(selector).getBoundingClientRect();
+      const panel = bounds('#settings');
+      const left = bounds('.has-roster');
+      const right = bounds('.settings-panel');
+      const list = document.querySelector('.roster-list');
+      const before = bounds('#btnStart');
+      list.scrollTop = list.scrollHeight;
+      return {
+        spare: Math.abs(left.height - right.height),
+        listHeight: list.clientHeight,
+        scroll: list.scrollTop,
+        leftOverflow: left.right > panel.right + 1 || left.left < panel.left - 1,
+        overflow: list.scrollWidth - list.clientWidth,
+        pinned:
+          before.bottom === bounds('#btnStart').bottom &&
+          before.bottom <= panel.bottom &&
+          before.bottom <= window.innerHeight,
+      };
+    });
+    if (width > 750) expect(layout.spare).toBeLessThanOrEqual(1);
+    expect(layout.listHeight).toBeGreaterThan(30);
+    expect(layout.scroll).toBeGreaterThan(0);
+    expect(layout.leftOverflow).toBe(false);
+    expect(layout.overflow).toBeLessThanOrEqual(1);
+    expect(layout.pinned).toBe(true);
+  }
+  await expandSettings(page);
+  await setBroadcast(page, false);
+  await expect(page.locator('#in_names')).toHaveValue(local.replaceAll(',', '\n'));
+  await page.locator('.paused-broadcast button').click();
+});
+
+test('a returning host receives paged viewer photos once without retaining the previous platform login', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  await fakeLogins(context, baseURL);
+  await openSettings(page);
+  await setBroadcast(page, true);
+  await expect(page.locator('dialog.broadcast')).toBeVisible();
+  await link(page, 'twitch');
+  await page.locator('.broadcast-x').click();
+  const frames = Array.from({ length: 45 }, (_, index) => {
+    const frame = JSON.parse(events.twitch[0]);
+    frame.metadata.message_id = `receipt${index}`;
+    Object.assign(frame.payload.event, {
+      message_id: `item${index}`,
+      chatter_user_id: String(9382001 + index),
+      chatter_user_name: `Viewer${index + 1}`,
+    });
+    return JSON.stringify(frame);
+  });
+  await provider(page, 'twitch', frames);
+  const allPhotos = () =>
+    page.evaluate(() =>
+      Array.from({ length: 45 }, (_, i) => !!window.roulette?.roomPhotos?.find(`Viewer${i + 1}`)).every(Boolean)
+    );
+  await expect.poll(allPhotos, { timeout: 20000 }).toBe(true);
+  const pages = [];
+  page.on('websocket', (socket) =>
+    socket.on('framereceived', ({ payload }) => {
+      const message = JSON.parse(payload.toString());
+      if (message.type === 'room.avatars') pages.push(message.images.length);
+    })
+  );
+  await page.reload();
+  await expandSettings(page);
+  await expect.poll(allPhotos, { timeout: 20000 }).toBe(true);
+  expect(pages).toEqual([20, 20, 5]);
+  await expect(page.locator('.roster-portrait canvas')).toHaveCount(30);
+  await page.locator('#settings-tabs-tab-broadcast').click();
+  await expect(page.locator('.broadcast-platform, dialog.broadcast')).toHaveCount(0);
+  await expect.poll(async () => (await provider(page)).active).toEqual([]);
+  await page.locator('#show-member-photos').uncheck();
+  await expect(page.locator('.roster-portrait canvas')).toHaveCount(0);
+  await setBroadcast(page, false);
+  await expect(page.locator('#in_names')).toBeEditable();
+  expect(await page.evaluate(() => !!roulette.roomPhotos.find('Viewer1'))).toBe(false);
 });

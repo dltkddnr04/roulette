@@ -78,7 +78,8 @@ function generateHostToken(): string {
 async function createRoom(url: URL, env: Env): Promise<Response> {
   const modes = url.searchParams.getAll('mode');
   const mode = modes[0] ?? 'sharing';
-  if (modes.length > 1 || !isRoomMode(mode)) return jsonError('invalid_mode', 'Invalid room mode', 400);
+  if (modes.length > 1 || !isRoomMode(mode) || mode === 'standby')
+    return jsonError('invalid_mode', 'Invalid room mode', 400);
   for (let attempt = 0; attempt < MAX_CREATE_ATTEMPTS; attempt += 1) {
     let roomCode: string;
     let hostToken: string;

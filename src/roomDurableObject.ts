@@ -6,6 +6,7 @@ import type { BroadcastEntry, EntryTarget } from './broadcast/server/entries';
 import { reply } from './broadcast/server/http';
 import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
+import { AVATAR_PAGE_SIZE, type RoomAvatar } from './roomAvatar';
 import {
   entriesPaused,
   hasRoomSource,
@@ -60,6 +61,8 @@ type SocketAttachment = Readonly<{
   role: RoomRole;
   broadcastSession?: string;
   authenticated: boolean;
+  // Undefined until this socket subscribes. -1 marks a completed initial sync.
+  avatarCursor?: number;
   participantId?: string;
   supportsPhysicsTickCatchUp?: true;
 }>;
@@ -97,6 +100,7 @@ type PersistedRoomState = {
   preparation?: { id: string; expiresAt: number; roster: string[] };
   participants: StoredMember[];
   donationIds: string[];
+  chatIds: string[];
   pendingSyncRequests: PersistedSyncRequest[];
   hostTokenHash: string;
   nextParticipantOrder: number;
@@ -348,7 +352,7 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
     (value.status !== 'open' && value.status !== 'closed' && value.status !== 'expired') ||
     typeof value.joinsOpen !== 'boolean' ||
     !isRoomMode(mode) ||
-    (mode === 'broadcast' && value.joinsOpen) ||
+    (!hasRoomSource(mode, 'sharing') && value.joinsOpen) ||
     (value.roundEntryPolicy !== undefined && value.roundEntryPolicy !== 'next' && value.roundEntryPolicy !== 'pause') ||
     !Array.isArray(value.participants) ||
     value.participants.length > SHARED_ROOM_MAX_PARTICIPANTS ||
@@ -362,12 +366,10 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
   }
 
   const donationIds = value.donationIds === undefined ? [] : value.donationIds;
-  if (
-    !Array.isArray(donationIds) ||
-    donationIds.length > SHARED_ROOM_MAX_PARTICIPANTS * 2 ||
-    !donationIds.every(isValidHash)
-  )
-    return null;
+  const chatIds = value.chatIds === undefined ? [] : value.chatIds;
+  const validReceipts = (ids: unknown): ids is string[] =>
+    Array.isArray(ids) && ids.length <= SHARED_ROOM_MAX_PARTICIPANTS * 2 && ids.every(isValidHash);
+  if (!validReceipts(donationIds) || !validReceipts(chatIds)) return null;
   const participants: StoredMember[] = [];
   for (const participant of value.participants) {
     if (!isRecord(participant)) return null;
@@ -393,7 +395,11 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
       isValidHash(participant.identity) &&
       isSafeInteger(participant.marbles) &&
       participant.marbles > 0 &&
-      typeof participant.chatJoined === 'boolean'
+      typeof participant.chatJoined === 'boolean' &&
+      (participant.donationCredit === undefined ||
+        (isSafeInteger(participant.donationCredit) &&
+          participant.donationCredit >= 0 &&
+          participant.donationCredit <= SHARED_ROOM_MAX_PARTICIPANTS))
     ) {
       participants.push({
         ...base,
@@ -401,6 +407,7 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
         identity: participant.identity,
         marbles: participant.marbles,
         chatJoined: participant.chatJoined,
+        ...(participant.donationCredit !== undefined && { donationCredit: participant.donationCredit }),
       });
     } else return null;
   }
@@ -452,6 +459,7 @@ function parsePersistedState(value: unknown): PersistedRoomState | null {
     joinsOpen: value.joinsOpen,
     roundEntryPolicy: value.roundEntryPolicy ?? 'next',
     donationIds,
+    chatIds,
     participants,
     pendingSyncRequests,
     hostTokenHash: value.hostTokenHash,
@@ -493,6 +501,7 @@ function attachmentRole(value: unknown): SocketAttachment {
   return {
     role,
     authenticated: value.authenticated,
+    ...(isSafeInteger(value.avatarCursor) && value.avatarCursor >= -1 && { avatarCursor: value.avatarCursor }),
     ...(role === 'host' && validLinkId(value.broadcastSession) && { broadcastSession: value.broadcastSession }),
     ...(typeof participantId === 'string' ? { participantId } : {}),
     ...(supportsPhysicsTickCatchUp === true ? { supportsPhysicsTickCatchUp: true as const } : {}),
@@ -517,12 +526,18 @@ export class RoomDurableObject {
 
   private streams?: RoomStreams;
   private admission: EntryTarget['currentSnapshot'] = null;
+  private profileTargets?: { expiresAt: number; viewers: Map<string, StoredMember> };
 
   constructor(
     private readonly state: DurableObjectStateLike,
     private readonly env: BroadcastBindings = {}
   ) {
     this.ensureTable();
+    // Keeping photos outside room_state makes all non-photo snapshots, hot
+    // roster updates, replay descriptors and alarm writes independent of size.
+    this.state.storage.sql.exec(`CREATE TABLE IF NOT EXISTS room_avatars (
+      seq INTEGER PRIMARY KEY, participantId TEXT NOT NULL, image TEXT NOT NULL, broadcast INTEGER NOT NULL
+    )`);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -698,6 +713,14 @@ export class RoomDurableObject {
   }
 
   private updateAdmission(state: PersistedRoomState) {
+    // A burst can finish hundreds of downloads between roster writes. Index
+    // the committed viewers once instead of reparsing the room for every photo.
+    this.profileTargets = undefined;
+    if (state.status === 'open' && hasRoomSource(state.mode, 'broadcast')) {
+      const viewers = new Map<string, StoredMember>();
+      for (const member of state.participants) if (member.source) viewers.set(member.participantId, member);
+      this.profileTargets = { expiresAt: state.expiresAt, viewers };
+    }
     this.admission = {
       status: state.status,
       roundEntryPolicy: state.roundEntryPolicy,
@@ -719,6 +742,7 @@ export class RoomDurableObject {
 
   private deleteState(): void {
     this.ensureTable();
+    this.state.storage.sql.exec('DELETE FROM room_avatars');
     this.state.storage.sql.exec(`DELETE FROM ${ROOM_STATE_TABLE} WHERE id = ?`, ROOM_STATE_ID);
   }
 
@@ -729,7 +753,7 @@ export class RoomDurableObject {
       return jsonError('invalid_request', 'Room creation payload is invalid', 400);
     }
     const mode = body.mode === undefined ? 'sharing' : body.mode;
-    if (!isValidRoomCode(body.roomCode) || !isFiniteNumber(body.expiresAt) || !isRoomMode(mode)) {
+    if (!isValidRoomCode(body.roomCode) || !isFiniteNumber(body.expiresAt) || !isRoomMode(mode) || mode === 'standby') {
       return jsonError('invalid_request', 'Room creation payload is invalid', 400);
     }
 
@@ -754,12 +778,14 @@ export class RoomDurableObject {
       joinsOpen: hasRoomSource(mode, 'sharing'),
       roundEntryPolicy: 'next',
       donationIds: [],
+      chatIds: [],
       participants: [],
       pendingSyncRequests: [],
       hostTokenHash,
       nextParticipantOrder: 0,
       nextSequence: 0,
     };
+    this.state.storage.sql.exec('DELETE FROM room_avatars');
     this.writeState(state);
     await this.scheduleAlarm(state);
     return jsonResponse({
@@ -835,7 +861,9 @@ export class RoomDurableObject {
     }
 
     const attachment = this.getAttachment(socket);
-    if (message.type === 'host.broadcast') {
+    if (message.type === 'avatar.sync') {
+      this.syncAvatars(socket, attachment);
+    } else if (message.type === 'host.broadcast') {
       if (!this.requireHost(socket, attachment) || !attachment.broadcastSession) return;
       const state = this.readState();
       if (!state || state.status !== 'open' || state.expiresAt <= Date.now()) {
@@ -843,6 +871,10 @@ export class RoomDurableObject {
         return;
       }
       if (!hasRoomSource(state.mode, 'broadcast')) {
+        if (message.action === 'stop' && this.streams?.tab === attachment.broadcastSession) {
+          this.streams.control(message);
+          return;
+        }
         this.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
         return;
       }
@@ -1202,6 +1234,8 @@ export class RoomDurableObject {
           return;
         }
       }
+      this.sendError(socket, 'roster_cleared', 'Your entry is no longer in the room. Join again to participate.');
+      return;
     }
 
     if (entriesPaused(state) || !state.joinsOpen) {
@@ -1251,7 +1285,64 @@ export class RoomDurableObject {
     const snapshot = this.snapshot(state);
     this.send(socket, { type: 'joined', participantId, resumeToken, snapshot });
     this.broadcastRoster(state, [participant], socket);
+    if (message.avatar) this.storeAvatar(participant, message.avatar);
     await this.scheduleAlarm(state);
+  }
+
+  private storeAvatar(member: StoredMember, image: string): void {
+    const { participantId, order } = member;
+    this.state.storage.sql.exec(
+      'INSERT OR REPLACE INTO room_avatars (seq, participantId, image, broadcast) VALUES (?, ?, ?, ?)',
+      order,
+      participantId,
+      image,
+      member.source ? 1 : 0
+    );
+    this.broadcast({ type: 'room.avatars', images: [{ participantId, image }] });
+  }
+
+  private syncAvatars(socket: RoomWebSocket, attachment: SocketAttachment): void {
+    // The cursor belongs to the authenticated socket, not the request. A
+    // subscriber cannot repeatedly request the same large initial page.
+    if (!attachment.authenticated || attachment.avatarCursor === -1) return;
+    const room = this.readState();
+    if (!room || room.status !== 'open' || room.expiresAt <= Date.now()) return;
+    if (
+      attachment.role === 'guest' &&
+      (!hasRoomSource(room.mode, 'sharing') ||
+        !room.participants.some((member) => member.participantId === attachment.participantId))
+    )
+      return;
+    const rows = rowsFromSqlResult(
+      this.state.storage.sql.exec(
+        'SELECT seq, participantId, image FROM room_avatars WHERE seq > ? ORDER BY seq LIMIT ?',
+        attachment.avatarCursor ?? -1,
+        AVATAR_PAGE_SIZE + 1
+      )
+    );
+    const images: RoomAvatar[] = [];
+    let bytes = 0;
+    let cursor = -1;
+    let more = false;
+    for (const row of rows) {
+      if (
+        !isRecord(row) ||
+        !isSafeInteger(row.seq) ||
+        typeof row.participantId !== 'string' ||
+        typeof row.image !== 'string'
+      )
+        continue;
+      // Base64 data and our generated IDs are ASCII. Leave ample JSON overhead.
+      if (images.length === AVATAR_PAGE_SIZE || bytes + row.image.length > SHARED_ROOM_MAX_MESSAGE_BYTES - 16384) {
+        more = true;
+        break;
+      }
+      images.push({ participantId: row.participantId, image: row.image });
+      bytes += row.image.length;
+      cursor = row.seq;
+    }
+    this.setAttachment(socket, { ...attachment, avatarCursor: more ? cursor : -1 });
+    if (images.length) this.send(socket, { type: 'room.avatars', images, ...(more && { more: true as const }) });
   }
 
   private releasePreparation(state: PersistedRoomState): void {
@@ -1284,7 +1375,15 @@ export class RoomDurableObject {
         get status() {
           return room.streams?.tab === tab ? 'connected' : 'closed';
         },
-        submitEntries: (entries) => this.applyStreamEntries(entries),
+        submitEntries: (entries, admitted) => this.applyStreamEntries(entries, admitted),
+        saveProfile: (participantId, image) => {
+          const targets = this.profileTargets;
+          if (this.streams?.tab !== tab || !targets || targets.expiresAt <= Date.now()) return;
+          // Results can arrive long after a remove/reset or a rejoin under
+          // the same display name. Never match by name or by provider ID.
+          const member = targets.viewers.get(participantId);
+          if (member) this.storeAvatar(member, image);
+        },
       },
       (notice) => {
         for (const socket of this.liveSockets()) {
@@ -1300,11 +1399,15 @@ export class RoomDurableObject {
     this.streams?.dispose();
     this.streams = undefined;
     this.admission = null;
+    this.profileTargets = undefined;
   }
 
   // Only server connectors can call this. No host-supplied identity,
   // arbitrary payment count or raw platform message crosses the wire.
-  private async applyStreamEntries(entries: readonly BroadcastEntry[]) {
+  private async applyStreamEntries(
+    entries: readonly BroadcastEntry[],
+    admitted?: (index: number, participantId: string) => void
+  ) {
     const state = this.readState();
     const now = Date.now();
     if (
@@ -1323,24 +1426,43 @@ export class RoomDurableObject {
         state,
         state.participants.filter((member, index) => member !== previous[index])
       );
+      if (admitted && state.participants.length > previous.length) {
+        // Only new accounts trigger a lookup. Raw platform IDs never enter storage.
+        const byIdentity = new Map(entries.map((entry, index) => [entry.identity, index]));
+        for (const member of state.participants.slice(previous.length)) {
+          const index = member.source ? byIdentity.get(member.identity) : undefined;
+          if (index !== undefined) admitted(index, member.participantId);
+        }
+      }
       await this.scheduleAlarm(state);
     }
     return result;
   }
 
+  private revokeGuests(code: 'sharing_disabled' | 'roster_cleared'): void {
+    for (const socket of this.liveSockets()) {
+      if (this.getAttachment(socket).role !== 'guest') continue;
+      this.setAttachment(socket, { role: 'unknown', authenticated: false });
+      this.sendError(
+        socket,
+        code,
+        code === 'sharing_disabled'
+          ? 'Sharing is turned off.'
+          : 'Your entry is no longer in the room. Join again to participate.'
+      );
+      this.safeClose(socket, 4002, code);
+    }
+  }
+
   private switchMode(state: PersistedRoomState, mode: RoomMode): void {
     if (mode === state.mode) return;
-    if (!hasRoomSource(mode, 'broadcast')) this.disposeStreams();
+    if (hasRoomSource(mode, 'broadcast')) this.streams?.resume();
+    else this.streams?.pause();
     if (!hasRoomSource(mode, 'sharing')) {
       // Turning sharing off is stronger than pausing new admissions. Revoke
       // current viewers before sending any further roster or playback updates.
       state.joinsOpen = false;
-      for (const socket of this.liveSockets()) {
-        if (this.getAttachment(socket).role !== 'guest') continue;
-        this.setAttachment(socket, { role: 'unknown', authenticated: false });
-        this.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
-        this.safeClose(socket, 4002, 'sharing disabled');
-      }
+      this.revokeGuests('sharing_disabled');
     } else if (!hasRoomSource(state.mode, 'sharing')) {
       state.joinsOpen = true;
     }
@@ -1354,8 +1476,11 @@ export class RoomDurableObject {
   ): Promise<void> {
     const requestId = message.type === 'host.roster' ? undefined : message.requestId;
     if (!this.requireHost(socket, attachment, requestId)) return;
-    const disablingBroadcast = message.type === 'host.roster' && message.action === 'sharing';
-    if ((message.type === 'host.prepare' || disablingBroadcast) && this.streams) {
+    const needsEntryBoundary =
+      message.type === 'host.prepare' ||
+      (message.type === 'host.roster' &&
+        (message.action === 'sharing' || message.action === 'standby' || typeof message.action === 'object'));
+    if (needsEntryBoundary && this.streams) {
       // Resolve pending digests before taking a snapshot, then revalidate the
       // owner and re-read the room. Other WebSocket events may interleave.
       try {
@@ -1371,6 +1496,10 @@ export class RoomDurableObject {
     const now = Date.now();
     if (!state || state.status !== 'open' || now >= state.expiresAt) {
       this.sendError(socket, 'room_closed', 'Room is closed', requestId);
+      return;
+    }
+    if (state.mode === 'standby' && !(message.type === 'host.roster' && isRoomMode(message.action))) {
+      this.sendError(socket, 'room_inactive', 'The room is on standby.', requestId);
       return;
     }
     if (message.type === 'host.release') {
@@ -1396,13 +1525,58 @@ export class RoomDurableObject {
         if (state.scheduledRound?.status === 'cancelled') state.scheduledRound = undefined;
       } else if (isRoomMode(message.action)) {
         this.switchMode(state, message.action);
-      } else if (message.action === 'clear-broadcast') {
-        if (!hasRoomSource(state.mode, 'broadcast')) {
-          this.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
-          return;
+      } else if (
+        typeof message.action === 'object' ||
+        message.action === 'clear-broadcast' ||
+        message.action === 'clear-all'
+      ) {
+        // Already admitted viewers remain editable when only QR sharing is active.
+        if (typeof message.action === 'object') {
+          const { participantId, expected, marbles } = message.action;
+          const index = state.participants.findIndex((person) => person.participantId === participantId);
+          const member = state.participants[index];
+          if (!member?.source || member.marbles !== expected) {
+            this.sendError(socket, 'stale_viewer', 'This entry changed. Check the latest count and try again.');
+            return;
+          }
+          if (roomMarbles(state.participants) - expected + marbles > SHARED_ROOM_MAX_PARTICIPANTS) {
+            this.sendError(socket, 'room_full', 'Room participant limit reached');
+            return;
+          }
+          if (!marbles) {
+            this.streams?.removeProfile(member.participantId);
+            state.participants.splice(index, 1);
+            this.state.storage.sql.exec('DELETE FROM room_avatars WHERE seq = ?', member.order);
+          } else {
+            state.participants[index] = {
+              ...member,
+              donationCredit: member.donationCredit ?? member.marbles - Number(member.chatJoined),
+              marbles,
+            };
+          }
+        } else {
+          if (!hasRoomSource(state.mode, 'broadcast')) {
+            this.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
+            return;
+          }
+          // Older v6 hosts may omit a revision. Current hosts submit the
+          // snapshot visible at confirmation, never a newer unseen roster.
+          if (message.expectedRevision !== undefined && message.expectedRevision !== state.revision) {
+            this.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+            this.sendError(socket, 'stale_roster', 'The roster changed. Check it before resetting.');
+            return;
+          }
+          this.streams?.clear();
+          // Retain donation receipts and monotonic participant IDs after either reset.
+          if (message.action === 'clear-all') {
+            this.revokeGuests('roster_cleared');
+            state.participants = [];
+            this.state.storage.sql.exec('DELETE FROM room_avatars');
+          } else {
+            state.participants = state.participants.filter((member) => !member.source);
+            this.state.storage.sql.exec('DELETE FROM room_avatars WHERE broadcast = 1');
+          }
         }
-        this.streams?.clear();
-        state.participants = state.participants.filter((member) => !member.source);
       } else if (message.action === 'next' || message.action === 'pause') {
         state.roundEntryPolicy = message.action;
       } else {
@@ -1441,7 +1615,7 @@ export class RoomDurableObject {
       this.sendError(socket, 'room_expired', 'Room has expired', message.requestId);
       return;
     }
-    if (state.status !== 'open') {
+    if (state.status !== 'open' || state.mode === 'standby') {
       this.sendError(socket, 'room_closed', 'Room is closed', message.requestId);
       return;
     }
@@ -1652,6 +1826,7 @@ export class RoomDurableObject {
 
     const now = Date.now();
     this.disposeStreams();
+    this.state.storage.sql.exec('DELETE FROM room_avatars');
     state.status = 'closed';
     state.preparation = undefined;
     state.joinsOpen = false;
@@ -1687,6 +1862,7 @@ export class RoomDurableObject {
       return;
     }
 
+    this.state.storage.sql.exec('DELETE FROM room_avatars WHERE seq = ?', state.participants[participantIndex].order);
     state.participants.splice(participantIndex, 1);
     this.failPendingSyncRequests(
       state,
@@ -1886,7 +2062,9 @@ export class RoomDurableObject {
   private broadcast(message: RoomServerMessage, except?: RoomWebSocket): void {
     const payload = JSON.stringify(message);
     for (const socket of this.liveSockets()) {
-      if (socket === except || !this.getAttachment(socket).authenticated) continue;
+      const attachment = this.getAttachment(socket);
+      if (socket === except || !attachment.authenticated) continue;
+      if (message.type === 'room.avatars' && attachment.avatarCursor === undefined) continue;
       try {
         socket.send(payload);
       } catch {
@@ -1943,6 +2121,7 @@ export class RoomDurableObject {
     const copy: SocketAttachment = {
       role: attachment.role,
       authenticated: attachment.authenticated,
+      ...(attachment.avatarCursor !== undefined && { avatarCursor: attachment.avatarCursor }),
       ...(attachment.broadcastSession && { broadcastSession: attachment.broadcastSession }),
       ...(attachment.participantId ? { participantId: attachment.participantId } : {}),
       ...(attachment.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),

@@ -1,5 +1,5 @@
 import { Radio, Share2 } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useState, useSyncExternalStore } from 'react';
 import type { BroadcastHost } from '../../broadcast/host';
 import { translate } from '../../localization';
 import { createRoomJoinUrl, type SharedRoomConnectionStatus } from '../../sharedRoomClient';
@@ -9,9 +9,9 @@ import {
   type RoomRosterAction,
   type RoomSnapshot,
   type RoomSource,
-  roomMarbles,
 } from '../../sharedRoomProtocol';
 import { connectionLabel } from '../sharedRoomLabels';
+import { BroadcastReset } from './BroadcastReset';
 import { BroadcastSettings } from './BroadcastSettings';
 import { SettingsRow } from './SettingsRow';
 import { SettingsToggle } from './SettingsToggle';
@@ -25,12 +25,35 @@ export type SharingSettingsProps = {
   snapshot: RoomSnapshot | null;
   broadcast: BroadcastHost | null;
   locked: boolean;
+  showPhotos: boolean;
+  onShowPhotos: (enabled: boolean) => void;
   onRosterAction: (action: RoomRosterAction) => void;
   error: string | null;
   onEnabled: (source: RoomSource, enabled: boolean) => void;
   onStop: () => void;
   onJoinRoom: (roomCode: string) => void;
 };
+
+function PausedBroadcast({
+  host,
+  onDisconnect,
+  disabled,
+}: {
+  host: BroadcastHost;
+  onDisconnect: () => void;
+  disabled: boolean;
+}) {
+  useSyncExternalStore(host.subscribe, host.snapshot);
+  if (!host.hasSessions()) return null;
+  return (
+    <div className="settings-sharing-actions paused-broadcast">
+      <span>{translate('Logins are kept in this tab. Chat and donations are paused.')}</span>
+      <button type="button" disabled={disabled} onClick={onDisconnect}>
+        {translate('Disconnect all platforms')}
+      </button>
+    </div>
+  );
+}
 
 export function SharingSettings({
   disabled = false,
@@ -42,6 +65,8 @@ export function SharingSettings({
   snapshot,
   broadcast,
   locked,
+  showPhotos,
+  onShowPhotos,
   onRosterAction,
   error,
   onEnabled,
@@ -49,6 +74,7 @@ export function SharingSettings({
   onJoinRoom,
 }: SharingSettingsProps & { source: RoomSource }) {
   const [joinRoomCode, setJoinRoomCode] = useState('');
+  const [integrationsOpen, setIntegrationsOpen] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const sharing = source === 'sharing';
   const active = hasRoomSource(snapshot?.mode, source);
@@ -87,7 +113,11 @@ export function SharingSettings({
           label={<span>{translate('Enabled')}</span>}
           checked={hasRoomSource(pendingMode ?? snapshot?.mode, source)}
           disabled={disabled || unavailable}
-          onChange={(enabled) => onEnabled(source, enabled)}
+          onChange={(enabled) => {
+            // Only an explicit start should open setup. Restoring a room or revisiting this tab should not.
+            setIntegrationsOpen(!sharing && enabled && !broadcast?.hasSessions());
+            onEnabled(source, enabled);
+          }}
           className="settings-sharing-enabled"
         />
       </SettingsRow>
@@ -104,15 +134,18 @@ export function SharingSettings({
         </div>
       ) : active && snapshot ? (
         <div className="settings-sharing-status">
-          <div className="sharing-counts">
-            <span>{connectionLabel(connectionStatus)}</span>
-            <span>
-              {translate('People {people} · Marbles {count}', {
-                people: snapshot.participants.length,
-                count: roomMarbles(snapshot.participants),
-              })}
-            </span>
-          </div>
+          {!sharing && broadcast ? (
+            <>
+              <BroadcastSettings
+                host={broadcast}
+                snapshot={snapshot}
+                locked={locked}
+                open={integrationsOpen}
+                onOpenChange={setIntegrationsOpen}
+              />
+              <BroadcastReset snapshot={snapshot} locked={locked} onRosterAction={onRosterAction} />
+            </>
+          ) : null}
           {snapshot.mode === 'both' ? (
             <p className="settings-sharing-help">
               {translate('Sharing and broadcasting use one roster. Turning one off keeps accepted entries.')}
@@ -154,7 +187,15 @@ export function SharingSettings({
                   : 'New entries and bonus marbles apply from the next round.'
             )}
           </p>
-          {!sharing && broadcast ? <BroadcastSettings host={broadcast} snapshot={snapshot} locked={locked} /> : null}
+          <label className="sharing-qr-option">
+            <input
+              type="checkbox"
+              id="show-member-photos"
+              checked={showPhotos}
+              onChange={(event) => onShowPhotos(event.currentTarget.checked)}
+            />
+            {translate('Show participant photos on this screen')}
+          </label>
           {shareUrl ? (
             <div className="settings-sharing-actions">
               <a href={shareUrl} target="_blank" rel="noopener noreferrer">
@@ -171,15 +212,22 @@ export function SharingSettings({
           <p className="settings-sharing-help">
             {translate(
               sharing
-                ? hostRoomCode
+                ? hostRoomCode && snapshot?.mode !== 'standby'
                   ? 'Enable sharing to add QR and entry code participants to this broadcast.'
                   : 'Host a shared roulette with a QR code or entry code.'
-                : hostRoomCode
+                : hostRoomCode && snapshot?.mode !== 'standby'
                   ? 'Enable broadcasting to add chat and donations to this room.'
                   : 'Accept chat and donations without displaying a QR or entry code.'
             )}
           </p>
-          {sharing && !hostRoomCode ? (
+          {!sharing && broadcast ? (
+            <PausedBroadcast
+              host={broadcast}
+              disabled={disabled}
+              onDisconnect={() => (snapshot?.mode === 'standby' ? onStop() : broadcast.disconnectAll())}
+            />
+          ) : null}
+          {sharing && (!hostRoomCode || snapshot?.mode === 'standby') ? (
             <form className="settings-sharing-join" onSubmit={handleJoin}>
               <label htmlFor="inSharedRoomCode">{translate('Join a room')}</label>
               <div className="settings-sharing-join-controls">

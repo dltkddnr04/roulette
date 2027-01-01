@@ -1,4 +1,3 @@
-.sharing-counts,
 .sharing-policy,
 #settings button.broadcast-open {
   display: flex;
@@ -10,7 +9,7 @@
 #settings button.broadcast-open {
   width: 100%;
   min-height: 36px;
-  margin-top: 10px;
+  margin-top: 0;
   border: 1px solid #a1b3aa;
   background: #24352e;
   color: #d3ffed;
@@ -35,7 +34,8 @@
   border-radius: 5px;
   padding: 3px 6px;
 }
-.broadcast-count {
+.broadcast-platform {
+  white-space: nowrap;
   padding: 1px 6px;
   background: #9ceac8;
   border-radius: 15px;

@@ -9,17 +9,20 @@ import {
 } from '../sharedRoomClient';
 import { isValidRoomCode, isValidRoomDisplayName, normalizeRoomDisplayName } from '../sharedRoomProtocol';
 import { LanguagePicker, useLocale } from './LanguagePicker';
+import { ParticipantPhoto } from './ParticipantPhoto';
 
 export function ParticipantStartPage() {
   useLocale();
   const [roomCode, setRoomCode] = useState(() => getRoomCodeFromLocation() ?? '');
   const [displayName, setDisplayName] = useState('');
   const [joining, setJoining] = useState(false);
+  const [photo, setPhoto] = useState<string>();
+  const [preparingPhoto, setPreparingPhoto] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (joining) return;
+    if (joining || preparingPhoto) return;
 
     const normalizedRoomCode = normalizeRoomCode(roomCode);
     if (!isValidRoomCode(normalizedRoomCode)) {
@@ -37,7 +40,7 @@ export function ParticipantStartPage() {
     setError(null);
     const client = SharedRoomClient.forGuest(normalizedRoomCode);
     try {
-      await client.join(normalizedName);
+      await client.join(normalizedName, photo);
       if (getStoredGuestSession(normalizedRoomCode)?.participantId !== client.currentParticipantId) {
         client.leave();
         throw new Error('Enable session storage to join a room.');
@@ -82,7 +85,15 @@ export function ParticipantStartPage() {
             disabled={joining}
           />
 
-          <button type="submit" disabled={joining}>
+          <ParticipantPhoto
+            disabled={joining}
+            onChange={(avatar, preparing) => {
+              setPhoto(avatar);
+              setPreparingPhoto(preparing);
+            }}
+          />
+
+          <button type="submit" disabled={joining || preparingPhoto}>
             {translate(joining ? 'Joining…' : 'Join')}
           </button>
         </form>

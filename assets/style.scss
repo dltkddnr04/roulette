@@ -1,4 +1,6 @@
 @use "broadcast";
+@use "participantRoster";
+@use "participantPhoto";
 
 :root {
   --copyright-color: white;
@@ -39,7 +41,7 @@ body {
   border: 0;
 }
 
-canvas {
+body > canvas {
   position: fixed;
   inset: 0;
   width: 100%;

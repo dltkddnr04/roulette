@@ -9,6 +9,7 @@ import {
   ROOM_VERSION_ERROR,
   type RoomParticipant,
   type RoomRosterAction,
+  type RoomServerMessage,
   type RoomSnapshot,
   type RoomSource,
   type ScheduledRound,
@@ -22,6 +23,7 @@ export type SharedRoomRole = 'host' | 'guest';
 export type SharedRoomConnectionStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed' | 'error';
 
 export type SharedRoomClientEvent =
+  | (Extract<RoomServerMessage, { type: 'room.avatars' }> & { nextPage?: () => void })
   | StreamNotice
   | Readonly<{ type: 'broadcast.sync'; ids: readonly string[] }>
   | Readonly<{ type: 'snapshot'; snapshot: RoomSnapshot }>
@@ -142,6 +144,8 @@ export class SharedRoomClient extends EventTarget {
   private participantId: string | null;
   private resumeToken: string | null;
   private displayName: string | null;
+  private avatar?: string;
+  private watchingAvatars = false;
   private socket: WebSocket | null = null;
   private connectionStatus: SharedRoomConnectionStatus = 'idle';
   private connectPromise: Promise<void> | null = null;
@@ -328,11 +332,16 @@ export class SharedRoomClient extends EventTarget {
     this.setStatus('closed');
   }
 
-  public async join(displayName: string): Promise<void> {
+  public async join(displayName: string, avatar?: string): Promise<void> {
     const normalized = normalizeRoomDisplayName(displayName);
     if (!normalized) throw new Error('Enter a valid participant name');
     this.displayName = normalized;
-    await this.connect();
+    this.avatar = avatar;
+    try {
+      await this.connect();
+    } finally {
+      this.avatar = undefined;
+    }
   }
 
   public async prepareRoster(): Promise<RoomSnapshot> {
@@ -400,8 +409,16 @@ export class SharedRoomClient extends EventTarget {
     this.pendingSchedules.clear();
   }
 
-  public changeRoster(action: RoomRosterAction): void {
-    if (this.role === 'host' && this.status === 'connected') this.send({ type: 'host.roster', action });
+  // Only game views subscribe. The short-lived join form needs no photos.
+  public watchAvatars(): void {
+    if (this.watchingAvatars) return;
+    this.watchingAvatars = true;
+    if (this.sawSnapshot && this.status === 'connected') this.send({ type: 'avatar.sync' });
+  }
+
+  public changeRoster(action: RoomRosterAction, expectedRevision?: number): void {
+    if (this.role === 'host' && this.status === 'connected')
+      this.send({ type: 'host.roster', action, expectedRevision });
   }
 
   public controlStream(message: StreamControl): boolean {
@@ -409,7 +426,7 @@ export class SharedRoomClient extends EventTarget {
       this.disposed ||
       this.role !== 'host' ||
       this.status !== 'connected' ||
-      !hasRoomSource(this.snapshot?.mode, 'broadcast')
+      (message.action !== 'stop' && !hasRoomSource(this.snapshot?.mode, 'broadcast'))
     )
       return false;
     try {
@@ -612,7 +629,7 @@ export class SharedRoomClient extends EventTarget {
             ...(this.participantId && this.resumeToken
               ? { participantId: this.participantId, resumeToken: this.resumeToken }
               : this.displayName
-                ? { displayName: this.displayName }
+                ? { displayName: this.displayName, avatar: this.avatar }
                 : {}),
           };
     this.send(message);
@@ -635,6 +652,16 @@ export class SharedRoomClient extends EventTarget {
     const message = parseRoomServerMessage(value);
     if (!message || ('snapshot' in message && message.snapshot.roomCode !== this.roomCode)) return;
     switch (message.type) {
+      case 'room.avatars': {
+        if (!this.sawSnapshot || !this.watchingAvatars) return;
+        const owner = this.socket;
+        const nextPage = () => {
+          if (!this.disposed && owner === this.socket && owner?.readyState === WebSocket.OPEN && this.sawSnapshot)
+            this.send({ type: 'avatar.sync' });
+        };
+        this.emit(message.more ? { ...message, nextPage } : message);
+        break;
+      }
       case 'roster.update': {
         if (!this.sawSnapshot || !this.snapshot) return;
         const next = applyRosterUpdate(this.snapshot, message);
@@ -672,6 +699,17 @@ export class SharedRoomClient extends EventTarget {
         const accepted = this.acceptSnapshot(message.snapshot);
         if (accepted) {
           this.cancelRosterTimer();
+          if (this.role === 'host' && this.snapshot?.mode !== message.snapshot.mode) {
+            // A dormant login belongs to this open tab only. Reloading a local
+            // game should not restore an inaccessible background room.
+            if (message.snapshot.mode === 'standby') {
+              removeSession(HOST_ROOM_CODE_KEY);
+              removeSession(`${HOST_TOKEN_PREFIX}${this.roomCode}`);
+            } else if (this.snapshot?.mode === 'standby' && this.hostToken) {
+              writeSession(`${HOST_TOKEN_PREFIX}${this.roomCode}`, this.hostToken);
+              writeSession(HOST_ROOM_CODE_KEY, this.roomCode);
+            }
+          }
           this.snapshot = message.snapshot;
         }
         if (this.role === 'guest' && !this.sawSnapshot && message.type !== 'joined') return;
@@ -680,8 +718,10 @@ export class SharedRoomClient extends EventTarget {
         if (this.pendingPreparation && snapshot.preparation?.id === this.pendingPreparation.id)
           this.pendingPreparation.resolve(snapshot);
         this.updateOwnDisplayName(snapshot);
+        const syncAvatars = this.watchingAvatars && !this.sawSnapshot;
         this.sawSnapshot = true;
         this.setStatus('connected');
+        if (syncAvatars) this.send({ type: 'avatar.sync' });
         this.flushPendingResult();
         if (message.type === 'joined') this.emit({ type: 'joined', participantId: message.participantId, snapshot });
         else if (accepted) this.emit({ type: 'snapshot', snapshot });
@@ -801,6 +841,10 @@ export class SharedRoomClient extends EventTarget {
       }
       case 'error': {
         const reason = message.code === 'protocol_mismatch' ? ROOM_VERSION_ERROR : message.message;
+        if (this.role === 'guest' && message.code === 'roster_cleared') {
+          this.participantId = this.resumeToken = null;
+          removeSession(roomStorageKey(this.roomCode));
+        }
         this.emit({ type: 'error', code: message.code, message: reason });
         if (message.requestId) {
           if (this.pendingPreparation?.id === message.requestId) this.pendingPreparation.reject(new Error(reason));
@@ -810,7 +854,7 @@ export class SharedRoomClient extends EventTarget {
         if (
           !this.sawSnapshot ||
           message.code === 'protocol_mismatch' ||
-          (this.role === 'guest' && message.code === 'sharing_disabled')
+          (this.role === 'guest' && (message.code === 'sharing_disabled' || message.code === 'roster_cleared'))
         ) {
           this.disposed = true;
           reject(new Error(reason));

@@ -253,10 +253,108 @@ test('workerd blocks broadcast access in sharing-only rooms and invalidates tick
   assert.equal(off.snapshot.participants[0].marbles, 2);
   await until(async () => !(await mock()).active.length, 'overlay disconnection');
   assert.equal((await post('twitch/authorize', linkId())).status, 403);
+  const resumesAt = host.messages.length;
   await switchMode('both');
+  await host.wait('live', 'toonation', resumesAt);
   host.send(start('twitch', id, { ticket }));
   await host.wait('auth', 'twitch');
   const final = await mock();
   assert.equal(final.exchanges, 0);
-  assert.deepEqual(final.active, []);
+  assert.deepEqual(final.active, ['toonation']);
+});
+
+test('workerd suspends provider sockets without reauthorizing, and sends only admitted profiles to game sockets', async (t) => {
+  const { connect, authorize, mock, post } = await setup(t, 'broadcast');
+  const host = await connect();
+  const handles = {};
+  for (const source of ['twitch', 'chzzk', 'toonation']) {
+    const id = (handles[source] = linkId());
+    host.send(
+      start(source, id, source === 'toonation' ? { overlay: events.overlay } : { ticket: await authorize(source, id) })
+    );
+    await host.wait('live', source);
+  }
+  host.send({ type: 'avatar.sync' });
+  const change = async (action) => {
+    const from = host.messages.length;
+    host.send({ type: 'host.roster', action });
+    return (await until(() => host.messages.slice(from).find((m) => m.snapshot?.mode === action), action)).snapshot;
+  };
+  const initial = await mock();
+  assert.equal(initial.exchanges, 2);
+  for (const mode of ['standby', 'sharing']) {
+    const off = await change(mode);
+    assert.equal(off.joinsOpen, mode === 'sharing');
+    await until(async () => !(await mock()).active.length, 'all provider sockets closed');
+    assert.equal((await post('twitch/authorize', linkId())).status, 403);
+    const from = host.messages.length;
+    await change(mode === 'sharing' ? 'both' : 'broadcast');
+    for (const source of Object.keys(handles)) await host.wait('live', source, from);
+    const after = await mock();
+    assert.equal(after.exchanges, initial.exchanges);
+    assert.deepEqual(after.active, initial.active);
+  }
+  const guest = await connect(null);
+  await mock(
+    'twitch',
+    events.twitch.map((frame) => frame.replaceAll('private-acct', '72567195'))
+  );
+  // Pause during the separate profile batch window, before the image is
+  // loaded. The admitted entry must keep its pending lookup on resume.
+  await until(
+    () =>
+      host.messages.some((m) => m.type === 'roster.update' && m.members.some((person) => person.source === 'twitch')),
+    'first profile pending'
+  );
+  await change('sharing');
+  const restart = host.messages.length;
+  await change('both');
+  for (const platform of Object.keys(handles)) await host.wait('live', platform, restart);
+  await mock('chzzk', events.chzzk);
+  await mock('toonation', [events.gift('overlay-1', 'Moon', 1000)]);
+  const photos = (client) => client.messages.filter((m) => m.type === 'room.avatars').flatMap((m) => m.images);
+  await until(() => photos(host).length === 2, 'both batched profile images');
+  assert.equal(photos(guest).length, 0);
+  guest.send({ type: 'avatar.sync' });
+  await until(() => photos(guest).length === 2, 'guest profile catch-up');
+  for (const client of [host, guest]) {
+    assert.doesNotMatch(JSON.stringify(client.messages), providerSecret);
+    assert.doesNotMatch(JSON.stringify(client.messages), /72567195|https:\/\/static-cdn|https:\/\/nng-phinf/);
+    assert.doesNotMatch(JSON.stringify(client.messages.filter((m) => m.type !== 'room.avatars')), /data:image/);
+    const images = photos(client);
+    assert.equal(new Set(images.map((img) => img.participantId)).size, 2);
+    for (const img of images) assert.match(img.image, /^data:image\/png;base64,/);
+  }
+  const paused = await change('sharing');
+  const profiles = paused.participants.filter((member) =>
+    photos(host).some((img) => img.participantId === member.participantId)
+  );
+  assert.deepEqual(profiles.map((m) => m.source).sort(), ['chzzk', 'twitch']);
+  host.send({ type: 'host.broadcast', source: 'twitch', action: 'stop', id: handles.twitch });
+  const index = host.messages.length;
+  await change('both');
+  await host.wait('live', 'toonation', index);
+  await host.wait('live', 'chzzk', index);
+  assert.deepEqual((await mock()).active, ['chzzk', 'toonation']);
+  assert.equal((await mock()).exchanges, 2);
+  const original = paused.participants.find((p) => p.source === 'twitch');
+  host.send({
+    type: 'host.roster',
+    action: { type: 'edit-broadcast', participantId: original.participantId, expected: original.marbles, marbles: 12 },
+  });
+  await until(
+    () => host.messages.some((m) => m.snapshot?.participants.some((p) => p.marbles === 12)),
+    'manual quantity'
+  );
+  host.send({ type: 'host.roster', action: 'clear-broadcast' });
+  await until(() => host.messages.slice(index).some((m) => m.snapshot?.participants.length === 1), 'preserve QR only');
+  host.send({ type: 'host.roster', action: 'clear-all' });
+  await until(() => guest.messages.some((m) => m.code === 'roster_cleared'), 'guest reset');
+  assert.deepEqual((await mock()).active, ['chzzk', 'toonation']);
+  await mock('toonation', [events.gift('overlay-2', 'Next', 2000)]);
+  await until(
+    () =>
+      host.messages.some((m) => m.type === 'roster.update' && m.people === 1 && m.members[0]?.displayName === 'Next'),
+    'fresh roster'
+  );
 });

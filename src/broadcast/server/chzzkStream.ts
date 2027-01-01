@@ -176,7 +176,9 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
         data.content.length > 500
       )
         return;
-      if (typeof data.messageTime === 'number' && Number.isSafeInteger(data.messageTime)) {
+      const timestamp =
+        typeof data.messageTime === 'number' && Number.isSafeInteger(data.messageTime) ? data.messageTime : undefined;
+      if (timestamp !== undefined) {
         const key = JSON.stringify([data.senderChannelId, data.messageTime, data.content]);
         if (seenChat.has(key)) return;
         seenChat.add(key);
@@ -184,7 +186,8 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
       }
       result = {
         type: 'chat',
-        eventId: `chzzk-${Date.now()}-${++sequence}`,
+        // A sender and message time identify redelivery across socket renewals.
+        eventId: timestamp === undefined ? `chzzk-${Date.now()}-${++sequence}` : `chat-${channelId}-${timestamp}`,
         userId: data.senderChannelId,
         displayName: profile.nickname,
         text: data.content,

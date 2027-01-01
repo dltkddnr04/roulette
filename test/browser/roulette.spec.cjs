@@ -218,8 +218,18 @@ test('late guests follow the running race and enter the next round', async ({ pa
   await trackResults(host);
   const guests = await Promise.all(['One', 'Two'].map(join));
   await host.waitForFunction(() => window.roulette.getCount() === 2);
+  await expect(host.locator('#in_names')).toHaveCount(0);
+  await expect(host.locator('.left .roster-row')).toHaveCount(2);
+  await expect(host.locator('.left .roster-tools')).toHaveCount(0);
+  const before = await host.evaluate(() => window.roulette.exportReplay());
+  await host.locator('#btnShuffle').click();
+  const after = await host.evaluate(() => window.roulette.exportReplay());
+  expect(after.seed).not.toEqual(before.seed);
+  expect(after.participants).toEqual(before.participants);
   await host.locator('#btnStart').click();
   await Promise.all([host, ...guests].map(running));
+  await expect(host.locator('#btnShuffle')).toBeDisabled();
+  for (const client of [host, ...guests]) expect(await client.evaluate(() => roulette.getSeed())).toBe(after.seed);
   await expect(qr).toBeHidden();
   const late = await join('Late');
   await running(late);

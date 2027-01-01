@@ -1,23 +1,24 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { DatabaseSync } = require('node:sqlite');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
 const { RoomDurableObject } = loadTypeScriptModule('src/roomDurableObject.ts');
 const { SHARED_ROOM_PROTOCOL_VERSION, ROOM_VERSION_ERROR } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
 const { SharedRoomClient } = loadTypeScriptModule('src/sharedRoomClient.ts');
 const roomCode = 'ABCDEFGHJK';
+// Chromium canvas, solid red, 96 by 96.
+const guestPhoto =
+  'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCABgAGADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAYH/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AkgEu2sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/9k=';
 
 function makeRoom(env = {}) {
-  let value;
+  const db = new DatabaseSync(':memory:');
   const sockets = [];
   const state = {
     storage: {
       sql: {
         exec(query, ...bindings) {
-          if (query.startsWith('SELECT')) return value === undefined ? [] : [{ value }];
-          if (query.startsWith('INSERT')) value = bindings[1];
-          if (query.startsWith('DELETE')) value = undefined;
-          return [];
+          return db.prepare(query).all(...bindings);
         },
       },
       setAlarm() {},
@@ -69,9 +70,10 @@ function makeRoom(env = {}) {
     socket,
     create,
     hello,
-    state: () => JSON.parse(value),
+    state: () => JSON.parse(db.prepare('SELECT value FROM room_state').get()?.value),
+    avatarCount: () => db.prepare('SELECT COUNT(*) AS n FROM room_avatars').get().n,
     persist(record) {
-      value = JSON.stringify(record);
+      db.prepare('UPDATE room_state SET value = ?').run(JSON.stringify(record));
     },
     wake() {
       return new RoomDurableObject(state, env);
@@ -1275,4 +1277,266 @@ test('room writes and hibernation attachments exclude live grants, token pairs a
   }
   await sendRoom(fixture, host, { type: 'host.close' });
   assert.ok(signals.every((signal) => signal.aborted));
+});
+
+test('only the host may edit a current viewer within capacity, independent of donation and chat bookkeeping', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'QR' });
+  const chat = entry(1, 1);
+  const first = entry(1, 2, 'donation', 1, 3);
+  await entries(fixture, [chat, first]);
+  const [qr, viewer] = fixture.state().participants;
+  const edit = (expected, marbles, participantId = viewer.participantId) => ({
+    type: 'edit-broadcast',
+    participantId,
+    expected,
+    marbles,
+  });
+  for (const action of [edit(2, 0), edit(2, 970), 'clear-all']) {
+    await roster(fixture, guest, action);
+    assert.equal(guest.messages.at(-1).code, 'not_authenticated');
+  }
+  for (const bad of [
+    edit(2, -1),
+    edit(2, 1.1),
+    edit(2, 1001),
+    edit(2, '4'),
+    edit(0, 1),
+    edit(2, 0, ''),
+    edit(2, 0, {}),
+    { type: 'edit-broadcast' },
+  ]) {
+    await roster(fixture, host, bad);
+    assert.equal(host.messages.at(-1).code, 'invalid_message');
+  }
+  await roster(fixture, host, edit(1, 0, qr.participantId));
+  assert.equal(host.messages.at(-1).code, 'stale_viewer');
+  await roster(fixture, host, edit(2, 1000));
+  assert.equal(host.messages.at(-1).code, 'room_full');
+  assert.deepEqual(fixture.state().participants, [qr, viewer]);
+  await roster(fixture, host, edit(2, 999));
+  assert.equal(fixture.state().participants[1].marbles, 999);
+  await roster(fixture, host, edit(999, 10));
+  assert.equal((await entries(fixture, [chat, first])).added, 0);
+  const second = entry(1, 3, 'donation', 1, 3);
+  assert.equal((await entries(fixture, [second])).added, 1);
+  await roster(fixture, host, edit(10, 0));
+  assert.equal(host.messages.at(-1).code, 'stale_viewer');
+  assert.equal(fixture.state().participants[1].marbles, 11);
+  await roster(fixture, host, edit(11, 1));
+  const third = entry(1, 4, 'donation', 3, 3);
+  assert.equal((await entries(fixture, [third])).added, 1);
+  const latest = fixture.state().participants[1];
+  assert.deepEqual(latest, { ...viewer, marbles: 2, donationCredit: 3 });
+  assert.doesNotMatch(JSON.stringify(guest.messages), /donationCredit|chatJoined|identity/);
+  await sendRoom(fixture, host, { type: 'host.prepare', requestId: 'lock-edit' });
+  for (const action of [edit(2, 0), edit(2, 4), 'clear-broadcast', 'clear-all', 'standby']) {
+    await roster(fixture, host, action);
+    assert.equal(host.messages.at(-1).code, 'round_active');
+  }
+  await sendRoom(fixture, host, { type: 'host.release', requestId: 'lock-edit' });
+  await roster(fixture, host, edit(2, 0));
+  assert.deepEqual(fixture.state().participants, [qr]);
+  assert.equal((await entries(fixture, [chat, first, second, third])).added, 0);
+  assert.equal((await entries(fixture, [entry(1, 5)])).added, 1);
+  assert.notEqual(fixture.state().participants[1].participantId, viewer.participantId);
+  await roster(fixture, host, edit(1, 0));
+  assert.equal(host.messages.at(-1).code, 'stale_viewer');
+  await roster(fixture, host, 'sharing');
+  await roster(fixture, host, 'clear-all');
+  assert.equal(host.messages.at(-1).code, 'broadcast_disabled');
+  assert.equal(fixture.state().participants.length, 2);
+});
+
+test('QR photos use a bounded opt-in channel, survive hibernation and are deleted on guest departure or reset', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'Alice', avatar: guestPhoto });
+  const joined = guest.messages[0];
+  assert.equal(joined.type, 'joined');
+  assert.equal(fixture.avatarCount(), 1);
+  assert.doesNotMatch(JSON.stringify([fixture.state(), host.messages, guest.messages, guest.attachment]), /data:image/);
+  const outsider = fixture.socket();
+  await sendRoom(fixture, outsider, { type: 'avatar.sync' });
+  assert.deepEqual(outsider.messages, []);
+  const sync = JSON.stringify({ type: 'avatar.sync' });
+  await fixture.room.webSocketMessage(host, sync);
+  const image = { participantId: joined.participantId, image: guestPhoto };
+  assert.deepEqual(host.messages.at(-1), { type: 'room.avatars', images: [image] });
+  const sent = host.messages.length;
+  await fixture.wake().webSocketMessage(host, sync);
+  assert.equal(host.messages.length, sent);
+  const second = fixture.socket();
+  await fixture.hello(second, { role: 'guest', displayName: 'Bob', avatar: guestPhoto });
+  assert.equal(fixture.avatarCount(), 2);
+  assert.equal(host.messages.at(-2).type, 'roster.update');
+  assert.equal(host.messages.at(-1).type, 'room.avatars');
+  await sendRoom(fixture, second, { type: 'leave' });
+  assert.equal(fixture.avatarCount(), 1);
+  await entries(fixture, [entry(2, 2)]);
+  fixture.room.storeAvatar(fixture.state().participants[1], guestPhoto);
+  assert.equal(fixture.avatarCount(), 2);
+  await roster(fixture, host, 'clear-broadcast');
+  assert.equal(fixture.avatarCount(), 1);
+  assert.equal(fixture.state().participants[0].displayName, 'Alice');
+  assert.ok(!guest.closed);
+  await roster(fixture, host, 'clear-all');
+  assert.equal(fixture.avatarCount(), 0);
+  assert.equal(guest.closed, true);
+  assert.equal(guest.messages.at(-1).code, 'roster_cleared');
+  const stale = fixture.socket();
+  await fixture.hello(stale, { role: 'guest', participantId: joined.participantId, resumeToken: joined.resumeToken });
+  assert.equal(stale.messages.at(-1).code, 'roster_cleared');
+  const fresh = fixture.socket();
+  await fixture.hello(fresh, { role: 'guest', displayName: 'Alice', avatar: guestPhoto });
+  assert.equal(fresh.messages.at(-1).type, 'joined');
+  assert.notEqual(fresh.messages.at(-1).participantId, joined.participantId);
+  await sendRoom(fixture, host, { type: 'host.close' });
+  assert.equal(fixture.avatarCount(), 0);
+});
+
+test('late profile responses only target current stream members in the same active room and host tab', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const tab = 'e'.repeat(32);
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', broadcastSession: tab });
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'QR' });
+  const { saveProfile } = fixture.room.streamsFor(tab, fixture.state()).room;
+  await entries(fixture, [entry(1, 1)]);
+  const [qr, first] = fixture.state().participants;
+  saveProfile(qr.participantId, guestPhoto);
+  assert.equal(fixture.avatarCount(), 0);
+  await roster(fixture, host, 'sharing');
+  saveProfile(first.participantId, guestPhoto);
+  assert.equal(fixture.avatarCount(), 0);
+  await roster(fixture, host, 'both');
+  saveProfile(first.participantId, guestPhoto);
+  assert.equal(fixture.avatarCount(), 1);
+  await roster(fixture, host, 'clear-broadcast');
+  await entries(fixture, [entry(1, 2)]);
+  const next = fixture.state().participants[1];
+  assert.notEqual(next.participantId, first.participantId);
+  saveProfile(first.participantId, guestPhoto);
+  assert.equal(fixture.avatarCount(), 0);
+  const other = fixture.room.streamsFor('a'.repeat(32), fixture.state()).room;
+  saveProfile(next.participantId, guestPhoto);
+  assert.equal(fixture.avatarCount(), 0);
+  other.saveProfile(next.participantId, guestPhoto);
+  assert.equal(fixture.avatarCount(), 1);
+  await sendRoom(fixture, host, { type: 'host.close' });
+  other.saveProfile(next.participantId, guestPhoto);
+  assert.equal(fixture.avatarCount(), 0);
+});
+
+test('avatar admission and delivery reject arbitrary URLs, oversized payloads and non-participant senders', () => {
+  const { parseRoomClientMessage, parseRoomServerMessage } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
+  const { isQrAvatar, AVATAR_PAGE_SIZE } = loadTypeScriptModule('src/roomAvatar.ts');
+  const hello = {
+    type: 'hello',
+    protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
+    role: 'guest',
+    displayName: 'Photo',
+    avatar: guestPhoto,
+  };
+  assert.ok(parseRoomClientMessage(hello));
+  for (const invalid of [
+    { role: 'host' },
+    { participantId: '123' },
+    { resumeToken: '456' },
+    { displayName: undefined },
+  ])
+    assert.equal(parseRoomClientMessage({ ...hello, ...invalid }), null);
+  const raw = Buffer.from(guestPhoto.split(',')[1], 'base64');
+  const sizeOffset = raw.indexOf(Buffer.from([255, 192]));
+  assert.ok(sizeOffset > 0);
+  raw[sizeOffset + 6] = 70;
+  assert.equal(isQrAvatar(`data:image/jpeg;base64,${raw.toString('base64')}`), false);
+  assert.equal(isQrAvatar(guestPhoto.slice(0, -4)), false);
+  for (const image of [
+    'https://example.org/file.jpg',
+    'data:image/svg+xml;base64,PHN2Zy8+',
+    'data:text/html;base64,QQ==',
+    `data:image/jpeg;base64,${'x'.repeat(100000)}`,
+    '',
+    null,
+  ]) {
+    assert.equal(parseRoomClientMessage({ ...hello, avatar: image }), null);
+    assert.equal(parseRoomServerMessage({ type: 'room.avatars', images: [{ participantId: 'abc', image }] }), null);
+  }
+  const page = {
+    type: 'room.avatars',
+    images: Array.from({ length: AVATAR_PAGE_SIZE }, (_, i) => ({ participantId: `m-${i}`, image: guestPhoto })),
+    more: true,
+  };
+  assert.deepEqual(parseRoomServerMessage(page), page);
+  assert.equal(parseRoomClientMessage(page), null);
+  assert.equal(parseRoomServerMessage({ ...page, images: page.images.concat(page.images[0]) }), null);
+});
+
+test('avatar pages are stable, advance on one socket and stay below the message limit even with large profiles', async () => {
+  const { SHARED_ROOM_MAX_MESSAGE_BYTES } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  await entries(
+    fixture,
+    Array.from({ length: 30 }, (_, i) => entry(i, i, 'chat', 1, 1, `viewer${i}`))
+  );
+  const members = fixture.state().participants;
+  const photo = `data:image/jpeg;base64,${Buffer.alloc(65536).toString('base64')}`;
+  for (const m of members) fixture.room.storeAvatar(m, photo);
+  const ids = [];
+  let page;
+  do {
+    await fixture.wake().webSocketMessage(host, JSON.stringify({ type: 'avatar.sync' }));
+    page = host.messages.at(-1);
+    assert.equal(page.type, 'room.avatars');
+    assert.ok(JSON.stringify(page).length < SHARED_ROOM_MAX_MESSAGE_BYTES);
+    ids.push(...page.images.map((item) => item.participantId));
+    assert.ok(ids.length <= members.length);
+  } while (page.more);
+  assert.deepEqual(
+    ids,
+    members.map((m) => m.participantId)
+  );
+  const count = host.messages.length;
+  await fixture.wake().webSocketMessage(host, JSON.stringify({ type: 'avatar.sync' }));
+  assert.equal(host.messages.length, count);
+});
+
+test('a reset confirmed against an older roster leaves new participants and pending connections untouched', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  await entries(fixture, [entry(1, 1)]);
+  const revision = fixture.state().revision;
+  const guest = fixture.socket();
+  await fixture.hello(guest, { role: 'guest', displayName: 'Late' });
+  await entries(fixture, [entry(1, 2, 'donation', 2, 10)]);
+  const updated = fixture.state();
+  for (const action of ['clear-broadcast', 'clear-all']) {
+    await sendRoom(fixture, host, { type: 'host.roster', action, expectedRevision: revision });
+    assert.equal(host.messages.at(-1).code, 'stale_roster');
+    assert.equal(host.messages.at(-2).snapshot.revision, updated.revision);
+    assert.deepEqual(fixture.state(), updated);
+    assert.ok(!guest.closed);
+  }
+  await sendRoom(fixture, host, { type: 'host.roster', action: 'clear-all', expectedRevision: -1 });
+  assert.equal(host.messages.at(-1).code, 'invalid_message');
+  await sendRoom(fixture, host, { type: 'host.roster', action: 'clear-all', expectedRevision: updated.revision });
+  assert.equal(fixture.state().participants.length, 0);
+  assert.equal(guest.closed, true);
+  assert.equal((await entries(fixture, [entry(1, 1), entry(1, 2, 'donation', 2, 10)])).added, 0);
+  assert.equal((await entries(fixture, [entry(1, 3)])).added, 1);
 });

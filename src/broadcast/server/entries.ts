@@ -73,7 +73,7 @@ export function prepareEntry(
   return async () => {
     const [identity, eventId] = await Promise.all([
       digest([room, source, 'user', userId]),
-      digest([room, source, kind, receipt]),
+      digest(kind === 'chat' ? [room, source, kind, userId, receipt] : [room, source, kind, receipt]),
     ]);
     return { source, identity, eventId, displayName, kind, count, cap };
   };
@@ -83,13 +83,17 @@ export interface EntryTarget {
   readonly currentSnapshot: ({ status: string } & Parameters<typeof entriesPaused>[0]) | null;
   readonly roomCode: string;
   readonly status: 'connected' | 'closed';
-  submitEntries(entries: readonly BroadcastEntry[]): Promise<{ limited: number }>;
+  submitEntries(
+    entries: readonly BroadcastEntry[],
+    admitted?: (index: number, participantId: string) => void
+  ): Promise<{ limited: number }>;
+  saveProfile?(participantId: string, image: string): void;
 }
 
 /** Coalesce bursts into a single write and fan-out, retaining order across
  * async hashing and retrying a transient room write. */
 export class EntryQueue {
-  private readonly queue: PendingEntry[] = [];
+  private readonly queue: { resolve: PendingEntry; admitted?: (participantId: string) => void }[] = [];
   private timer: ReturnType<typeof setTimeout> | undefined;
   private pending: Promise<void> | undefined;
   private closed = false;
@@ -101,7 +105,13 @@ export class EntryQueue {
     private readonly report: (limited: number, failed: boolean) => void
   ) {}
 
-  receive(source: Platform, event: BroadcastEvent, rules: EntryRules, commands: readonly string[]): void {
+  receive(
+    source: Platform,
+    event: BroadcastEvent,
+    rules: EntryRules,
+    commands: readonly string[],
+    admitted?: (participantId: string) => void
+  ): void {
     const snapshot = this.room.currentSnapshot;
     if (this.closed || !snapshot || snapshot.status !== 'open' || entriesPaused(snapshot)) return;
     const entry = prepareEntry(this.room.roomCode, source, event, rules, commands);
@@ -110,7 +120,7 @@ export class EntryQueue {
       this.report(1, true);
       return;
     }
-    this.queue.push(entry);
+    this.queue.push({ resolve: entry, admitted });
     this.schedule(180);
   }
 
@@ -134,7 +144,7 @@ export class EntryQueue {
     // Clearing the roster retires an in-flight batch. Never retry it or
     // remove new entries when its asynchronous write returns.
     const retired = () => this.closed || this.queue[0] !== batch[0];
-    this.pending = Promise.all(batch.map((resolve) => resolve()))
+    this.pending = Promise.all(batch.map(({ resolve }) => resolve()))
       .then(async (entries) => {
         if (retired()) return;
         if (this.room.currentSnapshot?.status !== 'open' || entriesPaused(this.room.currentSnapshot)) {
@@ -142,7 +152,9 @@ export class EntryQueue {
           this.acknowledged += batch.length;
           return;
         }
-        const receipt = await this.room.submitEntries(entries);
+        const receipt = await this.room.submitEntries(entries, (index, participantId) => {
+          if (!retired()) batch[index]?.admitted?.(participantId);
+        });
         if (retired()) return;
         this.acknowledged += batch.length;
         this.queue.splice(0, batch.length);

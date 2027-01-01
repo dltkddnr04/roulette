@@ -96,7 +96,7 @@ test('entry keys are scoped to a room and platform, with no raw text, account, r
 });
 
 test('same account retains its name and has separate chat and donation limits across batches', async () => {
-  const state = { participants: [], nextParticipantOrder: 0, donationIds: [] };
+  const state = { participants: [], nextParticipantOrder: 0, donationIds: [], chatIds: [] };
   const add = async (...events) =>
     admitEntries(
       state,
@@ -112,7 +112,12 @@ test('same account retains its name and has separate chat and donation limits ac
   assert.deepEqual(roomRoster(state.participants), ['Guest*6']);
   state.participants = [];
   assert.deepEqual(await add(gift), { added: 0, skipped: 1, limited: 0 });
-  assert.deepEqual(await add({ ...chat, userId: 'second' }, chat), { added: 2, skipped: 0, limited: 0 });
+  assert.deepEqual(await add(chat), { added: 0, skipped: 1, limited: 0 });
+  assert.deepEqual(await add({ ...chat, userId: 'second' }, { ...chat, eventId: 'fresh' }), {
+    added: 2,
+    skipped: 0,
+    limited: 0,
+  });
   assert.equal(state.participants.length, 2);
   assert.notEqual(state.participants[0].displayName, state.participants[1].displayName);
 });

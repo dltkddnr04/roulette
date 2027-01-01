@@ -1567,6 +1567,10 @@ export class Roulette extends EventTarget {
     return this._sponsorManager.setEnabled(enabled);
   }
 
+  public get roomPhotos() {
+    return this._renderer.photos;
+  }
+
   public setRenderScale(value: RenderScale) {
     if (!isRenderScale(value)) return;
 

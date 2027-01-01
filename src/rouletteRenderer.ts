@@ -3,6 +3,7 @@ import { CanvasSnapshot } from './canvasSnapshot';
 import { canvasHeight, canvasWidth, initialZoom, Themes, winnerAreaHeight } from './data/constants';
 import type { StageDef } from './data/maps';
 import { getLocaleRevision, translate } from './localization';
+import { MarblePhotos } from './marblePhotos';
 import { type MarbleColors, type MarbleRenderOptions, renderMarble } from './marbleRenderer';
 import { MINIMAP_INSET, MINIMAP_WIDTH } from './minimap';
 import { isRenderScale, type RenderScale, type WinnerRange } from './options';
@@ -170,6 +171,9 @@ export class RouletteRenderer {
   public sizeFactor = 1;
 
   private readonly _preview = new CanvasSnapshot<PreviewFrame>();
+  readonly photos = new MarblePhotos(() => {
+    this._preview.key = null;
+  });
   private readonly _winnerGrid = new CanvasSnapshot<WinnerGrid>();
   private _lastViewX = NaN;
   private _lastViewY = NaN;
@@ -283,6 +287,8 @@ export class RouletteRenderer {
   }
 
   private getMarbleImage(name: string): CanvasImageSource | undefined {
+    const photo = this.photos.find(name);
+    if (photo) return photo;
     const url = marbleSkins.get(name);
     if (!url) return undefined;
     const cached = this._images.get(url);

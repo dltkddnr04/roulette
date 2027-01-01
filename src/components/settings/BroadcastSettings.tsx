@@ -31,18 +31,19 @@ type Props = {
   host: BroadcastHost;
   snapshot: RoomSnapshot;
   locked: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
 };
 
-export function BroadcastSettings({ host, snapshot, locked }: Props) {
+export function BroadcastSettings({ host, snapshot, locked, open, onOpenChange }: Props) {
   const state = useSyncExternalStore(host.subscribe, host.snapshot);
-  const [open, setOpen] = useState(false);
   const [id, select] = useState<Platform>('twitch');
   const [confirmClear, setConfirmClear] = useState(false);
   const overlay = useRef<HTMLInputElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const platform = platforms[id];
   const { rules, status } = state.connections[id];
-  const liveCount = platformIds.filter((key) => state.connections[key].status === 'live').length;
+  const livePlatforms = platformIds.filter((key) => state.connections[key].status === 'live');
   const streamers = snapshot.participants.filter((p) => p.source);
   const members = streamers.filter((p) => p.source === id);
   const connected = active(status);
@@ -58,10 +59,14 @@ export function BroadcastSettings({ host, snapshot, locked }: Props) {
 
   return (
     <>
-      <button type="button" className="broadcast-open" onClick={() => setOpen(true)} aria-haspopup="dialog">
+      <button type="button" className="broadcast-open" onClick={() => onOpenChange(true)} aria-haspopup="dialog">
         <Radio size={16} aria-hidden="true" />
         {t('Stream integrations')}
-        {liveCount > 0 ? <span className="broadcast-count">{liveCount}</span> : null}
+        {livePlatforms.map((key) => (
+          <span className="broadcast-platform" key={key}>
+            {t(platforms[key].label)}
+          </span>
+        ))}
       </button>
       {state.limited > 0 && !open ? (
         <output className="settings-sharing-help">{t('Check missed or capped entries.')}</output>
@@ -73,7 +78,7 @@ export function BroadcastSettings({ host, snapshot, locked }: Props) {
               ref={dialog}
               aria-labelledby="broadcast-heading"
               onClose={() => {
-                setOpen(false);
+                onOpenChange(false);
                 setConfirmClear(false);
               }}
             >
@@ -273,7 +278,7 @@ export function BroadcastSettings({ host, snapshot, locked }: Props) {
                       disabled={locked}
                       className="broadcast-reset"
                       onClick={() => {
-                        if (confirmClear) host.clear();
+                        if (confirmClear) host.clear(snapshot.revision);
                         setConfirmClear(!confirmClear);
                       }}
                     >
