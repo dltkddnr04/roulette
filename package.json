@@ -42,6 +42,7 @@
     "compare:protocol": "node scripts/compare-protocol.cjs",
     "compare:simulation": "node scripts/compare-simulation.cjs",
     "benchmark": "node scripts/benchmark.cjs",
+    "benchmark:history": "node scripts/benchmark-history.cjs",
     "benchmark:fairness": "node --expose-gc scripts/benchmark-fairness.cjs",
     "benchmark:room": "node scripts/benchmark-room.cjs",
     "benchmark:browser": "node scripts/benchmark-render.cjs",
