@@ -1,4 +1,3 @@
-import { isPlatform } from './broadcast/platforms';
 import type { BroadcastBindings } from './broadcast/server/authorization';
 import { admitEntries, type StoredMember } from './broadcast/server/enrollment';
 import type { BroadcastEntry, EntryAward, EntryTarget } from './broadcast/server/entries';
@@ -8,6 +7,8 @@ import { allowedOrigin } from './broadcast/server/routes';
 import { isBoundedString, isFiniteNumber, isRecord } from './room/protocol/guards';
 import { type AlarmStorage, RoomAlarms } from './room/server/alarms';
 import { type RoomConnections, RoomPeers, type RoomWebSocket, type SocketAttachment } from './room/server/peers';
+import { cloneReplay, cloneResult, cloneRound, roomSnapshot, rosterUpdate } from './room/server/publicState';
+import { applyRosterCommand, needsEntryBoundary, type RosterCommand, type RosterEffect } from './room/server/roster';
 import type { PersistedRoomState, PersistedScheduledRound, PersistedSyncRequest } from './room/server/stateCodec';
 import { type RoomSqlStorage, RoomStorage } from './room/server/storage';
 import { AVATAR_PAGE_SIZE, type RoomAvatar } from './roomAvatar';
@@ -19,16 +20,10 @@ import {
   isValidRoomDisplayName,
   normalizeRoomDisplayName,
   parseRoomClientMessage,
-  type ReplayDescriptor,
   ROOM_VERSION_ERROR,
   type RoomClientMessage,
-  type RoomMode,
-  type RoomParticipant,
   type RoomRoundResult,
-  type RoomSnapshot,
   roomMarbles,
-  roomRoster,
-  type ScheduledRound,
   SHARED_ROOM_CONTROL_LEAD_MS,
   SHARED_ROOM_MAX_MESSAGE_BYTES,
   SHARED_ROOM_MAX_PARTICIPANT_STRING_LENGTH,
@@ -45,7 +40,6 @@ import {
 } from './sharedRoomProtocol';
 
 const HOST_DISCONNECT_GRACE_MS = 2500;
-const PREPARATION_TIMEOUT_MS = 120_000;
 const SYNC_REQUEST_TIMEOUT_MS = 10_000;
 const SYNC_SAMPLE_MAX_AGE_MS = 5_000;
 const SYNC_SAMPLE_MAX_FUTURE_MS = 2_000;
@@ -57,12 +51,6 @@ interface DurableObjectStateLike extends RoomConnections {
 }
 
 type JsonRecord = Record<string, unknown>;
-
-function publicMember({ participantId, displayName, joinedAt, order, source, marbles }: StoredMember): RoomParticipant {
-  const member = { participantId, displayName, joinedAt, order };
-  if (!source) return member;
-  return { ...member, source: isPlatform(source) ? source : 'legacy', marbles };
-}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -129,35 +117,6 @@ function refreshRoomExpiry(state: PersistedRoomState, now: number): boolean {
   if (nextExpiry === state.expiresAt) return false;
   state.expiresAt = nextExpiry;
   return true;
-}
-
-function cloneReplay(replay: ReplayDescriptor): ReplayDescriptor {
-  return {
-    ...replay,
-    participants: replay.participants.slice(),
-    winnerRange: { ...replay.winnerRange },
-  };
-}
-
-function cloneRound(round: PersistedScheduledRound): ScheduledRound {
-  return {
-    roundId: round.roundId,
-    sequence: round.sequence,
-    replay: cloneReplay(round.replay),
-    startAt: round.startAt,
-    status: round.status,
-    playback: { ...round.playback },
-    playbackEffectiveAt: round.playbackEffectiveAt,
-    playbackSequence: round.playbackSequence,
-  };
-}
-
-function cloneResult(result: RoomRoundResult): RoomRoundResult {
-  return {
-    roundId: result.roundId,
-    winners: result.winners.slice(),
-    reportedAt: result.reportedAt,
-  };
 }
 
 function requestIdFromUnknown(value: unknown): string | undefined {
@@ -807,7 +766,7 @@ export class RoomDurableObject {
       this.writeState(state);
       await this.alarms.schedule(state);
     }
-    this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+    this.peers.send(socket, { type: 'snapshot', snapshot: roomSnapshot(state) });
   }
 
   private async handleGuestHello(
@@ -856,7 +815,7 @@ export class RoomDurableObject {
             type: 'joined',
             participantId: participant.participantId,
             resumeToken: message.resumeToken,
-            snapshot: this.snapshot(state),
+            snapshot: roomSnapshot(state),
           });
           return;
         }
@@ -917,9 +876,9 @@ export class RoomDurableObject {
       this.peers.setAttachment(socket, { role: 'unknown', authenticated: false });
       throw error;
     }
-    const snapshot = this.snapshot(state);
+    const snapshot = roomSnapshot(state);
     this.peers.send(socket, { type: 'joined', participantId, resumeToken, snapshot });
-    this.broadcastRoster(state, [participant], socket);
+    this.peers.broadcast(rosterUpdate(state, [participant]), socket);
     if (message.avatar) this.storeAvatar(participant, message.avatar);
     await this.alarms.schedule(state);
   }
@@ -964,7 +923,7 @@ export class RoomDurableObject {
   private releasePreparation(state: PersistedRoomState): void {
     state.preparation = undefined;
     this.saveRoster(state, Date.now());
-    this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
   }
 
   private streamsFor(tab: string, state: PersistedRoomState): RoomStreams {
@@ -1041,9 +1000,11 @@ export class RoomDurableObject {
     );
     if (result.added) {
       this.saveRoster(state, now);
-      this.broadcastRoster(
-        state,
-        state.participants.filter((member, index) => member !== previous[index])
+      this.peers.broadcast(
+        rosterUpdate(
+          state,
+          state.participants.filter((member, index) => member !== previous[index])
+        )
       );
       if (admitted && state.participants.length > previous.length) {
         // Only new accounts trigger a lookup. Raw platform IDs never enter storage.
@@ -1061,33 +1022,35 @@ export class RoomDurableObject {
     return result;
   }
 
-  private switchMode(state: PersistedRoomState, mode: RoomMode): void {
-    if (mode === state.mode) return;
-    if (hasRoomSource(mode, 'broadcast')) this.streams?.resume();
-    else this.streams?.pause();
-    if (!hasRoomSource(mode, 'sharing')) {
-      // Turning sharing off is stronger than pausing new admissions. Revoke
-      // current viewers before sending any further roster or playback updates.
-      state.joinsOpen = false;
-      this.peers.revokeGuests('sharing_disabled');
-    } else if (!hasRoomSource(state.mode, 'sharing')) {
-      state.joinsOpen = !state.qrPaused;
+  private applyRosterEffect(effect: RosterEffect): void {
+    switch (effect.type) {
+      case 'mode':
+        if (hasRoomSource(effect.mode, 'broadcast')) this.streams?.resume();
+        else this.streams?.pause();
+        if (!hasRoomSource(effect.mode, 'sharing')) this.peers.revokeGuests('sharing_disabled');
+        break;
+      case 'remove':
+        this.streams?.removeProfile(effect.participantId);
+        this.storage.deleteAvatar(effect.order);
+        break;
+      case 'reset':
+        this.streams?.clear();
+        if (!effect.broadcastOnly) this.peers.revokeGuests('roster_cleared');
+        this.storage.clearAvatars(effect.broadcastOnly);
+        break;
+      case 'save':
+        break;
     }
-    state.mode = mode;
   }
 
   private async handleRoster(
     socket: RoomWebSocket,
     attachment: SocketAttachment,
-    message: Extract<RoomClientMessage, { type: 'host.roster' | 'host.prepare' | 'host.release' }>
+    message: RosterCommand
   ): Promise<void> {
     const requestId = message.type === 'host.roster' ? undefined : message.requestId;
     if (!this.peers.requireHost(socket, attachment, requestId)) return;
-    const needsEntryBoundary =
-      message.type === 'host.prepare' ||
-      (message.type === 'host.roster' &&
-        (message.action === 'sharing' || message.action === 'standby' || typeof message.action === 'object'));
-    if (needsEntryBoundary && this.streams) {
+    if (needsEntryBoundary(message) && this.streams) {
       // Resolve pending digests before taking a snapshot, then revalidate the
       // owner and re-read the room. Other WebSocket events may interleave.
       try {
@@ -1108,98 +1071,17 @@ export class RoomDurableObject {
       this.peers.sendError(socket, 'room_closed', 'Room is closed', requestId);
       return;
     }
-    if (state.mode === 'standby' && !(message.type === 'host.roster' && isRoomMode(message.action))) {
-      this.peers.sendError(socket, 'room_inactive', 'The room is on standby.', requestId);
+    const decision = applyRosterCommand(state, message, now);
+    if (decision.type === 'ignore') return;
+    if (decision.type === 'error') {
+      if (decision.code === 'stale_roster')
+        this.peers.send(socket, { type: 'snapshot', snapshot: roomSnapshot(state) });
+      this.peers.sendError(socket, decision.code, decision.message, requestId);
       return;
     }
-    if (message.type === 'host.release') {
-      if (message.requestId !== state.preparation?.id) return;
-      this.releasePreparation(state);
-    } else {
-      if (
-        state.preparation ||
-        state.scheduledRound?.status === 'running' ||
-        state.scheduledRound?.status === 'scheduled'
-      ) {
-        this.peers.sendError(socket, 'round_active', 'A round is already active', requestId);
-        return;
-      }
-      if (message.type === 'host.prepare') {
-        // The returned snapshot is the roster boundary, before recording
-        // prompts or asynchronous physics initialization can intervene.
-        state.preparation = {
-          id: message.requestId,
-          expiresAt: now + PREPARATION_TIMEOUT_MS,
-          roster: roomRoster(state.participants),
-        };
-        if (state.scheduledRound?.status === 'cancelled') state.scheduledRound = undefined;
-      } else if (isRoomMode(message.action)) {
-        this.switchMode(state, message.action);
-      } else if (
-        typeof message.action === 'object' ||
-        message.action === 'clear-broadcast' ||
-        message.action === 'clear-all'
-      ) {
-        // Already admitted viewers remain editable when only QR sharing is active.
-        if (typeof message.action === 'object') {
-          const { participantId, expected, marbles } = message.action;
-          const index = state.participants.findIndex((person) => person.participantId === participantId);
-          const member = state.participants[index];
-          if (!member?.source || member.marbles !== expected) {
-            this.peers.sendError(socket, 'stale_viewer', 'This entry changed. Check the latest count and try again.');
-            return;
-          }
-          if (roomMarbles(state.participants) - expected + marbles > SHARED_ROOM_MAX_PARTICIPANTS) {
-            this.peers.sendError(socket, 'room_full', 'Room participant limit reached');
-            return;
-          }
-          if (!marbles) {
-            this.streams?.removeProfile(member.participantId);
-            state.participants.splice(index, 1);
-            this.storage.deleteAvatar(member.order);
-          } else {
-            state.participants[index] = {
-              ...member,
-              donationCredit: member.donationCredit ?? member.marbles - Number(member.chatJoined),
-              marbles,
-            };
-          }
-        } else {
-          if (!hasRoomSource(state.mode, 'broadcast')) {
-            this.peers.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
-            return;
-          }
-          // Older v6 hosts may omit a revision. Current hosts submit the
-          // snapshot visible at confirmation, never a newer unseen roster.
-          if (message.expectedRevision !== undefined && message.expectedRevision !== state.revision) {
-            this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
-            this.peers.sendError(socket, 'stale_roster', 'The roster changed. Check it before resetting.');
-            return;
-          }
-          this.streams?.clear();
-          // Retain donation receipts and monotonic participant IDs after either reset.
-          if (message.action === 'clear-all') {
-            this.peers.revokeGuests('roster_cleared');
-            state.participants = [];
-            this.storage.clearAvatars();
-          } else {
-            state.participants = state.participants.filter((member) => !member.source);
-            this.storage.clearAvatars(true);
-          }
-        }
-      } else if (message.action === 'next' || message.action === 'pause') {
-        state.roundEntryPolicy = message.action;
-      } else {
-        if (!hasRoomSource(state.mode, 'sharing')) {
-          this.peers.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
-          return;
-        }
-        state.joinsOpen = message.action === 'open-qr';
-        state.qrPaused = !state.joinsOpen;
-      }
-      this.saveRoster(state, now);
-      this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
-    }
+    this.saveRoster(state, now);
+    this.applyRosterEffect(decision);
+    this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
     await this.alarms.schedule(state);
   }
 
@@ -1280,7 +1162,7 @@ export class RoomDurableObject {
     await this.alarms.schedule(state);
 
     this.peers.broadcast({ type: 'round.scheduled', requestId: message.requestId, round: cloneRound(round) });
-    this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
   }
 
   private async handlePlaybackControl(
@@ -1359,7 +1241,7 @@ export class RoomDurableObject {
       return;
     }
     if (round.status === 'finished' && state.lastResult?.roundId === message.roundId) {
-      this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+      this.peers.send(socket, { type: 'snapshot', snapshot: roomSnapshot(state) });
       return;
     }
     if (round.status !== 'running') {
@@ -1385,7 +1267,7 @@ export class RoomDurableObject {
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
     await this.alarms.schedule(state);
-    this.peers.broadcast({ type: 'round.result', result: cloneResult(result), snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'round.result', result: cloneResult(result), snapshot: roomSnapshot(state) });
   }
 
   private async handleCancel(
@@ -1409,7 +1291,7 @@ export class RoomDurableObject {
       return;
     }
     if (state.scheduledRound.status === 'cancelled') {
-      this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+      this.peers.send(socket, { type: 'snapshot', snapshot: roomSnapshot(state) });
       return;
     }
     if (state.scheduledRound.status === 'finished') {
@@ -1431,7 +1313,7 @@ export class RoomDurableObject {
       return;
     }
     if (state.status === 'closed') {
-      this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+      this.peers.send(socket, { type: 'snapshot', snapshot: roomSnapshot(state) });
       return;
     }
 
@@ -1450,7 +1332,7 @@ export class RoomDurableObject {
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
     await this.alarms.schedule(state);
-    this.peers.broadcast({ type: 'room.closed', reason: 'host_closed', snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'room.closed', reason: 'host_closed', snapshot: roomSnapshot(state) });
     for (const connectedSocket of this.peers.liveSockets()) this.peers.safeClose(connectedSocket, 4002, 'room closed');
   }
 
@@ -1486,7 +1368,7 @@ export class RoomDurableObject {
     this.writeState(state);
     await this.alarms.schedule(state);
     this.peers.setAttachment(socket, { role: 'guest', authenticated: false });
-    this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
     this.peers.safeClose(socket, 1000, 'left');
   }
 
@@ -1507,7 +1389,7 @@ export class RoomDurableObject {
       type: 'round.cancelled',
       roundId,
       reason,
-      snapshot: this.snapshot(state),
+      snapshot: roomSnapshot(state),
     });
   }
 
@@ -1525,7 +1407,7 @@ export class RoomDurableObject {
     state.updatedAt = Date.now();
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    this.peers.broadcast({ type: 'room.closed', reason: 'expired', snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'room.closed', reason: 'expired', snapshot: roomSnapshot(state) });
     for (const connectedSocket of this.peers.liveSockets()) this.peers.safeClose(connectedSocket, 4002, 'room expired');
 
     try {
@@ -1587,41 +1469,6 @@ export class RoomDurableObject {
     this.writeState(state);
     await this.alarms.schedule(state);
     this.peers.broadcast({ type: 'round.started', round: cloneRound(round) });
-    this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
-  }
-
-  private snapshot(state: PersistedRoomState): RoomSnapshot {
-    return {
-      protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
-      roomCode: state.roomCode,
-      revision: state.revision,
-      createdAt: state.createdAt,
-      updatedAt: state.updatedAt,
-      expiresAt: state.expiresAt,
-      status: state.status,
-      mode: state.mode,
-      joinsOpen: state.joinsOpen,
-      roundEntryPolicy: state.roundEntryPolicy,
-      ...(state.preparation && { preparation: { id: state.preparation.id } }),
-      participants: state.participants.map(publicMember).sort((left, right) => left.order - right.order),
-      ...(state.scheduledRound ? { scheduledRound: cloneRound(state.scheduledRound) } : {}),
-      ...(state.lastResult ? { lastResult: cloneResult(state.lastResult) } : {}),
-    };
-  }
-
-  private broadcastRoster(state: PersistedRoomState, members: StoredMember[], except?: RoomWebSocket) {
-    this.peers.broadcast(
-      {
-        type: 'roster.update',
-        roomCode: state.roomCode,
-        revision: state.revision,
-        updatedAt: state.updatedAt,
-        expiresAt: state.expiresAt,
-        people: state.participants.length,
-        marbles: roomMarbles(state.participants),
-        members: members.map(publicMember).sort((a, b) => a.order - b.order),
-      },
-      except
-    );
+    this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
   }
 }
