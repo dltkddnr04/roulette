@@ -15,6 +15,7 @@ export type RoomClientState = {
   disposed: boolean;
   sawSnapshot: boolean;
   snapshot: RoomSnapshot | null;
+  retiredSequence: number;
   rosterTimer: number | null;
   reconnectTimer: number | null;
   pendingSchedules: Map<string, PendingSchedule>;
@@ -38,6 +39,7 @@ export function createRoomClientState(): RoomClientState {
     disposed: false,
     sawSnapshot: false,
     snapshot: null,
+    retiredSequence: 0,
     rosterTimer: null,
     reconnectTimer: null,
     pendingSchedules: new Map(),
@@ -60,17 +62,42 @@ export type MessageContext = {
   cancelRosterTimer: () => void;
 };
 
-export function acceptsSnapshot(state: RoomClientState, roomCode: string, snapshot: RoomSnapshot): boolean {
-  return snapshot.roomCode === roomCode && (!state.snapshot || snapshot.revision >= state.snapshot.revision);
+/** Round messages carry their own sequence but no roster revision. A full
+ * snapshot can be new to the roster and already behind the local playback.
+ * Never let it resurrect a retired round or reverse a terminal decision. */
+export function adoptSnapshot(state: RoomClientState, roomCode: string, snapshot: RoomSnapshot): RoomSnapshot | null {
+  const old = state.snapshot;
+  if (snapshot.roomCode !== roomCode || (old && snapshot.revision < old.revision)) return null;
+  const round = snapshot.scheduledRound;
+  if (round) {
+    // On a fresh connection a newer server snapshot owns the round ID,
+    // even if a restored room reused a sequence. This must discard the
+    // previous socket's pending result before it can be sent again.
+    const replacedOnReconnect =
+      !state.sawSnapshot &&
+      old?.scheduledRound &&
+      snapshot.revision > old.revision &&
+      old.scheduledRound.roundId !== round.roundId;
+    if (!replacedOnReconnect && !acceptsRound(state, round)) return null;
+    if (replacedOnReconnect) state.retiredSequence = 0;
+    const merged = mergeRoundPlayback(state, round);
+    if (merged !== round) snapshot = { ...snapshot, scheduledRound: merged };
+  } else if (old?.scheduledRound) {
+    if (old.revision === snapshot.revision) return null;
+    // Preparing after a cancelled race removes it from the snapshot.
+    state.retiredSequence = old.scheduledRound.sequence;
+  }
+  state.snapshot = snapshot;
+  return snapshot;
 }
 
 export function acceptsRound(state: RoomClientState, round: ScheduledRound): boolean {
   const current = state.snapshot?.scheduledRound;
-  if (!current) return true;
+  if (!current) return round.sequence > state.retiredSequence;
   if (round.sequence !== current.sequence) return round.sequence > current.sequence;
   if (round.roundId !== current.roundId) return false;
-  const rank: Record<ScheduledRound['status'], number> = { scheduled: 0, running: 1, finished: 2, cancelled: 2 };
-  return rank[round.status] >= rank[current.status];
+  if (current.status === 'cancelled' || current.status === 'finished') return round.status === current.status;
+  return current.status === 'scheduled' || round.status !== 'scheduled';
 }
 
 export function mergeRoundPlayback(state: RoomClientState, round: ScheduledRound): ScheduledRound {

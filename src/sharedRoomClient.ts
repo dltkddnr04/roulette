@@ -269,6 +269,13 @@ export class SharedRoomClient extends EventTarget {
   }
 
   public disconnect(): void {
+    if (this.role === 'host') forgetHost(this.roomCode, this.hostToken);
+    this.dispose();
+  }
+
+  /** Release this view's transport. A reload can still authenticate using
+   * session storage. Only an explicit disconnect forgets the host. */
+  public dispose(): void {
     this.state.disposed = true;
     if (this.state.reconnectTimer !== null) window.clearTimeout(this.state.reconnectTimer);
     this.state.reconnectTimer = null;
@@ -276,9 +283,9 @@ export class SharedRoomClient extends EventTarget {
     this.state.pendingResult = null;
     this.connectReject?.(new Error('Shared room disconnected'));
     this.connectReject = null;
-    this.state.socket?.close();
+    const socket = this.state.socket;
     this.state.socket = null;
-    if (this.role === 'host') forgetHost(this.roomCode, this.hostToken);
+    socket?.close();
     this.rejectPendingSchedules(new Error('Shared room disconnected'));
     this.setStatus('closed');
   }

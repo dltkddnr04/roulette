@@ -1,5 +1,5 @@
 import { applyRosterUpdate, type RoomServerMessage, type RoomSnapshot } from '../../sharedRoomProtocol';
-import { acceptsSnapshot, type MessageContext, updateOwnDisplayName } from './state';
+import { adoptSnapshot, type MessageContext, updateOwnDisplayName } from './state';
 import { forgetHost, rememberGuest, rememberHost } from './storage';
 
 type AvatarPage = Extract<RoomServerMessage, { type: 'room.avatars' }>;
@@ -49,17 +49,17 @@ function handleRosterUpdate(context: MessageContext, message: RosterUpdate): voi
 
 function applySnapshot(context: MessageContext, snapshot: RoomSnapshot): boolean {
   const { state } = context;
-  if (!acceptsSnapshot(state, context.roomCode, snapshot)) return false;
+  const previousMode = state.snapshot?.mode;
+  if (!adoptSnapshot(state, context.roomCode, snapshot)) return false;
   context.cancelRosterTimer();
-  if (context.role === 'host' && state.snapshot?.mode !== snapshot.mode) {
+  if (context.role === 'host' && previousMode !== snapshot.mode) {
     // A dormant login belongs to this tab only.
     if (snapshot.mode === 'standby') {
       forgetHost(context.roomCode, context.hostToken);
-    } else if (state.snapshot?.mode === 'standby' && context.hostToken) {
+    } else if (previousMode === 'standby' && context.hostToken) {
       rememberHost(context.roomCode, context.hostToken);
     }
   }
-  state.snapshot = snapshot;
   return true;
 }
 
@@ -85,6 +85,8 @@ function handleSnapshot(context: MessageContext, message: SnapshotMessage, resol
     rememberGuest(context.roomCode, message.participantId, message.resumeToken);
   }
   const accepted = applySnapshot(context, message.snapshot);
+  // A stale snapshot is not proof that a reconnect still owns the old round.
+  if (context.role === 'host' && !accepted) return;
   if (context.role === 'guest' && !state.sawSnapshot && message.type !== 'joined') return;
   const snapshot = state.snapshot;
   if (!snapshot) return;

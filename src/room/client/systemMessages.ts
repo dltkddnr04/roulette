@@ -1,7 +1,7 @@
 import type { RoomServerMessage } from '../../sharedRoomProtocol';
 import { ROOM_VERSION_ERROR } from '../../sharedRoomProtocol';
 import type { MessageContext } from './state';
-import { acceptsSnapshot, recordClockSample } from './state';
+import { adoptSnapshot, recordClockSample } from './state';
 import { forgetGuest } from './storage';
 
 type Message = Extract<
@@ -17,16 +17,18 @@ export function handleSystemMessages(context: MessageContext, message: Message, 
     case 'broadcast.warning':
       if (context.role === 'host') context.emit(message);
       break;
-    case 'room.closed':
-      if (!acceptsSnapshot(state, context.roomCode, message.snapshot)) return;
-      state.snapshot = message.snapshot;
+    case 'room.closed': {
+      const snapshot = adoptSnapshot(state, context.roomCode, message.snapshot);
+      if (!snapshot) return;
       state.pendingResult = null;
       state.disposed = true;
       if (state.reconnectTimer !== null) window.clearTimeout(state.reconnectTimer);
       state.reconnectTimer = null;
-      context.emit({ type: 'closed', reason: message.reason, snapshot: message.snapshot });
+      context.cancelRosterTimer();
+      context.emit({ type: 'closed', reason: message.reason, snapshot });
       state.socket?.close(4002, 'room closed');
       break;
+    }
     case 'pong': {
       const receivedAt = Date.now();
       if (context.role === 'host' && message.streamIds)

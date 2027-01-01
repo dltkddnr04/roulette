@@ -1,6 +1,6 @@
 import type { RoomServerMessage, ScheduledRound } from '../../sharedRoomProtocol';
 import type { MessageContext } from './state';
-import { acceptsRound, acceptsSnapshot, mergeRoundPlayback } from './state';
+import { acceptsRound, adoptSnapshot, mergeRoundPlayback } from './state';
 
 type Message = Extract<
   RoomServerMessage,
@@ -93,16 +93,14 @@ export function handleRoundMessages(context: MessageContext, message: Message): 
       }
       break;
     case 'round.result':
-      if (!acceptsSnapshot(state, context.roomCode, message.snapshot)) return;
-      state.snapshot = message.snapshot;
+    case 'round.cancelled': {
+      const snapshot = adoptSnapshot(state, context.roomCode, message.snapshot);
+      if (!snapshot) return;
+      context.cancelRosterTimer();
       context.flushPendingResult();
-      context.emit({ type: 'result', result: message.result, snapshot: message.snapshot });
+      if (message.type === 'round.result') context.emit({ type: 'result', result: message.result, snapshot });
+      else context.emit({ type: 'cancelled', roundId: message.roundId, reason: message.reason, snapshot });
       break;
-    case 'round.cancelled':
-      if (!acceptsSnapshot(state, context.roomCode, message.snapshot)) return;
-      state.snapshot = message.snapshot;
-      context.flushPendingResult();
-      context.emit({ type: 'cancelled', roundId: message.roundId, reason: message.reason, snapshot: message.snapshot });
-      break;
+    }
   }
 }

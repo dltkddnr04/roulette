@@ -293,3 +293,108 @@ test('the same sequence cannot become another round, and playback cannot revive 
   assert.equal(client.currentSnapshot.scheduledRound.status, 'finished');
   client.disconnect();
 });
+
+test('a joined message from another room cannot authorize or persist a guest session', async (t) => {
+  const { Socket, storage } = setup(t);
+  const client = SharedRoomClient.forGuest(code);
+  const connecting = client.connect();
+  const socket = Socket.instances[0];
+  socket.open();
+  socket.receive({ type: 'snapshot', snapshot });
+  socket.receive({
+    type: 'joined',
+    participantId: 'wrong',
+    resumeToken: 'foreign',
+    snapshot: { ...snapshot, roomCode: 'ZZZZZZZZZZ' },
+  });
+  assert.equal(client.currentParticipantId, null);
+  assert.equal(client.status, 'connecting');
+  assert.equal(storage.has(`mbr_shared_room_guest:${code}`), false);
+  socket.receive({ type: 'joined', participantId: 'p', resumeToken: 'token', snapshot });
+  await connecting;
+  assert.equal(client.currentParticipantId, 'p');
+  client.disconnect();
+});
+
+test('full snapshots merge newer playback and retain a monotone round identity across a cancellation', async (t) => {
+  const { Socket } = setup(t);
+  const client = SharedRoomClient.forGuest(code);
+  const connecting = client.connect();
+  const socket = Socket.instances[0];
+  socket.open();
+  socket.receive({ type: 'joined', participantId: 'p', resumeToken: 'token', snapshot });
+  await connecting;
+  socket.receive({ type: 'round.started', round: { ...round, status: 'running' } });
+  socket.receive({
+    type: 'round.playback-control',
+    roundId: round.roundId,
+    controlSequence: 3,
+    effectiveAt: 200,
+    playback: { speed: 5, fastForward: true },
+  });
+  socket.receive({
+    type: 'snapshot',
+    snapshot: { ...snapshot, revision: 2, scheduledRound: { ...round, status: 'running' } },
+  });
+  assert.equal(client.currentSnapshot.scheduledRound.playback.speed, 5);
+  assert.equal(client.currentSnapshot.scheduledRound.playbackSequence, 3);
+  socket.receive({ type: 'snapshot', snapshot: { ...snapshot, revision: 2 } });
+  assert.equal(client.currentSnapshot.scheduledRound.status, 'running');
+  const cancelled = { ...snapshot, revision: 3, scheduledRound: { ...round, status: 'cancelled' } };
+  socket.receive({ type: 'snapshot', snapshot: cancelled });
+  socket.receive({ type: 'snapshot', snapshot: { ...cancelled, scheduledRound: { ...round, status: 'finished' } } });
+  assert.equal(client.currentSnapshot.scheduledRound.status, 'cancelled');
+  const preparing = { ...snapshot, revision: 4, preparation: { id: 'next' }, scheduledRound: undefined };
+  socket.receive({ type: 'snapshot', snapshot: preparing });
+  assert.equal(client.currentSnapshot.scheduledRound, undefined);
+  socket.receive({ type: 'round.started', round: { ...round, status: 'running' } });
+  assert.equal(client.currentSnapshot.scheduledRound, undefined);
+  const next = { ...round, sequence: 2, roundId: 'r2' };
+  socket.receive({ type: 'round.scheduled', requestId: 'new', round: next });
+  assert.equal(client.currentSnapshot.scheduledRound.roundId, 'r2');
+  client.disconnect();
+});
+
+test('closing the game view clears timers and sockets but keeps the host session for reload', async (t) => {
+  const { Socket, storage, timers } = setup(t);
+  storage.set('mbr_shared_room_host_code', code);
+  storage.set(`mbr_shared_room_host:${code}`, 'secret');
+  const client = SharedRoomClient.restoreHost();
+  const connecting = client.connect();
+  const socket = Socket.instances[0];
+  socket.open();
+  socket.receive({ type: 'snapshot', snapshot });
+  await connecting;
+  client.dispose();
+  assert.equal(socket.readyState, 3);
+  assert.equal(timers.size, 0);
+  const restored = SharedRoomClient.restoreHost();
+  assert.equal(restored.roomCode, code);
+  restored.disconnect();
+  assert.equal(SharedRoomClient.restoreHost(), null);
+});
+
+test('a late snapshot cannot authenticate a new socket or release a pending result', async (t) => {
+  const { Socket, storage } = setup(t);
+  storage.set('mbr_shared_room_host_code', code);
+  storage.set(`mbr_shared_room_host:${code}`, 'secret');
+  const client = SharedRoomClient.restoreHost();
+  const connecting = client.connect();
+  const socket = Socket.instances[0];
+  socket.open();
+  const current = { ...snapshot, revision: 4, scheduledRound: { ...round, status: 'running' } };
+  socket.receive({ type: 'snapshot', snapshot: current });
+  await connecting;
+  socket.close(1006);
+  client.reportResult('r', ['A']);
+  const restoring = client.connect();
+  const next = Socket.instances.at(-1);
+  next.open();
+  next.receive({ type: 'snapshot', snapshot: { ...current, revision: 2 } });
+  assert.notEqual(client.status, 'connected');
+  assert.equal(next.sent.filter((m) => m.type === 'host.result').length, 0);
+  next.receive({ type: 'snapshot', snapshot: { ...current, revision: 5 } });
+  await restoring;
+  assert.equal(next.sent.filter((m) => m.type === 'host.result').length, 1);
+  client.disconnect();
+});
