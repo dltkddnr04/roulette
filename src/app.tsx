@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HostRound } from './app/hostRound';
 import { useGameSettings } from './app/useGameSettings';
 import { useGuestCatchUp } from './app/useGuestCatchUp';
 import { useManagementSettings } from './app/useManagementSettings';
@@ -124,10 +125,24 @@ export function App({ roulette }: { roulette: Roulette }) {
   const roomCreationRequest = useRef(0);
   const localNamesBeforeSharedRoom = useRef<string[] | null>(null);
   const appliedSharedRosterKeyRef = useRef<string | null>(null);
-  const activeHostRound = useRef<string | null>(null);
-  const sharedPreparedTokenRef = useRef<string | null>(null);
-  const sharedStartInFlightRef = useRef(false);
-  const sharedStartRequestRef = useRef(0);
+  const hostRound = useMemo(
+    () =>
+      new HostRound(roulette, {
+        preparing: (value) => {
+          setSharedPreparing(value);
+          if (value) setSettingsHidden(true);
+        },
+        scheduled: (round) => {
+          setSharedRound(round);
+          setSharedError(null);
+        },
+        error: (message) => {
+          setSharedError(message);
+          setSettingsHidden(false);
+        },
+      }),
+    [roulette]
+  );
   const guestResultRef = useRef<{ roundId: string; winners: string[] } | null>(null);
   const guestMode = sharedClient?.role === 'guest' || roomRouteActive;
   const sharedControlsLocked =
@@ -148,25 +163,6 @@ export function App({ roulette }: { roulette: Roulette }) {
     }, 1200);
   }, []);
 
-  const activateHostRound = useCallback(
-    (roundId: string) => {
-      const token = sharedPreparedTokenRef.current;
-      if (!token || sharedClient?.role !== 'host') return;
-      sharedPreparedTokenRef.current = null;
-      sharedStartInFlightRef.current = false;
-      setSharedPreparing(false);
-      if (roulette.activatePreparedRound(token)) {
-        activeHostRound.current = roundId;
-      } else {
-        sharedClient.cancelRound(roundId);
-        setSharedError('The shared round could not be activated');
-        setSettingsHidden(false);
-        void roulette.cancelPreparedRound(token, 'Shared round activation failed');
-      }
-    },
-    [roulette, sharedClient]
-  );
-
   const {
     guestPreparedRoundRef,
     guestStartedRoundRef,
@@ -180,7 +176,7 @@ export function App({ roulette }: { roulette: Roulette }) {
     ready,
     sharedClient,
     sharedRound,
-    activateHostRound,
+    hostRound,
     setSharedRound,
     setSharedError,
   });
@@ -257,25 +253,19 @@ export function App({ roulette }: { roulette: Roulette }) {
     return () => {
       mounted.current = false;
       roomCreationRequest.current++;
-      sharedStartRequestRef.current++;
-      sharedStartInFlightRef.current = false;
       if (toastTimer.current !== null) window.clearTimeout(toastTimer.current);
-      const token = sharedPreparedTokenRef.current;
-      if (token) {
-        sharedPreparedTokenRef.current = null;
-        void roulette.cancelPreparedRound(token, 'Shared room view closed');
-      }
+      void hostRound.reset('Shared room view closed');
     };
-  }, [roulette]);
+  }, [hostRound]);
 
   const applySharedRoster = useCallback(
     (snapshot: RoomSnapshot, mode: 'sync' | 'start' | 'shuffle' = 'sync') => {
       if (!sharedClient || sharedClient.role !== 'host') return;
       // A finished round still owns its visible physics/effects. Apply the
       // latest room roster only while the local session is actually ready;
-      // handleSharedStart applies the pending roster immediately before the
+      // HostRound applies the pending roster immediately before the
       // next preparation.
-      if (sharedStartInFlightRef.current && mode !== 'start') return;
+      if (hostRound.preparing && mode !== 'start') return;
       if (roulette.roundState !== 'ready' && mode === 'sync') return;
       const participantNames = roomRoster(snapshot.participants);
       const rosterKey = snapshot.participants
@@ -288,7 +278,7 @@ export function App({ roulette }: { roulette: Roulette }) {
         if (participantNames.length > 0) applyWinnerSetting();
       });
     },
-    [applyWinnerSetting, roulette, sharedClient]
+    [applyWinnerSetting, hostRound, roulette, sharedClient]
   );
 
   const restoreLocalNamesIfSafe = useCallback(
@@ -311,9 +301,9 @@ export function App({ roulette }: { roulette: Roulette }) {
   useEffect(() => {
     if (!standby) return;
     appliedSharedRosterKeyRef.current = null;
-    activeHostRound.current = null;
+    void hostRound.reset('Shared room stopped');
     restoreLocalNamesIfSafe(true, true);
-  }, [standby, restoreLocalNamesIfSafe]);
+  }, [hostRound, standby, restoreLocalNamesIfSafe]);
 
   useEffect(() => {
     if (!ready || !roomClient) return;
@@ -342,7 +332,7 @@ export function App({ roulette }: { roulette: Roulette }) {
   }, [ready, roulette, showPhotos, standby]);
 
   const cancelLocalPreparation = useStableEvent((reason: string) => {
-    sharedStartRequestRef.current += 1;
+    void hostRound.cancel(reason);
     setSettingsHidden(false);
     if (roomClient?.role === 'guest') {
       clearGuestCatchUp();
@@ -351,10 +341,6 @@ export function App({ roulette }: { roulette: Roulette }) {
       setGuestPlaybackRoundId(null);
       if (roulette.roundState === 'running') roulette.reset();
     }
-    const token = sharedPreparedTokenRef.current;
-    if (!token) return;
-    sharedPreparedTokenRef.current = null;
-    void roulette.cancelPreparedRound(token, reason);
   });
 
   const handleRoomSnapshotEvent = useStableEvent(
@@ -362,68 +348,47 @@ export function App({ roulette }: { roulette: Roulette }) {
       detail: Extract<SharedRoomClientEvent, { type: 'snapshot' | 'joined' | 'scheduled' }>,
       sharedClient: SharedRoomClient
     ) => {
-      switch (detail.type) {
-        case 'snapshot':
-          setPendingMode((target) => (target === detail.snapshot.mode ? null : target));
-          setSharedSnapshot(detail.snapshot);
-          setSharedRound(detail.snapshot.mode === 'standby' ? null : (detail.snapshot.scheduledRound ?? null));
-          if (detail.snapshot.mode === 'standby') break;
-          if (sharedClient.role === 'host') {
-            const round = detail.snapshot.scheduledRound;
-            if (round?.status === 'running' && sharedPreparedTokenRef.current) {
-              activateHostRound(round.roundId);
-            } else if (
-              (round?.status === 'scheduled' || round?.status === 'running') &&
-              !sharedPreparedTokenRef.current &&
-              !sharedStartInFlightRef.current &&
-              activeHostRound.current !== round.roundId
-            ) {
-              // A reload or a lost schedule acknowledgement can leave the
-              // room with a round for which this host has no prepared world.
-              sharedClient.cancelRound(round.roundId);
-              setSharedError('The previous shared round was cancelled after reconnect.');
-            }
-            applySharedRoster(detail.snapshot);
-          } else requestLateJoinCatchUp(detail.snapshot.scheduledRound);
-          if (detail.snapshot.status !== 'open' || detail.snapshot.scheduledRound?.status === 'cancelled') {
-            cancelLocalPreparation('The shared round is no longer active');
-            setSharedRound(null);
-            sharedStartInFlightRef.current = false;
-            setSharedPreparing(false);
-            setSettingsHidden(false);
-          }
-          break;
-        case 'joined':
-          if (sharedClient.role === 'guest') {
-            const pending = guestCatchUpRef.current;
-            if (
-              pending?.state === 'requested' ||
-              pending?.state === 'failed' ||
-              (pending && pending.roundId !== detail.snapshot.scheduledRound?.roundId)
-            )
-              clearGuestCatchUp();
-            setGuestSessionState(guestCatchUpRef.current?.state === 'running' ? 'catching-up' : 'joined');
-            setSharedError(null);
-          }
-          setSharedSnapshot(detail.snapshot);
-          setSharedRound(detail.snapshot.scheduledRound ?? null);
-          requestLateJoinCatchUp(detail.snapshot.scheduledRound);
-          if (detail.snapshot.status !== 'open' || detail.snapshot.scheduledRound?.status === 'cancelled') {
-            cancelLocalPreparation('The shared round is no longer active');
-            setSharedRound(null);
-            sharedStartInFlightRef.current = false;
-            setSharedPreparing(false);
-            setSettingsHidden(false);
-          }
-          break;
-        case 'scheduled':
-          if (sharedClient.role === 'guest' && guestCatchUpRef.current?.roundId !== detail.round.roundId) {
-            clearGuestCatchUp();
-            setGuestSessionState('joined');
-          }
-          setSharedRound(detail.round);
-          setSharedError(null);
-          break;
+      if (detail.type === 'scheduled') {
+        if (sharedClient.role === 'guest' && guestCatchUpRef.current?.roundId !== detail.round.roundId) {
+          clearGuestCatchUp();
+          setGuestSessionState('joined');
+        }
+        setSharedRound(detail.round);
+        setSharedError(null);
+        return;
+      }
+
+      const { snapshot } = detail;
+      const round = snapshot.scheduledRound;
+      if (detail.type === 'joined') {
+        const pending = guestCatchUpRef.current;
+        if (
+          pending &&
+          (pending.state === 'requested' || pending.state === 'failed' || pending.roundId !== round?.roundId)
+        )
+          clearGuestCatchUp();
+        setGuestSessionState(guestCatchUpRef.current?.state === 'running' ? 'catching-up' : 'joined');
+        setSharedError(null);
+      } else {
+        setPendingMode((target) => (target === snapshot.mode ? null : target));
+      }
+
+      setSharedSnapshot(snapshot);
+      if (snapshot.mode === 'standby') {
+        setSharedRound(null);
+        return;
+      }
+      if (sharedClient.role === 'host') applySharedRoster(snapshot);
+      if (snapshot.status !== 'open' || round?.status === 'cancelled') {
+        cancelLocalPreparation('The shared round is no longer active');
+        setSharedRound(null);
+        return;
+      }
+      setSharedRound(round ?? null);
+      if (sharedClient.role === 'host') {
+        hostRound.reconcile(sharedClient, round);
+      } else {
+        requestLateJoinCatchUp(round);
       }
     }
   );
@@ -450,23 +415,16 @@ export function App({ roulette }: { roulette: Roulette }) {
           }
           break;
         case 'cancelled':
-          cancelLocalPreparation(`Shared round cancelled: ${detail.reason}`);
-          setSharedSnapshot(detail.snapshot);
-          setSharedRound(null);
-          sharedStartInFlightRef.current = false;
-          setSharedPreparing(false);
-          setSharedError(detail.reason);
-          setSettingsHidden(false);
-          break;
         case 'closed':
-          if (sharedClient.role === 'guest') setGuestSessionState('error');
-          cancelLocalPreparation(`Shared room closed: ${detail.reason}`);
+          if (detail.type === 'closed' && sharedClient.role === 'guest') setGuestSessionState('error');
+          cancelLocalPreparation(
+            detail.type === 'closed'
+              ? `Shared room closed: ${detail.reason}`
+              : `Shared round cancelled: ${detail.reason}`
+          );
           setSharedSnapshot(detail.snapshot);
           setSharedRound(null);
-          sharedStartInFlightRef.current = false;
-          setSharedPreparing(false);
           setSharedError(detail.reason);
-          setSettingsHidden(false);
           break;
         case 'error':
           if (
@@ -481,10 +439,7 @@ export function App({ roulette }: { roulette: Roulette }) {
           setPendingMode(null);
           if (sharedClient.role === 'guest') setGuestSessionState('error');
           cancelLocalPreparation(detail.message);
-          sharedStartInFlightRef.current = false;
           setSharedError(detail.message);
-          setSharedPreparing(false);
-          setSettingsHidden(false);
           break;
       }
     }
@@ -492,7 +447,7 @@ export function App({ roulette }: { roulette: Roulette }) {
 
   const onRoom = useStableEvent((event: Event) => {
     const sharedClient = roomClient;
-    if (!sharedClient) return;
+    if (!sharedClient || event.currentTarget !== sharedClient) return;
     const detail = (event as CustomEvent<SharedRoomClientEvent>).detail;
     switch (detail.type) {
       case 'connection':
@@ -604,7 +559,7 @@ export function App({ roulette }: { roulette: Roulette }) {
     roulette,
     sharedClient,
     sharedRound,
-    activeHostRound,
+    hostRound,
     guestResultRef,
     setSettingsHidden,
     restoreLocalNamesIfSafe,
@@ -655,23 +610,14 @@ export function App({ roulette }: { roulette: Roulette }) {
       return;
     requestedBroadcast.current = false;
     setRestoredHost(false);
-    sharedStartRequestRef.current += 1;
-    let preparedCancellation: Promise<boolean> | null = null;
-    if (sharedPreparedTokenRef.current) {
-      const token = sharedPreparedTokenRef.current;
-      sharedPreparedTokenRef.current = null;
-      preparedCancellation = roulette.cancelPreparedRound(token, 'Shared room stopped');
-    }
+    const preparedCancellation = hostRound.reset('Shared room stopped');
     if (sharedRound?.status === 'scheduled') sharedClient.cancelRound(sharedRound.roundId);
-    if (sharedClient.role === 'host') sharedClient.closeRoom();
+    sharedClient.closeRoom();
     sharedClient.disconnect();
-    activeHostRound.current = null;
     setSharedClient(null);
     setRoomRouteActive(false);
     setSharedSnapshot(null);
     setSharedRound(null);
-    sharedStartInFlightRef.current = false;
-    setSharedPreparing(false);
     setSharedCreating(false);
     setPendingMode(null);
     setSharedError(null);
@@ -683,10 +629,10 @@ export function App({ roulette }: { roulette: Roulette }) {
     sharedPlaybackSequenceRef.current = -1;
     setGuestPlaybackRoundId(null);
     if (preparedCancellation) {
-      void preparedCancellation.then(
-        () => restoreLocalNamesIfSafe(true, true),
-        () => undefined
-      );
+      const request = roomCreationRequest.current;
+      void preparedCancellation.then(() => {
+        if (mounted.current && request === roomCreationRequest.current) restoreLocalNamesIfSafe(true, true);
+      });
     } else {
       restoreLocalNamesIfSafe(true, true);
     }
@@ -754,51 +700,6 @@ export function App({ roulette }: { roulette: Roulette }) {
     }
   };
 
-  const handleSharedStart = async () => {
-    if (!sharedClient || sharedClient.role !== 'host' || sharedPreparing || sharedStartInFlightRef.current) return;
-    const requestId = sharedStartRequestRef.current + 1;
-    sharedStartRequestRef.current = requestId;
-    sharedStartInFlightRef.current = true;
-    setSettingsHidden(true);
-    setSharedPreparing(true);
-    let preparedToken: string | null = null;
-    let preparationId: string | undefined;
-    try {
-      const snapshot = await sharedClient.prepareRoster();
-      preparationId = snapshot.preparation?.id;
-      if (sharedStartRequestRef.current !== requestId || !sharedStartInFlightRef.current) return;
-      if (!preparationId || !snapshot.participants.length) throw new Error('The shared round could not be prepared');
-      applySharedRoster(snapshot, 'start');
-      const prepared = await roulette.prepareRoundForSharedStart();
-      if (!prepared) throw new Error('The shared round could not be prepared');
-      preparedToken = prepared.token;
-      if (sharedStartRequestRef.current !== requestId || !sharedStartInFlightRef.current) {
-        await roulette.cancelPreparedRound(prepared.token, 'Shared room stopped');
-        return;
-      }
-      sharedPreparedTokenRef.current = prepared.token;
-      const round = await sharedClient.scheduleRound(prepared.replay, roulette.getPlaybackState(), preparationId);
-      preparationId = undefined;
-      if (sharedStartRequestRef.current !== requestId || !sharedStartInFlightRef.current) {
-        sharedClient.cancelRound(round.roundId);
-        await roulette.cancelPreparedRound(prepared.token, 'Shared room stopped');
-        return;
-      }
-      setSharedRound(round);
-      setSharedError(null);
-    } catch (error) {
-      if (preparedToken) await roulette.cancelPreparedRound(preparedToken, 'Shared round scheduling failed');
-      if (sharedStartRequestRef.current !== requestId) return;
-      sharedPreparedTokenRef.current = null;
-      sharedStartInFlightRef.current = false;
-      setSharedPreparing(false);
-      setSettingsHidden(false);
-      setSharedError(error instanceof Error ? error.message : 'Shared round could not be scheduled');
-    } finally {
-      if (preparationId) sharedClient.releaseRoster(preparationId);
-    }
-  };
-
   const onStart = () => {
     if (!sharedClient && (roulette.roundState === 'ready' || roulette.roundState === 'finished')) {
       restoreLocalNamesIfSafe(roulette.roundState === 'finished');
@@ -807,7 +708,7 @@ export function App({ roulette }: { roulette: Roulette }) {
       return;
     if (sharedClient?.role === 'host') {
       if (sharedClient.currentSnapshot?.participants.length && sharedClient.status === 'connected')
-        void handleSharedStart();
+        void hostRound.start(sharedClient, (snapshot) => applySharedRoster(snapshot, 'start'));
       return;
     }
     if (inputError || roulette.getCount() === 0) return;

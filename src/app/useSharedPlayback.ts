@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Roulette } from '../roulette';
 import type { SharedRoomClient, SharedRoomClientEvent } from '../sharedRoomClient';
 import type { ScheduledRound } from '../sharedRoomProtocol';
+import type { HostRound } from './hostRound';
 import { useStableEvent } from './useStableEvent';
 
 type Inputs = {
@@ -10,7 +11,7 @@ type Inputs = {
   ready: boolean;
   sharedClient: SharedRoomClient | null;
   sharedRound: ScheduledRound | null;
-  activateHostRound: (roundId: string) => void;
+  hostRound: HostRound;
   setSharedRound: Dispatch<SetStateAction<ScheduledRound | null>>;
   setSharedError: Dispatch<SetStateAction<string | null>>;
 };
@@ -22,7 +23,7 @@ export function useSharedPlayback({
   ready,
   sharedClient,
   sharedRound,
-  activateHostRound,
+  hostRound,
   setSharedRound,
   setSharedError,
 }: Inputs) {
@@ -47,7 +48,7 @@ export function useSharedPlayback({
               roulette.applySharedPlaybackState(detail.round.playback);
             }
             if (sharedClient.role === 'host') {
-              activateHostRound(detail.round.roundId);
+              hostRound.activate(sharedClient, detail.round);
             } else if (
               sharedClient.role === 'guest' &&
               guestPreparedRoundRef.current === detail.round.roundId &&
@@ -168,7 +169,7 @@ export function useSharedPlayback({
     }
     const cancel = sharedClient.scheduleAt(round.startAt, () => {
       if (sharedClient.role === 'host') {
-        activateHostRound(round.roundId);
+        hostRound.activate(sharedClient, round);
       } else {
         if (guestStartedRoundRef.current === round.roundId) return;
         guestStartedRoundRef.current = round.roundId;
@@ -182,7 +183,7 @@ export function useSharedPlayback({
       }
     });
     return cancel;
-  }, [activateHostRound, ready, roulette, sharedClient, sharedRound?.roundId, sharedRound?.startAt]);
+  }, [hostRound, ready, roulette, sharedClient, sharedRound?.roundId, sharedRound?.startAt]);
 
   return {
     guestPreparedRoundRef,

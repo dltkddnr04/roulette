@@ -2,13 +2,14 @@ import { useEffect, useRef } from 'react';
 import type { Roulette } from '../roulette';
 import type { SharedRoomClient } from '../sharedRoomClient';
 import type { ScheduledRound } from '../sharedRoomProtocol';
+import type { HostRound } from './hostRound';
 import { useStableEvent } from './useStableEvent';
 
 type Inputs = {
   roulette: Roulette;
   sharedClient: SharedRoomClient | null;
   sharedRound: ScheduledRound | null;
-  activeHostRound: { current: string | null };
+  hostRound: HostRound;
   guestResultRef: { current: { roundId: string; winners: string[] } | null };
   setSettingsHidden: (hidden: boolean) => void;
   restoreLocalNamesIfSafe: () => boolean;
@@ -20,7 +21,7 @@ export function useRouletteEvents({
   roulette,
   sharedClient,
   sharedRound,
-  activeHostRound,
+  hostRound,
   guestResultRef,
   setSettingsHidden,
   restoreLocalNamesIfSafe,
@@ -42,7 +43,7 @@ export function useRouletteEvents({
     ) {
       guestResultRef.current = { roundId: round.roundId, winners: winners.slice() };
     }
-    if (sharedClient?.role === 'host' && round && activeHostRound.current === round.roundId) {
+    if (sharedClient?.role === 'host' && round && hostRound.isActive(sharedClient, round.roundId)) {
       if (Array.isArray(winners) && winners.every((winner): winner is string => typeof winner === 'string')) {
         sharedClient.reportResult(round.roundId, winners);
       }
