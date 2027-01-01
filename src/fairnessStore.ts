@@ -14,15 +14,16 @@ import {
   RESERVATION_STORE_NAME,
 } from './fairness/storage/constants';
 import {
+  appendHistory,
   HISTORY_METADATA_SEQUENCE,
   historyRevision,
   isHistoryMetadata,
   ownValue,
-  type StoredFairnessEvent,
+  readHistoryRows,
   scanHistory,
   validHistorySummary,
   withHistoryMetadata as withNextHistoryRead,
-  withNextHistoryRevision,
+  writeHistory,
 } from './fairness/storage/history';
 import {
   clone,
@@ -140,16 +141,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
     const database = await this.open();
     const events: FairnessEvent[] = [];
     const revision = await runTransaction<number>(database, EVENT_STORE_NAME, 'readonly', (scope) => {
-      scanHistory(
-        scope,
-        scope.store(EVENT_STORE_NAME),
-        scopedProfileId,
-        (row) => {
-          if (!row?.event) throw new Error('Fairness storage is corrupt');
-          events.push(validateFairnessEvent(row.event));
-        },
-        (metadata) => scope.result(historyRevision(metadata, scopedProfileId))
-      );
+      readHistoryRows(scope, scope.store(EVENT_STORE_NAME), scopedProfileId, events, validateFairnessEvent);
     });
     validateFairnessEventSequence(events);
     return {
@@ -298,17 +290,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
       (scope) => {
         if (newProfile) scope.store(PROFILE_STORE_NAME).add(newProfile);
         const eventStore = scope.store(EVENT_STORE_NAME);
-        withNextHistoryRevision(
-          scope,
-          eventStore,
-          scopedProfileId,
-          { type: 'append', events: checked },
-          (_revision, metadata) => {
-            eventStore.put(metadata);
-            for (const event of checked)
-              eventStore.add({ event, profileId: scopedProfileId } satisfies StoredFairnessEvent);
-          }
-        );
+        appendHistory(scope, eventStore, scopedProfileId, checked);
       }
     );
   }
@@ -356,18 +338,8 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
       (raw, scope, store) => {
         const { reservation, events } = validate(raw);
         const eventStore = scope.store(EVENT_STORE_NAME);
-        withNextHistoryRevision(
-          scope,
-          eventStore,
-          reservation.profileId,
-          { type: 'append', events },
-          (_revision, metadata) => {
-            for (const event of events)
-              eventStore.add({ event, profileId: reservation.profileId } satisfies StoredFairnessEvent);
-            store.delete(reservationId);
-            eventStore.put(metadata);
-          }
-        );
+        appendHistory(scope, eventStore, reservation.profileId, events);
+        store.delete(reservationId);
       }
     );
   }
@@ -413,19 +385,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
         (row) => {
           if (row?.sequence !== undefined) eventStore.delete(row.sequence);
         },
-        () => {
-          withNextHistoryRevision(
-            scope,
-            eventStore,
-            scopedProfileId,
-            { type: 'replace', events: checked },
-            (_revision, metadata) => {
-              eventStore.put(metadata);
-              for (const event of checked)
-                eventStore.add({ event, profileId: scopedProfileId } satisfies StoredFairnessEvent);
-            }
-          );
-        }
+        (metadata) => writeHistory(scope, eventStore, scopedProfileId, checked, metadata)
       );
     });
   }

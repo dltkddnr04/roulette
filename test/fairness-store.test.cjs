@@ -414,3 +414,53 @@ test('history validation spans page boundaries and is scoped to the requested pr
   assert.deepEqual(await store.load(), valid);
   assert.ok(Math.max(...results) <= 256);
 });
+
+test('profile bounds skip unrelated events, include later appends, and tolerate interleaving', async (t) => {
+  const results = watchHistoryReads(t);
+  const store = fresh();
+  t.after(() => store.close());
+  const left = Array.from({ length: 300 }, (_, i) => epoch(`left-${i}`));
+  const right = Array.from({ length: 360 }, (_, i) => epoch(`right-${i}`));
+  await store.appendMany(left);
+  await store.appendMany(right, '__proto__');
+  for (const [id, events] of [
+    ['default', left],
+    ['__proto__', right],
+  ]) {
+    results.length = 0;
+    assert.deepEqual(await store.load(id), events);
+    assert.equal(
+      results.reduce((sum, length) => sum + length, 0),
+      events.length
+    );
+  }
+  const one = epoch('late-left');
+  await store.append(one);
+  assert.deepEqual(await store.load(), [...left, one]);
+  await store.replace([one]);
+  results.length = 0;
+  assert.deepEqual(await store.load(), [one]);
+  assert.deepEqual(results, [1]);
+  assert.deepEqual(await store.load('__proto__'), right);
+  assert.deepEqual(await store.loadHistoryStamp(), { revision: 3, eventCount: 1, tailEventId: 'late-left' });
+});
+
+test('missing or inconsistent optional profile bounds fall back to the complete log', async (t) => {
+  watchHistoryReads(t);
+  const store = fresh();
+  t.after(() => store.close());
+  const events = [epoch('one'), epoch('two'), epoch('three')];
+  await store.appendMany(events);
+  const db = await rawDatabase();
+  t.after(() => db.close());
+  for (const bounds of [{ first: 2, last: 3 }, { first: 3, last: 1 }, { first: NaN, last: 99 }, undefined]) {
+    await writeRaw(db, (table) => {
+      const read = table.get(-1);
+      read.onsuccess = () => table.put({ ...read.result, bounds: { default: bounds } });
+    });
+    assert.deepEqual(await store.load(), events);
+  }
+  const late = epoch('appended');
+  await store.append(late);
+  assert.deepEqual(await store.load(), [...events, late]);
+});
