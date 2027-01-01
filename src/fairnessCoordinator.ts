@@ -42,13 +42,8 @@ import { createBaseEvent, preparedResult } from './fairness/events';
 import { LocalRosterInputs } from './fairness/inputs';
 import { isFairnessMode } from './fairness/profiles';
 import type { DurableFairnessReservation } from './fairness/reservations';
-import {
-  type ParsedFairnessEntry,
-  parseFairnessEntries,
-  participantNameKey,
-  RosterBindings,
-  type SyncedEntry,
-} from './fairness/roster';
+import type { SyncedEntry } from './fairness/roster';
+import { RosterEditor } from './fairness/rosterEditor';
 import { SearchCache, type SearchCandidate } from './fairness/searchCache';
 import { getSimulationParticipantSetup, MAX_MARBLES } from './utils/participants';
 import type { Seed } from './utils/random';
@@ -86,7 +81,7 @@ export class FairnessCoordinator {
   private readonly createId: (prefix: string) => string;
   private readonly onDiagnostic: ((diagnostic: FairnessDiagnostic) => void) | null;
   private readonly inputs = new LocalRosterInputs();
-  private readonly bindings = new RosterBindings();
+  private readonly roster: RosterEditor;
   private enabled: boolean;
   private mode: FairnessMode;
   private operationToken = 0;
@@ -105,7 +100,7 @@ export class FairnessCoordinator {
       invalidate: (scope) => {
         this.search.invalidate();
         if (scope === 'reservations') return;
-        this.bindings.reset();
+        this.roster.reset();
         this.inputError = null;
         if (scope === 'profile') {
           this.operationToken++;
@@ -124,6 +119,11 @@ export class FairnessCoordinator {
         writeLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY, 'false');
       },
     });
+    this.roster = new RosterEditor(
+      this.session,
+      () => this.invalidateForEdit(),
+      () => this.assertOperational()
+    );
     this.draws = new DrawTransactions(
       this.session,
       (context, token) => {
@@ -280,9 +280,9 @@ export class FairnessCoordinator {
     return this.draws.claim(cachedReservation, token, options.includeEvent !== false);
   }
 
-  private invalidateSearchState(discardReservations = true): void {
+  private invalidateSearchState(): void {
     this.search.invalidate();
-    this.session.reservations.clear(discardReservations);
+    this.session.reservations.clear(true);
   }
 
   setCurrentParticipantInputs(inputs: readonly string[], suppressSync = false, skipInvalidation = false): void {
@@ -293,7 +293,7 @@ export class FairnessCoordinator {
 
   private syncInputEdit() {
     this.inputs.syncEdit(
-      (snapshot) => this.syncCurrentParticipants(false, snapshot, undefined, true, this.search.generation),
+      (snapshot) => this.syncCurrentParticipants(snapshot),
       (error) => {
         if (isFairnessInputError(error)) this.inputError = getErrorMessage(error);
         else this.session.markUnavailable(error);
@@ -328,7 +328,7 @@ export class FairnessCoordinator {
       writeLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY, 'true');
       const generation = this.search.generation;
       const snapshot = this.inputs.values;
-      await this.syncCurrentParticipants(false, snapshot, undefined, true, generation);
+      await this.syncCurrentParticipants(snapshot, generation);
       this.inputs.synced(snapshot);
       if (!this.enabled || this.session.closing) return;
       this.search.executor.warmUp();
@@ -373,58 +373,23 @@ export class FairnessCoordinator {
     else this.invalidateStart();
   }
 
-  async addParticipant(displayName: string): Promise<string> {
-    const name = displayName.trim();
-    if (!name || name.length > 512) throw new Error('Fairness participant name is invalid');
-    await this.session.ensureLoaded();
-    this.invalidateForEdit();
-    let participantId = '';
-    await this.session.mutate('participant-add', async () => {
-      await this.ensureOperational();
-      const nameKey = participantNameKey(name);
-      if (
-        this.session.history.projection.participants.some(
-          (participant) =>
-            participantNameKey(participant.displayName) === nameKey ||
-            participantNameKey(this.session.history.manualRenames.get(participant.id) ?? '') === nameKey
-        )
-      ) {
-        throw new Error('Fairness participant name is already in use');
-      }
-      await this.ensureEpoch();
-      participantId = this.createId('participant');
-      if (this.session.history.projection.participants.some((participant) => participant.id === participantId))
-        throw new Error('Fairness participant ID is already in use');
-      const base = createBaseEvent('participantDiscovered', this.now, this.createId);
-      await this.session.append({
-        ...base,
-        participantId,
-        displayName: name,
-        active: true,
-        excluded: false,
-      });
-    });
-    return participantId;
+  addParticipant(displayName: string): Promise<string> {
+    return this.roster.add(displayName);
   }
 
-  async setParticipantActive(participantId: string, active: boolean): Promise<void> {
-    await this.session.ensureLoaded();
-    this.invalidateForEdit();
-    await this.session.mutate('participant-active', async () => {
-      await this.ensureOperational();
-      const participant = this.session.history.projection.participants.find(
-        (candidate) => candidate.id === participantId
-      );
-      if (!participant) throw new Error('Fairness participant was not found');
-      if (participant.active === active) return;
-      await this.ensureEpoch();
-      const base = createBaseEvent('participantParticipationChanged', this.now, this.createId);
-      await this.session.append({ ...base, participantId, active });
-    });
+  setParticipantActive(participantId: string, active: boolean): Promise<void> {
+    return this.roster.setActive(participantId, active);
+  }
+
+  setParticipantExcluded(participantId: string, excluded: boolean): Promise<void> {
+    return this.roster.setExcluded(participantId, excluded);
+  }
+
+  renameParticipant(participantId: string, displayName: string): Promise<void> {
+    return this.roster.rename(participantId, displayName);
   }
 
   async createProfile(name: string): Promise<FairnessProfile> {
-    await this.session.ensureLoaded();
     return this.session.mutate('profile-create', async () => {
       const profile = await this.session.directory.create(name);
       this.session.changed();
@@ -433,14 +398,12 @@ export class FairnessCoordinator {
   }
 
   async renameProfile(profileId: string, name: string): Promise<void> {
-    await this.session.ensureLoaded();
     return this.session.mutate('profile-rename', async () => {
       if (await this.session.directory.rename(profileId, name)) this.session.changed();
     });
   }
 
   async duplicateProfile(sourceProfileId: string, name: string): Promise<FairnessProfile> {
-    await this.session.ensureLoaded();
     return this.session.mutate('profile-duplicate', async () => {
       const profile = await this.session.directory.duplicate(sourceProfileId, name);
       this.session.changed();
@@ -469,81 +432,21 @@ export class FairnessCoordinator {
     });
   }
 
-  async setParticipantExcluded(participantId: string, excluded: boolean): Promise<void> {
-    this.invalidateForEdit();
-    await this.session.mutate('participant-exclusion', async () => {
-      let participant = this.session.history.projection.participants.find(
-        (candidate) => candidate.id === participantId
-      );
-      if (participant?.excluded === excluded) return;
-      await this.ensureOperational();
-      participant = this.session.history.projection.participants.find((candidate) => candidate.id === participantId);
-      if (!participant) throw new Error('Fairness participant was not found');
-      if (participant.excluded === excluded) return;
-      await this.ensureEpoch();
-      const base = createBaseEvent('participantExclusionChanged', this.now, this.createId);
-      await this.session.append({ ...base, participantId, excluded });
-    });
-  }
-
-  async renameParticipant(participantId: string, displayName: string): Promise<void> {
-    const trimmedName = displayName.trim();
-    if (!trimmedName || trimmedName.length > 512) throw new Error('Fairness participant name is invalid');
-    this.invalidateForEdit();
-    await this.session.mutate('participant-rename', async () => {
-      let participant = this.session.history.projection.participants.find(
-        (candidate) => candidate.id === participantId
-      );
-      if (participant?.displayName === trimmedName) return;
-      await this.ensureOperational();
-      participant = this.session.history.projection.participants.find((candidate) => candidate.id === participantId);
-      if (!participant) throw new Error('Fairness participant was not found');
-      if (participant.displayName === trimmedName) return;
-      if (
-        this.session.history.projection.participants.some(
-          (candidate) =>
-            candidate.id !== participantId &&
-            (participantNameKey(candidate.displayName) === participantNameKey(trimmedName) ||
-              participantNameKey(this.session.history.manualRenames.get(candidate.id) ?? '') ===
-                participantNameKey(trimmedName))
-        )
-      ) {
-        throw new Error('Fairness participant name is already in use');
-      }
-      await this.ensureEpoch();
-      const rawInput = this.bindings.memberName(participantId);
-      const base = createBaseEvent('participantRenamed', this.now, this.createId);
-      await this.session.append({
-        ...base,
-        participantId,
-        displayName: trimmedName,
-        ...(rawInput ? { rawInput } : {}),
-      });
-    });
-  }
-
   async startNewEpoch(): Promise<void> {
     this.invalidateForEdit();
     await this.session.mutate('epoch-start', async () => {
-      await this.ensureOperational();
-      await this.syncCurrentParticipants(
-        false,
-        this.inputs.values,
-        undefined,
-        this.enabled || this.session.history.events.length > 0,
-        undefined,
-        true
-      );
+      this.assertOperational();
+      await this.roster.synchronizeOwned(this.inputs.values, true);
+      this.inputError = null;
       const base = createBaseEvent('epochStarted', this.now, this.createId);
       await this.session.append({ ...base, epochId: this.createId('epoch') });
     });
   }
 
   async voidDraw(drawId: string): Promise<void> {
-    await this.session.ensureLoaded();
     this.invalidateForEdit();
     await this.session.mutate('draw-void', async () => {
-      await this.ensureOperational();
+      this.assertOperational();
       const current = this.session.history.draw(drawId);
       if (!current) throw new Error('Fairness draw was not found');
       if (current.status === 'voided') return;
@@ -708,14 +611,11 @@ export class FairnessCoordinator {
     // single origin-serialized operation. Otherwise another tab could append
     // a policy event between the snapshot and this draw's durable record.
     return this.session.mutate('unconstrained-draw', async () => {
-      const syncedInputs = await this.syncCurrentParticipants(
-        true,
+      const syncedInputs = await this.roster.synchronizeOwned(
         request.participantInputs,
-        undefined,
-        this.enabled || this.session.history.events.length > 0,
-        undefined,
-        true
+        this.enabled || this.session.history.events.length > 0
       );
+      this.inputError = null;
 
       const setup = getSimulationParticipantSetup(request.participantInputs);
       if (!setup || setup.totalCount <= 0 || setup.totalCount > MAX_MARBLES) return null;
@@ -752,66 +652,29 @@ export class FairnessCoordinator {
     }
   }
 
-  private async ensureOperational(): Promise<void> {
-    await this.session.ensureLoaded();
+  private assertOperational(): void {
     if (this.session.closing) throw new FairnessCancelledError();
     if (!this.session.available || !this.enabled)
       throw new Error(this.session.error ?? this.inputError ?? 'Fairness is not enabled');
   }
 
-  private async ensureEpoch(): Promise<void> {
-    if (this.session.history.projection.currentEpochId) return;
-    const base = createBaseEvent('epochStarted', this.now, this.createId);
-    await this.session.append({ ...base, epochId: this.createId('epoch') });
-  }
-
   private async syncCurrentParticipants(
-    force = false,
-    inputs: readonly string[] = this.inputs.values,
-    token?: number,
-    parseGroups = this.enabled || this.session.history.events.length > 0,
-    generation?: number,
-    durableStateOwned = false
-  ): Promise<SyncedEntry[]> {
-    if (!force && !this.enabled) return [];
+    inputs: readonly string[],
+    generation = this.search.generation,
+    token?: number
+  ): Promise<readonly SyncedEntry[]> {
+    if (!this.enabled) return [];
     await this.session.ensureLoaded();
     if (!this.session.available) throw new Error(this.session.error ?? this.inputError ?? DEFAULT_RECENT_ERROR);
-    if (generation !== undefined) this.search.assertCurrent(generation);
-    const rows = parseFairnessEntries(inputs, parseGroups);
-
-    const operation = async () => {
-      if (generation !== undefined) this.search.assertCurrent(generation);
+    const check = () => {
+      this.search.assertCurrent(generation);
       if (token !== undefined) this.assertCurrent(token);
-      if (!force && !this.enabled) return [];
-      await this.ensureEpoch();
-      const syncedInputs = await this.syncCurrentParticipantsNow(rows, token, generation);
-      this.inputError = null;
-      if (generation !== undefined) this.search.assertCurrent(generation);
-      if (token !== undefined) this.assertCurrent(token);
-      return syncedInputs;
     };
-    return durableStateOwned ? operation() : this.session.mutate('participant-sync', operation);
-  }
-
-  private async syncCurrentParticipantsNow(
-    rows: readonly ParsedFairnessEntry[],
-    token?: number,
-    generation?: number
-  ): Promise<SyncedEntry[]> {
-    const plan = this.bindings.plan(
-      rows,
-      this.session.history.projection,
-      this.session.history.manualRenames,
-      this.now,
-      this.createId
-    );
-    if (generation !== undefined) this.search.assertCurrent(generation);
-    if (token !== undefined) this.assertCurrent(token);
-    await this.session.appendAll(plan.changes);
-    if (generation !== undefined) this.search.assertCurrent(generation);
-    if (token !== undefined) this.assertCurrent(token);
-    plan.commit();
-    return plan.entries;
+    check();
+    const result = await this.roster.synchronize(inputs, true, check);
+    check();
+    this.inputError = null;
+    return result;
   }
 
   private async createSearchContext(
@@ -819,7 +682,7 @@ export class FairnessCoordinator {
     token?: number,
     generation = this.search.generation
   ): Promise<FairnessSearchContext> {
-    await this.ensureOperational();
+    this.assertOperational();
     const cached = this.search.lookup(request, generation);
     if (cached) {
       if (token !== undefined) this.assertCurrent(token);
@@ -828,13 +691,7 @@ export class FairnessCoordinator {
     this.search.assertCurrent(generation);
     if (token !== undefined) this.assertCurrent(token);
 
-    const syncedInputs = await this.syncCurrentParticipants(
-      true,
-      request.participantInputs,
-      token,
-      undefined,
-      generation
-    );
+    const syncedInputs = await this.syncCurrentParticipants(request.participantInputs, generation, token);
     this.inputs.synced(request.participantInputs);
     this.search.assertCurrent(generation);
     if (token !== undefined) this.assertCurrent(token);

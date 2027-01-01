@@ -41,6 +41,7 @@ export class FairnessJournal {
   private readonly aliases = new Map<string, string>();
   private view = new IndexedFairnessProjection([], { reusePreparedSnapshotArrays: true });
   private revision = 0;
+  private identities = 0;
 
   get events(): readonly FairnessEvent[] {
     return this.log;
@@ -54,6 +55,15 @@ export class FairnessJournal {
   get version(): number {
     return this.revision;
   }
+  // A score change never alters the binding from raw names to participant
+  // IDs. Eligibility and balances are always evaluated on the live projection.
+  get identityVersion(): number {
+    return this.identities;
+  }
+  participant(id: string) {
+    return this.view.participant(id);
+  }
+
   draw(drawId: string): FairnessProjectedDraw | undefined {
     return this.view.draw(drawId);
   }
@@ -92,6 +102,7 @@ export class FairnessJournal {
   private index(event: FairnessEvent) {
     if ('drawId' in event && event.type !== 'drawPrepared') this.pending.delete(event.drawId);
     this.eventIds.add(event.eventId);
+    if (event.type === 'participantDiscovered' || event.type === 'participantRenamed') this.identities++;
     if (event.type === 'participantRenamed' && event.rawInput !== undefined)
       this.aliases.set(event.participantId, event.rawInput);
   }
@@ -110,6 +121,7 @@ export class FairnessJournal {
     this.stamp = snapshot.historyStamp;
     this.eventIds.clear();
     this.aliases.clear();
+    this.identities++;
     for (const event of this.log) this.index(event);
     this.revision++;
   }

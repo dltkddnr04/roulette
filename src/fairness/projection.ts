@@ -392,6 +392,10 @@ export class IndexedFairnessProjection {
     for (const event of events) applyFairnessEventToProjection(this.value, event, this.options, this.index);
   }
 
+  participant(id: string): FairnessProjectedParticipant | undefined {
+    return this.index.participants.get(id);
+  }
+
   draw(id: string): FairnessProjectedDraw | undefined {
     return this.index.draws.get(id);
   }

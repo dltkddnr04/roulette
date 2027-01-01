@@ -1,7 +1,8 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { loadTypeScriptModule: load } = require('./load-typescript.cjs');
-const { FairnessCoordinator } = load('src/fairnessCoordinator.ts');
+const { installOriginLock } = require('./fairness-lock.cjs');
+const { FairnessCoordinator, mapMarbleIdsToEntries } = load('src/fairnessCoordinator.ts');
 const { InMemoryFairnessStore } = load('src/fairnessStore.ts');
 const { validateFairnessExport } = load('src/fairness.ts');
 const request = {
@@ -88,4 +89,51 @@ test('oversize roster input is rejected without sending the durable store offlin
     assert.equal((await owner.getState()).available, true);
     assert.deepEqual(await store.load(), prior);
   }
+});
+
+test('an identity cache hit is rechecked if a peer clears history before the lock is granted', async (t) => {
+  const { owner, store } = await setup(t);
+  const known = (await owner.getState()).participants.map((p) => p.id);
+  const granted = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  installOriginLock(t, undefined, () => {
+    pending.resolve();
+    return granted.promise;
+  });
+  const plan = owner.precompute(request);
+  await pending.promise;
+  await store.clear('default');
+  granted.resolve();
+  await assert.rejects(plan, { name: 'FairnessCancelledError' });
+  assert.deepEqual(await store.load(), []);
+  assert.deepEqual(await store.loadReservations(), []);
+  const next = await owner.prepareDraw(request, owner.beginStart());
+  assert.equal(
+    next.event.members.some((m) => known.includes(m.participantId)),
+    false
+  );
+  await owner.cancelDraw(next.drawId);
+});
+
+test('a cached roster never caches who is eligible after a win', async (t) => {
+  const { owner } = await setup(t, {
+    headlessRunner: async ({ seed }) => {
+      const grid = mapMarbleIdsToEntries(seed, [
+        { entryId: 'a', count: 1 },
+        { entryId: 'c', count: 2 },
+      ]);
+      return [[...grid].find(([, v]) => v === 'c')[0]];
+    },
+  });
+  const draw = await owner.prepareDraw(request, owner.beginStart());
+  const team = draw.event.entries[0];
+  assert.ok((await owner.confirmDraw(draw.drawId, team.marbleIds, draw.operationToken)).confirmed);
+  const next = await owner.prepareDraw(request, owner.beginStart());
+  assert.deepEqual(next.event.entries[0].memberIds, team.memberIds);
+  assert.deepEqual(next.expectedWinnerEntryIds, ['entry-1']);
+  assert.deepEqual(
+    next.event.members.map((m) => m.effectiveBalance),
+    [1, 1, 0]
+  );
+  await owner.cancelDraw(next.drawId);
 });

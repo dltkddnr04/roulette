@@ -37,17 +37,23 @@ async function measurePhysics(count, captureRenderState) {
 }
 
 async function measureRoster(count) {
-  const coordinator = new FairnessCoordinator({ store: new IndexedDbFairnessStore() });
-  const names = Array.from({ length: count }, (_, i) => `P${i}`);
-  coordinator.setCurrentParticipantInputs(names);
-  await coordinator.setEnabled(true);
-  const elapsed = await median(async () => {
-    const start = performance.now();
-    await coordinator.syncCurrentParticipants(true, names);
-    return performance.now() - start;
-  });
-  assert.equal((await coordinator.getState()).participants.length, count);
-  return elapsed;
+  const store = new IndexedDbFairnessStore();
+  const coordinator = new FairnessCoordinator({ store });
+  try {
+    const names = Array.from({ length: count }, (_, i) => `P${i}`);
+    coordinator.setCurrentParticipantInputs(names);
+    await coordinator.setEnabled(true);
+    const elapsed = await median(async () => {
+      const start = performance.now();
+      await coordinator.syncCurrentParticipants(names);
+      return performance.now() - start;
+    });
+    assert.equal((await coordinator.getState()).participants.length, count);
+    return elapsed;
+  } finally {
+    await coordinator.dispose();
+    store.close();
+  }
 }
 
 async function main() {

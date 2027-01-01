@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 
 // Install after setup. This drives the public Web Locks boundary without
 // depending on which internal component owns acquisition and release.
-function installOriginLock(t, unavailable = () => false) {
+function installOriginLock(t, unavailable = () => false, beforeGrant) {
   let held = false;
   let conflicts = 0;
   const locks = {
@@ -12,6 +12,7 @@ function installOriginLock(t, unavailable = () => false) {
         conflicts++;
         return callback(null);
       }
+      if (beforeGrant) await beforeGrant();
       held = true;
       try {
         return await callback({});
