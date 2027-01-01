@@ -246,3 +246,63 @@ test('missing control acknowledgements disable the pool without timing out an ac
   await queued;
   assert.equal(workers[0].terminated, 1);
 });
+
+test('coordinators at the same generation cannot overwrite or drop one another’s worker plan', async (t) => {
+  const { buildSearchContext } = loadTypeScriptModule('src/fairness/context.ts');
+  const { pool, workers } = setup(t);
+  t.after(() => pool.dispose());
+  const context = (title) =>
+    buildSearchContext(
+      {
+        stage: { title, spawn: {} },
+        mapIndex: 0,
+        participantInputs: ['A', 'B'],
+        winnerRange: { start: 0, end: 0 },
+        skillsEnabled: true,
+        currentSeed: 1,
+      },
+      ['A', 'B'].map((name, i) => ({
+        entryId: `entry-${i}`,
+        memberIds: [`p${i}`],
+        rawInput: name,
+        displayName: name,
+        weight: 1,
+        count: 1,
+      })),
+      {
+        currentEpochId: 'epoch',
+        participants: [0, 1].map((i) => ({ id: `p${i}`, active: true, excluded: false, effectiveBalance: i })),
+      },
+      'default',
+      30000,
+      1
+    );
+  const a = context('A');
+  const b = context('B');
+  assert.equal(a.key, context('A').key);
+  const install = async (ctx) => {
+    const result = pool.configurePlan({
+      ...plan,
+      planId: ctx.planId,
+      generation: ctx.generation,
+      stage: ctx.request.stage,
+      participants: ctx.participants,
+      totalCount: ctx.totalCount,
+    });
+    if (!workers[0].messages.length) workers[0].emit({ type: 'ready' });
+    await tick();
+    workers[0].emit({ type: 'planReady', planId: ctx.planId });
+    await result;
+  };
+  await install(a);
+  await install(b);
+  pool.dropPlan(b.planId);
+  const first = pool.runPlan(a.planId, 23, { stepLimit: 10 });
+  const expected = assert.doesNotReject(first);
+  await tick();
+  const run = workers[0].messages.find((m) => m.type === 'run');
+  if (run) workers[0].emit({ type: 'result', jobId: run.jobId, finishedMarbleIds: [0] });
+  await expected;
+  assert.equal(run.planId, a.planId);
+  assert.deepEqual(await first, [0]);
+});

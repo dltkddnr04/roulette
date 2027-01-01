@@ -100,6 +100,11 @@ function createFairnessSearchKey(
   });
 }
 
+// Generations are local to a coordinator. A worker pool can serve several
+// coordinators in one realm, so its registration handles must be distinct.
+// This transient number never enters the seed stream, durable key or history.
+let nextWorkerPlan = 0;
+
 export function buildSearchContext(
   request: FairnessStartRequest,
   syncedInputs: readonly SyncedEntry[],
@@ -152,7 +157,7 @@ export function buildSearchContext(
     budget,
     key,
     acceptLegacyKey: profileId === DEFAULT_FAIRNESS_PROFILE_ID,
-    planId: `fairness-plan-${generation}`,
+    planId: `fairness-plan-${++nextWorkerPlan}`,
     generation,
     // A wholly inactive entry can still have physical marbles on the track.
     // Skip the search only if *every* possible outcome is eligible.
