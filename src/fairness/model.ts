@@ -2,6 +2,8 @@ import type { Seed } from '../utils/random';
 
 export const FAIRNESS_DATA_VERSION = 2 as const;
 export const LEGACY_FAIRNESS_DATA_VERSION = 1 as const;
+export const FAIRNESS_MAX_NAME_LENGTH = 512;
+export const FAIRNESS_MAX_INPUT_LENGTH = 1024;
 /**
  * Increment when deterministic production simulation semantics relevant to
  * Fairness candidate verification change.

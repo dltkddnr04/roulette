@@ -1,6 +1,8 @@
 import type { Seed } from '../utils/random';
 import {
   FAIRNESS_DATA_VERSION,
+  FAIRNESS_MAX_INPUT_LENGTH,
+  FAIRNESS_MAX_NAME_LENGTH,
   type FairnessDrawConfirmedEvent,
   type FairnessDrawEntrySnapshot,
   type FairnessDrawPreparedEvent,
@@ -19,7 +21,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isSafeString(value: unknown, maxLength = 512): value is string {
+function isSafeString(value: unknown, maxLength: number = FAIRNESS_MAX_NAME_LENGTH): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength;
 }
 
@@ -122,7 +124,7 @@ function validateEntrySnapshot(candidate: unknown, memberIds: Set<string>): Fair
     !isSafeString(candidate.entryId, 256) ||
     !isSafeString(candidate.displayName) ||
     typeof candidate.rawInput !== 'string' ||
-    candidate.rawInput.length > 1024 ||
+    candidate.rawInput.length > FAIRNESS_MAX_INPUT_LENGTH ||
     !Array.isArray(candidate.memberIds) ||
     candidate.memberIds.length === 0 ||
     !candidate.memberIds.every((id) => isSafeString(id, 256)) ||
@@ -158,7 +160,9 @@ function validateCommonDrawFields(value: Record<string, unknown>): void {
     value.mapIndex < 0 ||
     !isSafeString(value.mapTitle) ||
     !Array.isArray(value.rawParticipantInputs) ||
-    !value.rawParticipantInputs.every((input) => typeof input === 'string' && input.length <= 1024) ||
+    !value.rawParticipantInputs.every(
+      (input) => typeof input === 'string' && input.length <= FAIRNESS_MAX_INPUT_LENGTH
+    ) ||
     !isRecord(value.winnerRange) ||
     !isSafeInteger(value.winnerRange.start) ||
     !isSafeInteger(value.winnerRange.end) ||
@@ -280,7 +284,10 @@ function decodeParticipant(value: Record<string, unknown>, base: EventHeader): F
     case 'participantRenamed':
       if (!isSafeString(value.participantId, 256) || !isSafeString(value.displayName))
         invalid('participant rename is invalid');
-      if (value.rawInput !== undefined && (typeof value.rawInput !== 'string' || value.rawInput.length > 1024))
+      if (
+        value.rawInput !== undefined &&
+        (typeof value.rawInput !== 'string' || value.rawInput.length > FAIRNESS_MAX_INPUT_LENGTH)
+      )
         invalid('participant rename input is invalid');
       return {
         ...base,

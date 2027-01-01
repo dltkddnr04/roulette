@@ -393,6 +393,8 @@ export class FairnessCoordinator {
       }
       await this.ensureEpoch();
       participantId = this.createId('participant');
+      if (this.session.history.projection.participants.some((participant) => participant.id === participantId))
+        throw new Error('Fairness participant ID is already in use');
       const base = createBaseEvent('participantDiscovered', this.now, this.createId);
       await this.session.append({
         ...base,

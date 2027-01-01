@@ -1,6 +1,7 @@
 import type { FairnessEvent, FairnessProjection } from '../fairness';
 import { parseName } from '../utils/utils';
 import { createBaseEvent } from './events';
+import { FAIRNESS_MAX_INPUT_LENGTH, FAIRNESS_MAX_NAME_LENGTH } from './model';
 
 export type SyncedEntry = Readonly<{
   entryId: string;
@@ -54,8 +55,10 @@ export function parseFairnessEntries(inputs: readonly string[], parseGroups: boo
   const rows: ParsedFairnessEntry[] = [];
   const memberNames = new Set<string>();
   inputs.forEach((rawInput) => {
+    if (rawInput.length > FAIRNESS_MAX_INPUT_LENGTH) throw new Error('Fairness group input is too long');
     const parsed = parseName(rawInput);
     if (!parsed) return;
+    if (parsed.name.length > FAIRNESS_MAX_NAME_LENGTH) throw new Error('Fairness member or group name is too long');
     const names = parseGroups ? parseFairnessEntryName(parsed.name) : [parsed.name];
     if (!names) throw new Error('Fairness group contains an empty member');
     names.forEach((name) => {
