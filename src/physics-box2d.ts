@@ -7,6 +7,12 @@ import type { MapEntity, MapEntityRenderState } from './types/MapEntity.type';
 import type { Transform } from './utils/interpolation';
 import type { RandomSource } from './utils/random';
 
+type MarbleBody = {
+  body: Box2D.b2Body;
+  fixture: Box2D.b2Fixture;
+  position: Box2D.b2Vec2;
+};
+
 type PendingStageEntity = {
   entity: MapEntity;
   body: Box2D.b2Body;
@@ -34,12 +40,8 @@ export class Box2dPhysics implements IPhysics {
   // belong to Box2D, but their JS wrappers also need releasing on teardown.
   private borrowed!: Box2D.LeakMitigator;
   private scratch!: Box2D.b2Vec2;
-  private marbleMap: {
-    body: Box2D.b2Body;
-    fixture: Box2D.b2Fixture;
-    position: Box2D.b2Vec2;
-  }[] = [];
-  private marbleCleanupIds: number[] | null = null;
+  private marbleTemplate?: { bodyDef: Box2D.b2BodyDef; circleShape: Box2D.b2CircleShape };
+  private marbleMap: (MarbleBody | undefined)[] = [];
   private marbleCleanupIndex = 0;
   private entities: {
     body: Box2D.b2Body;
@@ -65,48 +67,29 @@ export class Box2dPhysics implements IPhysics {
   }
 
   clearMarbles(): void {
-    this.beginClearMarbles();
-    while (!this.clearMarblesBatch(Number.POSITIVE_INFINITY)) {
-      // The unbounded compatibility API intentionally keeps its historical
-      // synchronous behavior. Deferred callers use clearMarblesBatch().
-    }
+    this.clearMarblesBatch(Number.POSITIVE_INFINITY);
   }
 
   clearMarblesBatch(limit: number): boolean {
-    this.beginClearMarbles();
-    const batchSize = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : Number.MAX_SAFE_INTEGER;
-    const ids = this.marbleCleanupIds!;
+    const batch = Number.isFinite(limit) ? Math.max(1, Math.floor(limit)) : Number.MAX_SAFE_INTEGER;
     let removed = 0;
-    while (this.marbleCleanupIndex < ids.length && removed < batchSize) {
-      const id = ids[this.marbleCleanupIndex++];
-      const marble = this.marbleMap[id];
-      if (!marble) continue;
-      this.world.DestroyBody(marble.body);
-      this.releaseMarbleWrappers(marble);
-      delete this.marbleMap[id];
-      removed++;
+    // Slots are dense shuffled spawn IDs. Skip already retired finishers
+    // without materializing an array of string keys for each reset.
+    while (this.marbleCleanupIndex < this.marbleMap.length) {
+      const id = this.marbleCleanupIndex;
+      if (this.marbleMap[id]) {
+        if (removed === batch) return false;
+        this.removeMarble(id);
+        removed++;
+      }
+      this.marbleCleanupIndex++;
     }
-
-    if (this.marbleCleanupIndex >= ids.length) {
-      this.marbleCleanupIds = null;
-      this.marbleCleanupIndex = 0;
-      this.marbleMap = [];
-      return true;
-    }
-    return false;
-  }
-
-  private beginClearMarbles(): void {
-    if (this.marbleCleanupIds) return;
-    this.marbleCleanupIds = Object.keys(this.marbleMap).map(Number);
     this.marbleCleanupIndex = 0;
+    this.marbleMap.length = 0;
+    return true;
   }
 
-  private releaseMarbleWrappers(marble: {
-    body: Box2D.b2Body;
-    fixture: Box2D.b2Fixture;
-    position: Box2D.b2Vec2;
-  }): void {
+  private releaseMarbleWrappers(marble: MarbleBody): void {
     // DestroyBody frees the native body and fixture. Their JS wrappers are
     // separately cached by Emscripten and must be removed before pointers
     // can be reused by another world.
@@ -126,10 +109,14 @@ export class Box2dPhysics implements IPhysics {
   dispose(): void {
     this.lifecycleRevision++;
     this.preparedDelta = undefined;
+    if (this.marbleTemplate) {
+      this.Box2D.destroy(this.marbleTemplate.bodyDef);
+      this.Box2D.destroy(this.marbleTemplate.circleShape);
+      this.marbleTemplate = undefined;
+    }
     const pending = this.stageLoadState?.pendingEntity;
     if (pending) this.Box2D.destroy(pending.fixtureDef);
     this.stageLoadState = null;
-    this.marbleCleanupIds = null;
     this.marbleCleanupIndex = 0;
     for (const marble of this.marbleMap) if (marble) this.releaseMarbleWrappers(marble);
     this.marbleMap = [];
@@ -299,22 +286,27 @@ export class Box2dPhysics implements IPhysics {
       throw new Error(`Marble with id ${id} already exists`);
     }
 
-    const circleShape = new this.Box2D.b2CircleShape();
-    circleShape.set_m_radius(MARBLE_PHYSICS_RADIUS);
-
-    const bodyDef = new this.Box2D.b2BodyDef();
-    bodyDef.set_type(this.Box2D.b2_dynamicBody);
+    // CreateBody and CreateFixture copy their inputs. Only position and
+    // density vary, so reuse one definition and shape per populated world.
+    if (!this.marbleTemplate) {
+      const circleShape = new this.Box2D.b2CircleShape();
+      circleShape.set_m_radius(MARBLE_PHYSICS_RADIUS);
+      const bodyDef = new this.Box2D.b2BodyDef();
+      bodyDef.set_type(this.Box2D.b2_dynamicBody);
+      this.marbleTemplate = { bodyDef, circleShape };
+    }
+    const { bodyDef, circleShape } = this.marbleTemplate;
     this.scratch.Set(x, y);
     bodyDef.set_position(this.scratch);
 
     const body = this.world.CreateBody(bodyDef);
-    this.Box2D.destroy(bodyDef);
     const fixture = body.CreateFixture(circleShape, 1 + this.randomSource.next());
-    this.Box2D.destroy(circleShape);
     body.SetAwake(false);
     body.SetEnabled(false);
     // GetPosition returns a reference to the body's transform, valid for
     // the life of the body. Avoid wrapping the same pointer on every read.
+    // An interrupted batch may have already visited this ID.
+    if (id < this.marbleCleanupIndex) this.marbleCleanupIndex = id;
     this.marbleMap[id] = { body, fixture, position: body.GetPosition() };
   }
 
@@ -331,7 +323,7 @@ export class Box2dPhysics implements IPhysics {
     if (marble) {
       this.world.DestroyBody(marble.body);
       this.releaseMarbleWrappers(marble);
-      delete this.marbleMap[id];
+      this.marbleMap[id] = undefined;
     }
   }
 
@@ -389,10 +381,10 @@ export class Box2dPhysics implements IPhysics {
 
   start(ruleset: SimulationRuleset = CURRENT_SIMULATION_RULESET): void {
     this.ruleset = ruleset;
-    for (const key in this.marbleMap) {
-      const { body } = this.marbleMap[key];
-      body.SetAwake(true);
-      body.SetEnabled(true);
+    for (const marble of this.marbleMap) {
+      if (!marble) continue;
+      marble.body.SetAwake(true);
+      marble.body.SetEnabled(true);
     }
   }
 

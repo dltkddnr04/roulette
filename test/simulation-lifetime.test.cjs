@@ -40,3 +40,74 @@ test('reusing a world releases retired marble wrappers without invalidating stag
     console.log = log;
   }
 });
+
+test('each live Box2D world owns one marble definition and one circle, even across clears', async (t) => {
+  const fetch = globalThis.fetch;
+  globalThis.fetch = undefined;
+  const random = createSeededRandom('templates');
+  const ref = createSeededRandom('templates');
+  const first = new Box2dPhysics(random);
+  const second = new Box2dPhysics(random);
+  t.after(() => {
+    first.dispose();
+    second.dispose();
+    globalThis.fetch = fetch;
+  });
+  await Promise.all([first.init(), second.init()]);
+  const box = first.Box2D;
+  const counts = () =>
+    ['b2CircleShape', 'b2BodyDef'].map((type) => Object.keys(box.getCache(box[type])).filter((p) => p !== '0').length);
+  const before = counts();
+  for (const world of [first, second]) {
+    for (let id = 0; id < 50; id++) {
+      world.createMarble(id, id, 1);
+      ref.next();
+    }
+    for (let id = 0; id < 50; id++) assert.deepEqual(world.getMarblePosition(id), { x: id, y: 1, angle: 0 });
+    assert.equal(random.next(), ref.next());
+    world.clearMarbles();
+    world.createMarble(0, 0, 7);
+    ref.next();
+  }
+  assert.deepEqual(
+    counts(),
+    before.map((v) => v + 2)
+  );
+  first.resetWorld();
+  assert.deepEqual(
+    counts(),
+    before.map((v) => v + 1)
+  );
+  second.start();
+  second.step(0.01);
+  assert.ok(second.getMarblePosition(0).y > 7);
+  second.dispose();
+  assert.deepEqual(counts(), before);
+});
+
+test('batch cleanup visits only live bodies in ascending ID order and leaves no detached bodies after refilling', async (t) => {
+  const fetch = globalThis.fetch;
+  globalThis.fetch = undefined;
+  const physics = new Box2dPhysics(createSeededRandom('partial-clear'));
+  t.after(() => {
+    physics.dispose();
+    globalThis.fetch = fetch;
+  });
+  await physics.init();
+  for (const id of [7, 4, 3, 0, 8]) physics.createMarble(id, id, 1);
+  physics.removeMarble(3);
+  physics.removeMarble(8);
+  assert.equal(physics.clearMarblesBatch(1), false);
+  assert.equal(physics.getMarblePosition(0), undefined);
+  assert.equal(physics.getMarblePosition(4).x, 4);
+  assert.equal(physics.clearMarblesBatch(1), false);
+  assert.equal(physics.getMarblePosition(7).x, 7);
+  assert.equal(physics.clearMarblesBatch(1), true);
+  assert.equal(physics.world.GetBodyCount(), 0);
+
+  for (const id of [1, 0]) physics.createMarble(id, id, 1);
+  assert.equal(physics.clearMarblesBatch(1), false);
+  physics.createMarble(0, 0, 2);
+  physics.clearMarbles();
+  assert.equal(physics.world.GetBodyCount(), 0);
+});
