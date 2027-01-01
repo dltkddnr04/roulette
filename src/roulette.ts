@@ -1068,9 +1068,23 @@ export class Roulette extends EventTarget {
     return this._fairnessCoordinator.getFairnessEnabled();
   }
 
+  // A profile name or display-mode edit leaves the current physics plan intact.
+  // Policy and roster edits revoke standby immediately and prepare again only
+  // after the coordinator has committed the change.
+  private async _editFairness<T>(
+    edit: () => Promise<T>,
+    refresh: 'metadata' | 'immediate' | 'debounced' = 'debounced'
+  ): Promise<T> {
+    if (this._sharedPreparedRound) throw new Error('Shared round preparation is in progress');
+    if (refresh === 'metadata') return edit();
+    this._invalidateStandby();
+    const result = await edit();
+    this._scheduleFairnessPrecompute(refresh === 'immediate' ? 0 : undefined);
+    return result;
+  }
+
   public setFairnessMode(mode: FairnessMode): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    return this._fairnessCoordinator.setMode(mode);
+    return this._editFairness(() => this._fairnessCoordinator.setMode(mode), 'metadata');
   }
 
   public getFairnessMode(): FairnessMode {
@@ -1078,75 +1092,43 @@ export class Roulette extends EventTarget {
   }
 
   public setFairnessParticipantExcluded(participantId: string, excluded: boolean): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.setParticipantExcluded(participantId, excluded).then(() => {
-      this._scheduleFairnessPrecompute();
-    });
+    return this._editFairness(() => this._fairnessCoordinator.setParticipantExcluded(participantId, excluded));
   }
 
   public addFairnessParticipant(name: string): Promise<string> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.addParticipant(name).then((participantId) => {
-      this._scheduleFairnessPrecompute();
-      return participantId;
-    });
+    return this._editFairness(() => this._fairnessCoordinator.addParticipant(name));
   }
 
   public setFairnessParticipantActive(participantId: string, active: boolean): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.setParticipantActive(participantId, active).then(() => {
-      this._scheduleFairnessPrecompute();
-    });
+    return this._editFairness(() => this._fairnessCoordinator.setParticipantActive(participantId, active));
   }
 
   public renameFairParticipant(participantId: string, name: string): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.renameParticipant(participantId, name).then(() => {
-      this._scheduleFairnessPrecompute();
-    });
+    return this._editFairness(() => this._fairnessCoordinator.renameParticipant(participantId, name));
   }
 
   public createFairnessProfile(name: string): Promise<FairnessProfile> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    return this._fairnessCoordinator.createProfile(name);
+    return this._editFairness(() => this._fairnessCoordinator.createProfile(name), 'metadata');
   }
 
   public renameFairnessProfile(profileId: string, name: string): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    return this._fairnessCoordinator.renameProfile(profileId, name);
+    return this._editFairness(() => this._fairnessCoordinator.renameProfile(profileId, name), 'metadata');
   }
 
   public selectFairnessProfile(profileId: string): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.selectProfile(profileId).then(() => {
-      this._scheduleFairnessPrecompute(0);
-    });
+    return this._editFairness(() => this._fairnessCoordinator.selectProfile(profileId), 'immediate');
   }
 
   public duplicateFairnessProfile(profileId: string, name: string): Promise<FairnessProfile> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    return this._fairnessCoordinator.duplicateProfile(profileId, name);
+    return this._editFairness(() => this._fairnessCoordinator.duplicateProfile(profileId, name), 'metadata');
   }
 
   public startNewFairnessEpoch(): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.startNewEpoch().then(() => {
-      this._scheduleFairnessPrecompute();
-    });
+    return this._editFairness(() => this._fairnessCoordinator.startNewEpoch());
   }
 
   public voidFairnessDraw(drawId: string): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.voidDraw(drawId).then(() => {
-      this._scheduleFairnessPrecompute();
-    });
+    return this._editFairness(() => this._fairnessCoordinator.voidDraw(drawId));
   }
 
   public exportFairnessData(): Promise<FairnessExport> {
@@ -1154,19 +1136,11 @@ export class Roulette extends EventTarget {
   }
 
   public importFairnessData(value: unknown): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.importData(value).then(() => {
-      this._scheduleFairnessPrecompute();
-    });
+    return this._editFairness(() => this._fairnessCoordinator.importData(value));
   }
 
   public deleteFairnessData(): Promise<void> {
-    if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
-    this._invalidateStandby();
-    return this._fairnessCoordinator.clearData().then(() => {
-      this._scheduleFairnessPrecompute();
-    });
+    return this._editFairness(() => this._fairnessCoordinator.clearData());
   }
 
   public setFastForward(enabled: boolean): void {
