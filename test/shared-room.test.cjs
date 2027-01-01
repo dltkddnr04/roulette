@@ -1540,3 +1540,89 @@ test('a reset confirmed against an older roster leaves new participants and pend
   assert.equal((await entries(fixture, [entry(1, 1), entry(1, 2, 'donation', 2, 10)])).added, 0);
   assert.equal((await entries(fixture, [entry(1, 3)])).added, 1);
 });
+
+test('a late leave from a replaced connection cannot evict the resumed guest', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const old = fixture.socket();
+  await fixture.hello(old, { role: 'guest', displayName: 'Alice' });
+  const { participantId, resumeToken } = old.messages.at(-1);
+  const current = fixture.socket();
+  await fixture.hello(current, { role: 'guest', participantId, resumeToken });
+  assert.equal(current.messages.at(-1).type, 'joined');
+  assert.equal(old.closed, true);
+  await sendRoom(fixture, old, { type: 'leave' });
+  assert.deepEqual(
+    fixture.state().participants.map((member) => member.participantId),
+    [participantId]
+  );
+  assert.equal(old.attachment.authenticated, false);
+  await sendRoom(fixture, current, { type: 'leave' });
+  assert.equal(fixture.state().participants.length, 0);
+});
+
+test('a colliding guest sync ID cannot corrupt a room or misroute a catch-up sample', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket(),
+    first = fixture.socket(),
+    second = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', supportsPhysicsTickCatchUp: true });
+  await fixture.hello(first, { role: 'guest', displayName: 'Alice', supportsPhysicsTickCatchUp: true });
+  await fixture.hello(second, { role: 'guest', displayName: 'Bob', supportsPhysicsTickCatchUp: true });
+  await sendRoom(fixture, host, { type: 'host.schedule', requestId: 'schedule', replay, playback });
+  const { roundId, startAt } = fixture.state().scheduledRound;
+  const originalNow = Date.now;
+  try {
+    Date.now = () => startAt + 1;
+    await fixture.room.alarm();
+    const request = { type: 'guest.sync-request', requestId: 'local-1', roundId };
+    await sendRoom(fixture, first, request);
+    await sendRoom(fixture, first, request);
+    await sendRoom(fixture, second, request);
+    assert.deepEqual(
+      fixture.state().pendingSyncRequests.map((item) => item.participantId),
+      [first.attachment.participantId]
+    );
+    assert.equal(second.messages.at(-1).type, 'round.catchup-failed');
+    assert.equal(host.messages.filter((frame) => frame.type === 'round.sync-request').length, 1);
+    const restarted = fixture.wake();
+    await restarted.webSocketMessage(
+      host,
+      JSON.stringify({
+        ...request,
+        type: 'host.sync-response',
+        physicsTick: 100,
+        sampledAt: Date.now(),
+        playback,
+        playbackSequence: 0,
+      })
+    );
+    assert.equal(first.messages.at(-1).type, 'round.catchup');
+    assert.ok(!second.messages.some((frame) => frame.type === 'round.catchup'));
+    assert.equal(fixture.state().pendingSyncRequests.length, 0);
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('an attachment write failure cannot replace a host or leave an unreachable guest', async () => {
+  const fixture = makeRoom();
+  await fixture.create();
+  const host = fixture.socket();
+  const auth = { role: 'host', hostToken: 'host-secret' };
+  await fixture.hello(host, auth);
+  for (const hello of [auth, { role: 'guest', displayName: 'Alice' }]) {
+    const broken = fixture.socket();
+    broken.serializeAttachment = () => {
+      throw new Error('cannot serialize');
+    };
+    await fixture.hello(broken, hello);
+    assert.equal(broken.closed, true);
+    assert.equal(broken.messages.length, 0);
+  }
+  assert.ok(!host.closed);
+  assert.equal(fixture.state().participants.length, 0);
+  await fixture.hello(fixture.socket(), { role: 'guest', displayName: 'Alice' });
+  assert.equal(host.messages.at(-1).type, 'roster.update');
+});

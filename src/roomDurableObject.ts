@@ -1,4 +1,3 @@
-import { validLinkId } from './broadcast/control';
 import { isPlatform } from './broadcast/platforms';
 import type { BroadcastBindings } from './broadcast/server/authorization';
 import { admitEntries, type StoredMember } from './broadcast/server/enrollment';
@@ -6,7 +5,8 @@ import type { BroadcastEntry, EntryAward, EntryTarget } from './broadcast/server
 import { reply } from './broadcast/server/http';
 import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
-import { isBoundedString, isFiniteNumber, isRecord, isSafeInteger } from './room/protocol/guards';
+import { isBoundedString, isFiniteNumber, isRecord } from './room/protocol/guards';
+import { type RoomConnections, RoomPeers, type RoomWebSocket, type SocketAttachment } from './room/server/peers';
 import type { PersistedRoomState, PersistedScheduledRound, PersistedSyncRequest } from './room/server/stateCodec';
 import { type RoomSqlStorage, RoomStorage } from './room/server/storage';
 import { AVATAR_PAGE_SIZE, type RoomAvatar } from './roomAvatar';
@@ -24,7 +24,6 @@ import {
   type RoomMode,
   type RoomParticipant,
   type RoomRoundResult,
-  type RoomServerMessage,
   type RoomSnapshot,
   roomMarbles,
   roomRoster,
@@ -44,7 +43,6 @@ import {
   validateSharedPlaybackState,
 } from './sharedRoomProtocol';
 
-const ROOM_TAG = 'room';
 const HOST_DISCONNECT_GRACE_MS = 2500;
 const PREPARATION_TIMEOUT_MS = 120_000;
 const SYNC_REQUEST_TIMEOUT_MS = 10_000;
@@ -53,33 +51,14 @@ const SYNC_SAMPLE_MAX_FUTURE_MS = 2_000;
 const MAX_INTERNAL_CREATE_BODY_BYTES = 16 * 1024;
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
-type RoomRole = 'unknown' | 'host' | 'guest';
-
-type SocketAttachment = Readonly<{
-  role: RoomRole;
-  broadcastSession?: string;
-  authenticated: boolean;
-  // Undefined until this socket subscribes. -1 marks a completed initial sync.
-  avatarCursor?: number;
-  participantId?: string;
-  supportsPhysicsTickCatchUp?: true;
-}>;
-
 interface DurableObjectStorageLike {
   sql: RoomSqlStorage;
   setAlarm(timestamp: number): Promise<void> | void;
   deleteAlarm?: () => Promise<void> | void;
 }
 
-interface RoomWebSocket extends WebSocket {
-  serializeAttachment?: (attachment: SocketAttachment & { protocolVersion: number }) => void;
-  deserializeAttachment?: () => unknown;
-}
-
-interface DurableObjectStateLike {
+interface DurableObjectStateLike extends RoomConnections {
   storage: DurableObjectStorageLike;
-  acceptWebSocket(socket: RoomWebSocket, tags?: string[]): void;
-  getWebSockets(tag?: string): RoomWebSocket[];
 }
 
 type JsonRecord = Record<string, unknown>;
@@ -186,29 +165,6 @@ function cloneResult(result: RoomRoundResult): RoomRoundResult {
   };
 }
 
-function attachmentRole(value: unknown): SocketAttachment {
-  if (!isRecord(value)) return { role: 'unknown', authenticated: false };
-  const role = value.role;
-  const participantId = value.participantId;
-  const supportsPhysicsTickCatchUp = value.supportsPhysicsTickCatchUp;
-  if (
-    (role !== 'unknown' && role !== 'host' && role !== 'guest') ||
-    typeof value.authenticated !== 'boolean' ||
-    (participantId !== undefined && !isBoundedString(participantId, SHARED_ROOM_MAX_TOKEN_LENGTH)) ||
-    (supportsPhysicsTickCatchUp !== undefined && supportsPhysicsTickCatchUp !== true)
-  ) {
-    return { role: 'unknown', authenticated: false };
-  }
-  return {
-    role,
-    authenticated: value.authenticated,
-    ...(isSafeInteger(value.avatarCursor) && value.avatarCursor >= -1 && { avatarCursor: value.avatarCursor }),
-    ...(role === 'host' && validLinkId(value.broadcastSession) && { broadcastSession: value.broadcastSession }),
-    ...(typeof participantId === 'string' ? { participantId } : {}),
-    ...(supportsPhysicsTickCatchUp === true ? { supportsPhysicsTickCatchUp: true as const } : {}),
-  };
-}
-
 function requestIdFromUnknown(value: unknown): string | undefined {
   if (!isRecord(value) || !isBoundedString(value.requestId, SHARED_ROOM_MAX_REQUEST_ID_LENGTH)) return undefined;
   return value.requestId;
@@ -224,7 +180,7 @@ function messageByteLength(value: string): number {
 
 export class RoomDurableObject {
   private readonly storage: RoomStorage;
-  private readonly attachments = new WeakMap<object, SocketAttachment>();
+  private readonly peers: RoomPeers;
 
   private streams?: RoomStreams;
   private admission: EntryTarget['currentSnapshot'] = null;
@@ -235,6 +191,7 @@ export class RoomDurableObject {
     private readonly env: BroadcastBindings = {}
   ) {
     this.storage = new RoomStorage(state.storage.sql);
+    this.peers = new RoomPeers(state);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -250,7 +207,7 @@ export class RoomDurableObject {
         const token = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{1,256})$/)?.[1];
         const digest = action !== 'callback' && token ? await hashSecret(token) : null;
         const state = this.readState();
-        const tab = this.hostTab();
+        const tab = this.peers.hostTab();
         if (
           !state ||
           state.status !== 'open' ||
@@ -292,7 +249,7 @@ export class RoomDurableObject {
 
     if (state.hostDisconnectCheckAt !== undefined && now >= state.hostDisconnectCheckAt) {
       state.hostDisconnectCheckAt = undefined;
-      if (state.scheduledRound?.status === 'scheduled' && !this.isHostConnected()) {
+      if (state.scheduledRound?.status === 'scheduled' && !this.peers.isHostConnected()) {
         await this.cancelRound(state, state.scheduledRound.roundId, 'host_unavailable');
         return;
       }
@@ -315,11 +272,11 @@ export class RoomDurableObject {
   async webSocketMessage(webSocket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const socket = webSocket as RoomWebSocket;
     if (typeof message !== 'string') {
-      this.sendError(socket, 'invalid_message', 'Only JSON text messages are supported');
+      this.peers.sendError(socket, 'invalid_message', 'Only JSON text messages are supported');
       return;
     }
     if (messageByteLength(message) > SHARED_ROOM_MAX_MESSAGE_BYTES) {
-      this.sendError(socket, 'message_too_large', 'Message exceeds the room message limit');
+      this.peers.sendError(socket, 'message_too_large', 'Message exceeds the room message limit');
       return;
     }
 
@@ -327,23 +284,23 @@ export class RoomDurableObject {
     try {
       raw = JSON.parse(message) as unknown;
     } catch {
-      this.sendError(socket, 'invalid_message', 'Message must be valid JSON');
+      this.peers.sendError(socket, 'invalid_message', 'Message must be valid JSON');
       return;
     }
 
     if (protocolMismatch(raw)) {
-      this.sendError(socket, 'protocol_mismatch', ROOM_VERSION_ERROR);
+      this.peers.sendError(socket, 'protocol_mismatch', ROOM_VERSION_ERROR);
       return;
     }
 
     const parsed = parseRoomClientMessage(raw);
     if (!parsed) {
       if (isRecord(raw) && raw.type === 'host.schedule' && !validateRoomReplay(raw.replay)) {
-        this.sendError(socket, 'invalid_replay', 'Replay descriptor is invalid', requestIdFromUnknown(raw));
+        this.peers.sendError(socket, 'invalid_replay', 'Replay descriptor is invalid', requestIdFromUnknown(raw));
       } else if (isRecord(raw) && raw.type === 'host.result') {
-        this.sendError(socket, 'invalid_winners', 'Winner list is invalid', requestIdFromUnknown(raw));
+        this.peers.sendError(socket, 'invalid_winners', 'Winner list is invalid', requestIdFromUnknown(raw));
       } else {
-        this.sendError(socket, 'invalid_message', 'Message does not match the room protocol');
+        this.peers.sendError(socket, 'invalid_message', 'Message does not match the room protocol');
       }
       return;
     }
@@ -351,18 +308,18 @@ export class RoomDurableObject {
     try {
       await this.handleMessage(socket, parsed);
     } catch {
-      this.sendError(socket, 'room_unavailable', 'The room service could not process the message');
+      this.peers.sendError(socket, 'room_unavailable', 'The room service could not process the message');
     }
   }
 
   async webSocketClose(webSocket: WebSocket, code = 1000): Promise<void> {
     const socket = webSocket as RoomWebSocket;
-    const attachment = this.getAttachment(socket);
+    const attachment = this.peers.getAttachment(socket);
     // Complete the close handshake even when the peer initiated it. The
     // disconnect of a replaced host must not invalidate its successor's work.
-    this.setAttachment(socket, { role: 'unknown', authenticated: false });
-    this.safeClose(socket, code >= 3000 && code <= 4999 ? code : 1000, '');
-    if (!attachment.authenticated || attachment.role !== 'host' || this.isHostConnected()) return;
+    this.peers.setAttachment(socket, { role: 'unknown', authenticated: false });
+    this.peers.safeClose(socket, code >= 3000 && code <= 4999 ? code : 1000, '');
+    if (!attachment.authenticated || attachment.role !== 'host' || this.peers.isHostConnected()) return;
     this.streams?.disconnected(() => this.disposeStreams());
 
     const state = this.readState();
@@ -487,8 +444,7 @@ export class RoomDurableObject {
     const pair = new pairConstructor();
     const clientSocket = pair[0];
     const serverSocket = pair[1];
-    this.state.acceptWebSocket(serverSocket, [ROOM_TAG]);
-    this.setAttachment(serverSocket, { role: 'unknown', authenticated: false });
+    this.peers.accept(serverSocket);
     return new Response(null, {
       status: 101,
       webSocket: clientSocket,
@@ -512,10 +468,10 @@ export class RoomDurableObject {
     if (message.type === 'ping') {
       // A hibernating room socket can outlive in-memory OAuth sessions.
       // Reconcile only the owner's link handles on the existing clock ping.
-      const owner = this.getAttachment(socket);
+      const owner = this.peers.getAttachment(socket);
       const includeLinks = owner.authenticated && owner.role === 'host' && owner.broadcastSession;
       if (includeLinks && this.streams?.tab === owner.broadcastSession) this.streams?.heartbeat();
-      this.send(socket, {
+      this.peers.send(socket, {
         type: 'pong',
         id: message.id,
         clientSentAt: message.clientSentAt,
@@ -529,14 +485,14 @@ export class RoomDurableObject {
       return;
     }
 
-    const attachment = this.getAttachment(socket);
+    const attachment = this.peers.getAttachment(socket);
     if (message.type === 'avatar.sync') {
       this.syncAvatars(socket, attachment);
     } else if (message.type === 'host.broadcast') {
-      if (!this.requireHost(socket, attachment) || !attachment.broadcastSession) return;
+      if (!this.peers.requireHost(socket, attachment) || !attachment.broadcastSession) return;
       const state = this.readState();
       if (!state || state.status !== 'open' || state.expiresAt <= Date.now()) {
-        this.sendError(socket, 'room_closed', 'Room is closed');
+        this.peers.sendError(socket, 'room_closed', 'Room is closed');
         return;
       }
       if (!hasRoomSource(state.mode, 'broadcast')) {
@@ -544,7 +500,7 @@ export class RoomDurableObject {
           this.streams.control(message);
           return;
         }
-        this.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
+        this.peers.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
         return;
       }
       this.streamsFor(attachment.broadcastSession, state).control(message);
@@ -575,11 +531,11 @@ export class RoomDurableObject {
     message: Extract<RoomClientMessage, { type: 'guest.sync-request' }>
   ): Promise<void> {
     if (!attachment.authenticated || attachment.role !== 'guest' || !attachment.participantId) {
-      this.sendError(socket, 'not_authenticated', 'Guest authentication is required', message.requestId);
+      this.peers.sendError(socket, 'not_authenticated', 'Guest authentication is required', message.requestId);
       return;
     }
     if (!attachment.supportsPhysicsTickCatchUp) {
-      this.sendError(socket, 'unsupported_capability', 'Physics tick catch-up is not enabled', message.requestId);
+      this.peers.sendError(socket, 'unsupported_capability', 'Physics tick catch-up is not enabled', message.requestId);
       return;
     }
 
@@ -605,7 +561,7 @@ export class RoomDurableObject {
       return;
     }
 
-    const hostSocket = this.findCatchUpCapableHost();
+    const hostSocket = this.peers.findCatchUpCapableHost();
     if (!hostSocket) {
       this.sendCatchupFailed(socket, message.requestId, message.roundId, 'host_unavailable');
       return;
@@ -618,6 +574,12 @@ export class RoomDurableObject {
       if (existing.requestId !== message.requestId) {
         this.sendCatchupFailed(socket, message.requestId, message.roundId, 'timeout');
       }
+      return;
+    }
+    // Host responses carry only the request ID. Never save two owners for
+    // one key: the persisted codec rightly rejects that ambiguous state.
+    if (state.pendingSyncRequests.some((pending) => pending.requestId === message.requestId)) {
+      this.sendCatchupFailed(socket, message.requestId, message.roundId, 'timeout');
       return;
     }
     if (state.pendingSyncRequests.length >= SHARED_ROOM_MAX_PARTICIPANTS) {
@@ -634,7 +596,7 @@ export class RoomDurableObject {
     });
     this.writeState(state);
     await this.scheduleAlarm(state);
-    this.send(hostSocket, {
+    this.peers.send(hostSocket, {
       type: 'round.sync-request',
       requestId: message.requestId,
       roundId: message.roundId,
@@ -647,9 +609,9 @@ export class RoomDurableObject {
     attachment: SocketAttachment,
     message: Extract<RoomClientMessage, { type: 'host.sync-response' }>
   ): Promise<void> {
-    if (!this.requireHost(socket, attachment, message.requestId)) return;
-    if (!attachment.supportsPhysicsTickCatchUp || !this.liveSockets().includes(socket)) {
-      this.sendError(socket, 'unsupported_capability', 'Physics tick catch-up is not enabled', message.requestId);
+    if (!this.peers.requireHost(socket, attachment, message.requestId)) return;
+    if (!attachment.supportsPhysicsTickCatchUp || !this.peers.liveSockets().includes(socket)) {
+      this.peers.sendError(socket, 'unsupported_capability', 'Physics tick catch-up is not enabled', message.requestId);
       return;
     }
 
@@ -714,13 +676,13 @@ export class RoomDurableObject {
       await this.scheduleAlarm(state);
       return;
     }
-    const guestSocket = this.findGuestSocket(pending.participantId);
+    const guestSocket = this.peers.findGuestSocket(pending.participantId);
     if (!guestSocket) return;
 
     state.pendingSyncRequests.splice(pendingIndex, 1);
     this.writeState(state);
     await this.scheduleAlarm(state);
-    this.send(guestSocket, {
+    this.peers.send(guestSocket, {
       type: 'round.catchup',
       requestId: pending.requestId,
       round: cloneRound(round),
@@ -735,9 +697,9 @@ export class RoomDurableObject {
     socket: RoomWebSocket,
     message: Extract<RoomClientMessage, { type: 'hello' }>
   ): Promise<void> {
-    const currentAttachment = this.getAttachment(socket);
+    const currentAttachment = this.peers.getAttachment(socket);
     if (currentAttachment.authenticated) {
-      this.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
+      this.peers.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
       return;
     }
 
@@ -750,19 +712,19 @@ export class RoomDurableObject {
           ? await hashSecret(message.resumeToken)
           : null;
     const newGuest = message.role === 'guest' && message.displayName ? await this.makeGuestCredentials() : null;
-    if (!this.liveSockets().includes(socket)) return;
-    if (this.getAttachment(socket).authenticated) {
-      this.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
+    if (!this.peers.liveSockets().includes(socket)) return;
+    if (this.peers.getAttachment(socket).authenticated) {
+      this.peers.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
       return;
     }
     let state = this.readState();
     if (!state) {
-      this.sendError(socket, 'room_not_found', 'Room was not found');
+      this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
     }
     if (Date.now() >= state.expiresAt) {
       await this.expireRoom(state);
-      this.sendError(socket, 'room_expired', 'Room has expired');
+      this.peers.sendError(socket, 'room_expired', 'Room has expired');
       return;
     }
 
@@ -774,14 +736,14 @@ export class RoomDurableObject {
     ) {
       await this.startScheduledRoundIfDue(state, Date.now());
       state = this.readState();
-      if (!state || !this.liveSockets().includes(socket)) return;
-      if (this.getAttachment(socket).authenticated) {
-        this.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
+      if (!state || !this.peers.liveSockets().includes(socket)) return;
+      if (this.peers.getAttachment(socket).authenticated) {
+        this.peers.sendError(socket, 'already_authenticated', 'Connection is already authenticated');
         return;
       }
       if (Date.now() >= state.expiresAt) {
         await this.expireRoom(state);
-        this.sendError(socket, 'room_expired', 'Room has expired');
+        this.peers.sendError(socket, 'room_expired', 'Room has expired');
         return;
       }
     }
@@ -809,31 +771,34 @@ export class RoomDurableObject {
     suppliedHash: string | null
   ): Promise<void> {
     if (!message.hostToken) {
-      this.sendError(socket, 'invalid_host_token', 'Host credentials are required');
+      this.peers.sendError(socket, 'invalid_host_token', 'Host credentials are required');
       return;
     }
     if (!suppliedHash || !equalSecrets(suppliedHash, state.hostTokenHash)) {
-      this.sendError(socket, 'invalid_host_token', 'Host credentials are invalid');
+      this.peers.sendError(socket, 'invalid_host_token', 'Host credentials are invalid');
       return;
     }
     if (state.status === 'expired') {
-      this.sendError(socket, 'room_expired', 'Room has expired');
+      this.peers.sendError(socket, 'room_expired', 'Room has expired');
       return;
     }
     if (state.status === 'closed') {
-      this.sendError(socket, 'room_closed', 'Room is closed');
+      this.peers.sendError(socket, 'room_closed', 'Room is closed');
       return;
     }
 
+    if (
+      !this.peers.setAttachment(socket, {
+        role: 'host',
+        authenticated: true,
+        ...(message.broadcastSession && { broadcastSession: message.broadcastSession }),
+        ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
+      })
+    )
+      return;
     if (this.streams?.tab !== message.broadcastSession) this.disposeStreams();
     this.streams?.connected();
-    this.setAttachment(socket, {
-      role: 'host',
-      authenticated: true,
-      ...(message.broadcastSession && { broadcastSession: message.broadcastSession }),
-      ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
-    });
-    this.replaceOlderHostSockets(socket);
+    this.peers.replaceOlder(socket);
     // A replacement host cannot resume another tab's local preparation.
     if (state.preparation) this.releasePreparation(state);
     const now = Date.now();
@@ -852,7 +817,7 @@ export class RoomDurableObject {
       this.writeState(state);
       await this.scheduleAlarm(state);
     }
-    this.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+    this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
   }
 
   private async handleGuestHello(
@@ -863,16 +828,16 @@ export class RoomDurableObject {
     newGuest: { participantId: string; resumeToken: string; resumeTokenHash: string } | null
   ): Promise<void> {
     if (state.status === 'expired') {
-      this.sendError(socket, 'room_expired', 'Room has expired');
+      this.peers.sendError(socket, 'room_expired', 'Room has expired');
       return;
     }
     if (state.status === 'closed') {
-      this.sendError(socket, 'room_closed', 'Room is not accepting guests');
+      this.peers.sendError(socket, 'room_closed', 'Room is not accepting guests');
       return;
     }
 
     if (!hasRoomSource(state.mode, 'sharing')) {
-      this.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
+      this.peers.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
       return;
     }
 
@@ -880,13 +845,16 @@ export class RoomDurableObject {
       const participant = state.participants.find((candidate) => candidate.participantId === message.participantId);
       if (participant && !participant.source) {
         if (suppliedHash && equalSecrets(suppliedHash, participant.resumeTokenHash)) {
-          this.setAttachment(socket, {
-            role: 'guest',
-            authenticated: true,
-            participantId: participant.participantId,
-            ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
-          });
-          this.replaceOlderGuestSockets(socket, participant.participantId);
+          if (
+            !this.peers.setAttachment(socket, {
+              role: 'guest',
+              authenticated: true,
+              participantId: participant.participantId,
+              ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
+            })
+          )
+            return;
+          this.peers.replaceOlder(socket, participant.participantId);
           const now = Date.now();
           if (refreshRoomExpiry(state, now)) {
             state.revision += 1;
@@ -894,7 +862,7 @@ export class RoomDurableObject {
             this.writeState(state);
             await this.scheduleAlarm(state);
           }
-          this.send(socket, {
+          this.peers.send(socket, {
             type: 'joined',
             participantId: participant.participantId,
             resumeToken: message.resumeToken,
@@ -903,12 +871,12 @@ export class RoomDurableObject {
           return;
         }
       }
-      this.sendError(socket, 'roster_cleared', 'Your entry is no longer in the room. Join again to participate.');
+      this.peers.sendError(socket, 'roster_cleared', 'Your entry is no longer in the room. Join again to participate.');
       return;
     }
 
     if (entriesPaused(state) || !state.joinsOpen) {
-      this.sendError(
+      this.peers.sendError(
         socket,
         'joins_paused',
         entriesPaused(state) ? 'Entries are paused until the round ends.' : 'QR entries are closed.'
@@ -916,18 +884,18 @@ export class RoomDurableObject {
       return;
     }
     if (!message.displayName || !newGuest || !isValidRoomDisplayName(message.displayName)) {
-      this.sendError(socket, 'invalid_name', 'Display name is invalid');
+      this.peers.sendError(socket, 'invalid_name', 'Display name is invalid');
       return;
     }
     if (roomMarbles(state.participants) >= SHARED_ROOM_MAX_PARTICIPANTS) {
-      this.sendError(socket, 'room_full', 'Room participant limit reached');
+      this.peers.sendError(socket, 'room_full', 'Room participant limit reached');
       return;
     }
 
     const displayName = normalizeRoomDisplayName(message.displayName);
     const displayNameKey = displayName.toLowerCase();
     if (state.participants.some((participant) => participant.displayName.toLowerCase() === displayNameKey)) {
-      this.sendError(socket, 'name_duplicate', 'Display name is already in use');
+      this.peers.sendError(socket, 'name_duplicate', 'Display name is already in use');
       return;
     }
 
@@ -944,15 +912,23 @@ export class RoomDurableObject {
     state.revision += 1;
     state.updatedAt = participant.joinedAt;
     refreshRoomExpiry(state, participant.joinedAt);
-    this.writeState(state);
-    this.setAttachment(socket, {
-      role: 'guest',
-      authenticated: true,
-      participantId,
-      ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
-    });
+    if (
+      !this.peers.setAttachment(socket, {
+        role: 'guest',
+        authenticated: true,
+        participantId,
+        ...(message.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
+      })
+    )
+      return;
+    try {
+      this.writeState(state);
+    } catch (error) {
+      this.peers.setAttachment(socket, { role: 'unknown', authenticated: false });
+      throw error;
+    }
     const snapshot = this.snapshot(state);
-    this.send(socket, { type: 'joined', participantId, resumeToken, snapshot });
+    this.peers.send(socket, { type: 'joined', participantId, resumeToken, snapshot });
     this.broadcastRoster(state, [participant], socket);
     if (message.avatar) this.storeAvatar(participant, message.avatar);
     await this.scheduleAlarm(state);
@@ -961,7 +937,7 @@ export class RoomDurableObject {
   private storeAvatar(member: StoredMember, image: string): void {
     const { participantId, order } = member;
     this.storage.storeAvatar(order, participantId, image, !!member.source);
-    this.broadcast({ type: 'room.avatars', images: [{ participantId, image }] });
+    this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image }] });
   }
 
   private syncAvatars(socket: RoomWebSocket, attachment: SocketAttachment): void {
@@ -991,22 +967,14 @@ export class RoomDurableObject {
       bytes += row.image.length;
       cursor = row.seq;
     }
-    this.setAttachment(socket, { ...attachment, avatarCursor: more ? cursor : -1 });
-    if (images.length) this.send(socket, { type: 'room.avatars', images, ...(more && { more: true as const }) });
+    this.peers.setAttachment(socket, { ...attachment, avatarCursor: more ? cursor : -1 });
+    if (images.length) this.peers.send(socket, { type: 'room.avatars', images, ...(more && { more: true as const }) });
   }
 
   private releasePreparation(state: PersistedRoomState): void {
     state.preparation = undefined;
     this.saveRoster(state, Date.now());
-    this.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
-  }
-
-  private hostTab() {
-    for (const socket of this.liveSockets()) {
-      const a = this.getAttachment(socket);
-      if (a.authenticated && a.role === 'host') return a.broadcastSession;
-    }
-    return undefined;
+    this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
   }
 
   private streamsFor(tab: string, state: PersistedRoomState): RoomStreams {
@@ -1036,9 +1004,9 @@ export class RoomDurableObject {
         },
       },
       (notice) => {
-        for (const socket of this.liveSockets()) {
-          const a = this.getAttachment(socket);
-          if (a.authenticated && a.role === 'host' && a.broadcastSession === tab) this.send(socket, notice);
+        for (const socket of this.peers.liveSockets()) {
+          const a = this.peers.getAttachment(socket);
+          if (a.authenticated && a.role === 'host' && a.broadcastSession === tab) this.peers.send(socket, notice);
         }
       }
     );
@@ -1103,21 +1071,6 @@ export class RoomDurableObject {
     return result;
   }
 
-  private revokeGuests(code: 'sharing_disabled' | 'roster_cleared'): void {
-    for (const socket of this.liveSockets()) {
-      if (this.getAttachment(socket).role !== 'guest') continue;
-      this.setAttachment(socket, { role: 'unknown', authenticated: false });
-      this.sendError(
-        socket,
-        code,
-        code === 'sharing_disabled'
-          ? 'Sharing is turned off.'
-          : 'Your entry is no longer in the room. Join again to participate.'
-      );
-      this.safeClose(socket, 4002, code);
-    }
-  }
-
   private switchMode(state: PersistedRoomState, mode: RoomMode): void {
     if (mode === state.mode) return;
     if (hasRoomSource(mode, 'broadcast')) this.streams?.resume();
@@ -1126,7 +1079,7 @@ export class RoomDurableObject {
       // Turning sharing off is stronger than pausing new admissions. Revoke
       // current viewers before sending any further roster or playback updates.
       state.joinsOpen = false;
-      this.revokeGuests('sharing_disabled');
+      this.peers.revokeGuests('sharing_disabled');
     } else if (!hasRoomSource(state.mode, 'sharing')) {
       state.joinsOpen = !state.qrPaused;
     }
@@ -1139,7 +1092,7 @@ export class RoomDurableObject {
     message: Extract<RoomClientMessage, { type: 'host.roster' | 'host.prepare' | 'host.release' }>
   ): Promise<void> {
     const requestId = message.type === 'host.roster' ? undefined : message.requestId;
-    if (!this.requireHost(socket, attachment, requestId)) return;
+    if (!this.peers.requireHost(socket, attachment, requestId)) return;
     const needsEntryBoundary =
       message.type === 'host.prepare' ||
       (message.type === 'host.roster' &&
@@ -1150,20 +1103,23 @@ export class RoomDurableObject {
       try {
         await this.streams.flush();
       } catch {
-        this.sendError(socket, 'room_unavailable', 'Broadcast entries could not be confirmed.', requestId);
+        this.peers.sendError(socket, 'room_unavailable', 'Broadcast entries could not be confirmed.', requestId);
         return;
       }
-      if (!this.liveSockets().includes(socket) || !this.requireHost(socket, this.getAttachment(socket), requestId))
+      if (
+        !this.peers.liveSockets().includes(socket) ||
+        !this.peers.requireHost(socket, this.peers.getAttachment(socket), requestId)
+      )
         return;
     }
     const state = this.readState();
     const now = Date.now();
     if (!state || state.status !== 'open' || now >= state.expiresAt) {
-      this.sendError(socket, 'room_closed', 'Room is closed', requestId);
+      this.peers.sendError(socket, 'room_closed', 'Room is closed', requestId);
       return;
     }
     if (state.mode === 'standby' && !(message.type === 'host.roster' && isRoomMode(message.action))) {
-      this.sendError(socket, 'room_inactive', 'The room is on standby.', requestId);
+      this.peers.sendError(socket, 'room_inactive', 'The room is on standby.', requestId);
       return;
     }
     if (message.type === 'host.release') {
@@ -1175,7 +1131,7 @@ export class RoomDurableObject {
         state.scheduledRound?.status === 'running' ||
         state.scheduledRound?.status === 'scheduled'
       ) {
-        this.sendError(socket, 'round_active', 'A round is already active', requestId);
+        this.peers.sendError(socket, 'round_active', 'A round is already active', requestId);
         return;
       }
       if (message.type === 'host.prepare') {
@@ -1200,11 +1156,11 @@ export class RoomDurableObject {
           const index = state.participants.findIndex((person) => person.participantId === participantId);
           const member = state.participants[index];
           if (!member?.source || member.marbles !== expected) {
-            this.sendError(socket, 'stale_viewer', 'This entry changed. Check the latest count and try again.');
+            this.peers.sendError(socket, 'stale_viewer', 'This entry changed. Check the latest count and try again.');
             return;
           }
           if (roomMarbles(state.participants) - expected + marbles > SHARED_ROOM_MAX_PARTICIPANTS) {
-            this.sendError(socket, 'room_full', 'Room participant limit reached');
+            this.peers.sendError(socket, 'room_full', 'Room participant limit reached');
             return;
           }
           if (!marbles) {
@@ -1220,20 +1176,20 @@ export class RoomDurableObject {
           }
         } else {
           if (!hasRoomSource(state.mode, 'broadcast')) {
-            this.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
+            this.peers.sendError(socket, 'broadcast_disabled', 'Broadcast mode is off.');
             return;
           }
           // Older v6 hosts may omit a revision. Current hosts submit the
           // snapshot visible at confirmation, never a newer unseen roster.
           if (message.expectedRevision !== undefined && message.expectedRevision !== state.revision) {
-            this.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
-            this.sendError(socket, 'stale_roster', 'The roster changed. Check it before resetting.');
+            this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+            this.peers.sendError(socket, 'stale_roster', 'The roster changed. Check it before resetting.');
             return;
           }
           this.streams?.clear();
           // Retain donation receipts and monotonic participant IDs after either reset.
           if (message.action === 'clear-all') {
-            this.revokeGuests('roster_cleared');
+            this.peers.revokeGuests('roster_cleared');
             state.participants = [];
             this.storage.clearAvatars();
           } else {
@@ -1245,14 +1201,14 @@ export class RoomDurableObject {
         state.roundEntryPolicy = message.action;
       } else {
         if (!hasRoomSource(state.mode, 'sharing')) {
-          this.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
+          this.peers.sendError(socket, 'sharing_disabled', 'Sharing is turned off.');
           return;
         }
         state.joinsOpen = message.action === 'open-qr';
         state.qrPaused = !state.joinsOpen;
       }
       this.saveRoster(state, now);
-      this.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
+      this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
     }
     await this.scheduleAlarm(state);
   }
@@ -1269,23 +1225,23 @@ export class RoomDurableObject {
     attachment: SocketAttachment,
     message: Extract<RoomClientMessage, { type: 'host.schedule' }>
   ): Promise<void> {
-    if (!this.requireHost(socket, attachment, message.requestId)) return;
+    if (!this.peers.requireHost(socket, attachment, message.requestId)) return;
     const state = this.readState();
     if (!state) {
-      this.sendError(socket, 'room_not_found', 'Room was not found', message.requestId);
+      this.peers.sendError(socket, 'room_not_found', 'Room was not found', message.requestId);
       return;
     }
     if (Date.now() >= state.expiresAt) {
       await this.expireRoom(state);
-      this.sendError(socket, 'room_expired', 'Room has expired', message.requestId);
+      this.peers.sendError(socket, 'room_expired', 'Room has expired', message.requestId);
       return;
     }
     if (state.status !== 'open' || state.mode === 'standby') {
-      this.sendError(socket, 'room_closed', 'Room is closed', message.requestId);
+      this.peers.sendError(socket, 'room_closed', 'Room is closed', message.requestId);
       return;
     }
     if (state.scheduledRound?.status === 'scheduled' || state.scheduledRound?.status === 'running') {
-      this.sendError(socket, 'round_active', 'A round is already active', message.requestId);
+      this.peers.sendError(socket, 'round_active', 'A round is already active', message.requestId);
       return;
     }
 
@@ -1293,12 +1249,12 @@ export class RoomDurableObject {
       message.preparationId !== state.preparation?.id ||
       (state.preparation && state.preparation.expiresAt <= Date.now())
     ) {
-      this.sendError(socket, 'preparation_expired', 'The shared round could not be prepared', message.requestId);
+      this.peers.sendError(socket, 'preparation_expired', 'The shared round could not be prepared', message.requestId);
       return;
     }
     const replay = validateRoomReplay(message.replay);
     if (!replay) {
-      this.sendError(socket, 'invalid_replay', 'Replay descriptor is invalid', message.requestId);
+      this.peers.sendError(socket, 'invalid_replay', 'Replay descriptor is invalid', message.requestId);
       return;
     }
     const frozen = state.preparation?.roster;
@@ -1307,7 +1263,7 @@ export class RoomDurableObject {
       (frozen.length !== replay.participants.length ||
         frozen.some((name, index) => name !== replay.participants[index]))
     ) {
-      this.sendError(socket, 'roster_mismatch', 'The shared round could not be prepared', message.requestId);
+      this.peers.sendError(socket, 'roster_mismatch', 'The shared round could not be prepared', message.requestId);
       return;
     }
 
@@ -1333,8 +1289,8 @@ export class RoomDurableObject {
     this.writeState(state);
     await this.scheduleAlarm(state);
 
-    this.broadcast({ type: 'round.scheduled', requestId: message.requestId, round: cloneRound(round) });
-    this.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'round.scheduled', requestId: message.requestId, round: cloneRound(round) });
+    this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
   }
 
   private async handlePlaybackControl(
@@ -1342,32 +1298,32 @@ export class RoomDurableObject {
     attachment: SocketAttachment,
     message: Extract<RoomClientMessage, { type: 'host.playback-control' }>
   ): Promise<void> {
-    if (!this.requireHost(socket, attachment)) return;
+    if (!this.peers.requireHost(socket, attachment)) return;
     const state = this.readState();
     if (!state) {
-      this.sendError(socket, 'room_not_found', 'Room was not found');
+      this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
     }
     const now = Date.now();
     if (now >= state.expiresAt) {
       await this.expireRoom(state);
-      this.sendError(socket, 'room_expired', 'Room has expired');
+      this.peers.sendError(socket, 'room_expired', 'Room has expired');
       return;
     }
 
     const round = state.scheduledRound;
     if (!round || round.roundId !== message.roundId) {
-      this.sendError(socket, 'round_not_found', 'Round was not found');
+      this.peers.sendError(socket, 'round_not_found', 'Round was not found');
       return;
     }
     if (round.status !== 'scheduled' && round.status !== 'running') {
-      this.sendError(socket, 'round_not_active', 'Round is not active');
+      this.peers.sendError(socket, 'round_not_active', 'Round is not active');
       return;
     }
 
     const playback = validateSharedPlaybackState({ ...round.playback, ...message.playback });
     if (!playback) {
-      this.sendError(socket, 'invalid_playback', 'Playback state is invalid');
+      this.peers.sendError(socket, 'invalid_playback', 'Playback state is invalid');
       return;
     }
     if (playback.speed === round.playback.speed && playback.fastForward === round.playback.fastForward) return;
@@ -1381,7 +1337,7 @@ export class RoomDurableObject {
     refreshRoomExpiry(state, now);
     this.writeState(state);
     await this.scheduleAlarm(state);
-    this.broadcast({
+    this.peers.broadcast({
       type: 'round.playback-control',
       roundId: round.roundId,
       controlSequence: round.playbackSequence,
@@ -1395,33 +1351,33 @@ export class RoomDurableObject {
     attachment: SocketAttachment,
     message: Extract<RoomClientMessage, { type: 'host.result' }>
   ): Promise<void> {
-    if (!this.requireHost(socket, attachment, message.requestId)) return;
+    if (!this.peers.requireHost(socket, attachment, message.requestId)) return;
     const state = this.readState();
     if (!state) {
-      this.sendError(socket, 'room_not_found', 'Room was not found', message.requestId);
+      this.peers.sendError(socket, 'room_not_found', 'Room was not found', message.requestId);
       return;
     }
     if (Date.now() >= state.expiresAt) {
       await this.expireRoom(state);
-      this.sendError(socket, 'room_expired', 'Room has expired', message.requestId);
+      this.peers.sendError(socket, 'room_expired', 'Room has expired', message.requestId);
       return;
     }
 
     const round = state.scheduledRound;
     if (!round || round.roundId !== message.roundId) {
-      this.sendError(socket, 'round_not_found', 'Round was not found', message.requestId);
+      this.peers.sendError(socket, 'round_not_found', 'Round was not found', message.requestId);
       return;
     }
     if (round.status === 'finished' && state.lastResult?.roundId === message.roundId) {
-      this.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+      this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
       return;
     }
     if (round.status !== 'running') {
-      this.sendError(socket, 'round_not_running', 'Round is not running', message.requestId);
+      this.peers.sendError(socket, 'round_not_running', 'Round is not running', message.requestId);
       return;
     }
     if (!message.winners.every((winner) => isBoundedString(winner, SHARED_ROOM_MAX_PARTICIPANT_STRING_LENGTH))) {
-      this.sendError(socket, 'invalid_winners', 'Winner list is invalid', message.requestId);
+      this.peers.sendError(socket, 'invalid_winners', 'Winner list is invalid', message.requestId);
       return;
     }
 
@@ -1439,7 +1395,7 @@ export class RoomDurableObject {
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
     await this.scheduleAlarm(state);
-    this.broadcast({ type: 'round.result', result: cloneResult(result), snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'round.result', result: cloneResult(result), snapshot: this.snapshot(state) });
   }
 
   private async handleCancel(
@@ -1447,45 +1403,45 @@ export class RoomDurableObject {
     attachment: SocketAttachment,
     message: Extract<RoomClientMessage, { type: 'host.cancel' }>
   ): Promise<void> {
-    if (!this.requireHost(socket, attachment)) return;
+    if (!this.peers.requireHost(socket, attachment)) return;
     const state = this.readState();
     if (!state) {
-      this.sendError(socket, 'room_not_found', 'Room was not found');
+      this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
     }
     if (Date.now() >= state.expiresAt) {
       await this.expireRoom(state);
-      this.sendError(socket, 'room_expired', 'Room has expired');
+      this.peers.sendError(socket, 'room_expired', 'Room has expired');
       return;
     }
     if (!state.scheduledRound || state.scheduledRound.roundId !== message.roundId) {
-      this.sendError(socket, 'round_not_found', 'Round was not found');
+      this.peers.sendError(socket, 'round_not_found', 'Round was not found');
       return;
     }
     if (state.scheduledRound.status === 'cancelled') {
-      this.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+      this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
       return;
     }
     if (state.scheduledRound.status === 'finished') {
-      this.sendError(socket, 'round_not_active', 'Round is already finished');
+      this.peers.sendError(socket, 'round_not_active', 'Round is already finished');
       return;
     }
     await this.cancelRound(state, message.roundId, 'host_cancelled');
   }
 
   private async handleClose(socket: RoomWebSocket, attachment: SocketAttachment): Promise<void> {
-    if (!this.requireHost(socket, attachment)) return;
+    if (!this.peers.requireHost(socket, attachment)) return;
     const state = this.readState();
     if (!state) {
-      this.sendError(socket, 'room_not_found', 'Room was not found');
+      this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
     }
     if (state.status === 'expired') {
-      this.sendError(socket, 'room_expired', 'Room has expired');
+      this.peers.sendError(socket, 'room_expired', 'Room has expired');
       return;
     }
     if (state.status === 'closed') {
-      this.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
+      this.peers.send(socket, { type: 'snapshot', snapshot: this.snapshot(state) });
       return;
     }
 
@@ -1504,26 +1460,26 @@ export class RoomDurableObject {
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
     await this.scheduleAlarm(state);
-    this.broadcast({ type: 'room.closed', reason: 'host_closed', snapshot: this.snapshot(state) });
-    for (const connectedSocket of this.liveSockets()) this.safeClose(connectedSocket, 4002, 'room closed');
+    this.peers.broadcast({ type: 'room.closed', reason: 'host_closed', snapshot: this.snapshot(state) });
+    for (const connectedSocket of this.peers.liveSockets()) this.peers.safeClose(connectedSocket, 4002, 'room closed');
   }
 
   private async handleLeave(socket: RoomWebSocket, attachment: SocketAttachment): Promise<void> {
     if (!attachment.authenticated || attachment.role !== 'guest' || !attachment.participantId) {
-      this.sendError(socket, 'not_authenticated', 'Guest authentication is required');
+      this.peers.sendError(socket, 'not_authenticated', 'Guest authentication is required');
       return;
     }
     const state = this.readState();
     if (!state) {
-      this.sendError(socket, 'room_not_found', 'Room was not found');
+      this.peers.sendError(socket, 'room_not_found', 'Room was not found');
       return;
     }
     const participantIndex = state.participants.findIndex(
       (participant) => participant.participantId === attachment.participantId
     );
     if (participantIndex < 0) {
-      this.setAttachment(socket, { role: 'guest', authenticated: false });
-      this.safeClose(socket, 1000, 'left');
+      this.peers.setAttachment(socket, { role: 'guest', authenticated: false });
+      this.peers.safeClose(socket, 1000, 'left');
       return;
     }
 
@@ -1539,9 +1495,9 @@ export class RoomDurableObject {
     refreshRoomExpiry(state, state.updatedAt);
     this.writeState(state);
     await this.scheduleAlarm(state);
-    this.setAttachment(socket, { role: 'guest', authenticated: false });
-    this.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
-    this.safeClose(socket, 1000, 'left');
+    this.peers.setAttachment(socket, { role: 'guest', authenticated: false });
+    this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
+    this.peers.safeClose(socket, 1000, 'left');
   }
 
   private async cancelRound(state: PersistedRoomState, roundId: string, reason: string): Promise<void> {
@@ -1557,7 +1513,7 @@ export class RoomDurableObject {
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
     await this.scheduleAlarm(state);
-    this.broadcast({
+    this.peers.broadcast({
       type: 'round.cancelled',
       roundId,
       reason,
@@ -1579,8 +1535,8 @@ export class RoomDurableObject {
     state.updatedAt = Date.now();
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    this.broadcast({ type: 'room.closed', reason: 'expired', snapshot: this.snapshot(state) });
-    for (const connectedSocket of this.liveSockets()) this.safeClose(connectedSocket, 4002, 'room expired');
+    this.peers.broadcast({ type: 'room.closed', reason: 'expired', snapshot: this.snapshot(state) });
+    for (const connectedSocket of this.peers.liveSockets()) this.peers.safeClose(connectedSocket, 4002, 'room expired');
 
     try {
       this.deleteState();
@@ -1602,7 +1558,7 @@ export class RoomDurableObject {
   }
 
   private failSyncRequest(pending: PersistedSyncRequest, reason: SharedRoomSyncFailureReason): void {
-    const guestSocket = this.findGuestSocket(pending.participantId);
+    const guestSocket = this.peers.findGuestSocket(pending.participantId);
     if (!guestSocket) return;
     this.sendCatchupFailed(guestSocket, pending.requestId, pending.roundId, reason);
   }
@@ -1613,7 +1569,7 @@ export class RoomDurableObject {
     roundId: string,
     reason: SharedRoomSyncFailureReason
   ): void {
-    const attachment = this.getAttachment(socket);
+    const attachment = this.peers.getAttachment(socket);
     if (
       !attachment.authenticated ||
       attachment.role !== 'guest' ||
@@ -1623,26 +1579,7 @@ export class RoomDurableObject {
     ) {
       return;
     }
-    this.send(socket, { type: 'round.catchup-failed', requestId, roundId, reason });
-  }
-
-  private findCatchUpCapableHost(): RoomWebSocket | undefined {
-    return this.liveSockets().find((socket) => {
-      const attachment = this.getAttachment(socket);
-      return attachment.authenticated && attachment.role === 'host' && attachment.supportsPhysicsTickCatchUp;
-    });
-  }
-
-  private findGuestSocket(participantId: string): RoomWebSocket | undefined {
-    return this.liveSockets().find((socket) => {
-      const attachment = this.getAttachment(socket);
-      return (
-        attachment.authenticated &&
-        attachment.role === 'guest' &&
-        attachment.participantId === participantId &&
-        attachment.supportsPhysicsTickCatchUp
-      );
-    });
+    this.peers.send(socket, { type: 'round.catchup-failed', requestId, roundId, reason });
   }
 
   private async scheduleAlarm(state: PersistedRoomState): Promise<void> {
@@ -1659,7 +1596,7 @@ export class RoomDurableObject {
   private async startScheduledRoundIfDue(state: PersistedRoomState, now: number): Promise<void> {
     const round = state.scheduledRound;
     if (!round || round.status !== 'scheduled' || now < round.startAt) return;
-    if (!this.isHostConnected()) {
+    if (!this.peers.isHostConnected()) {
       await this.cancelRound(state, round.roundId, 'host_unavailable');
       return;
     }
@@ -1670,8 +1607,8 @@ export class RoomDurableObject {
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
     await this.scheduleAlarm(state);
-    this.broadcast({ type: 'round.started', round: cloneRound(round) });
-    this.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
+    this.peers.broadcast({ type: 'round.started', round: cloneRound(round) });
+    this.peers.broadcast({ type: 'snapshot', snapshot: this.snapshot(state) });
   }
 
   private snapshot(state: PersistedRoomState): RoomSnapshot {
@@ -1694,7 +1631,7 @@ export class RoomDurableObject {
   }
 
   private broadcastRoster(state: PersistedRoomState, members: StoredMember[], except?: RoomWebSocket) {
-    this.broadcast(
+    this.peers.broadcast(
       {
         type: 'roster.update',
         roomCode: state.roomCode,
@@ -1707,133 +1644,5 @@ export class RoomDurableObject {
       },
       except
     );
-  }
-
-  private send(socket: RoomWebSocket, message: RoomServerMessage): void {
-    try {
-      socket.send(JSON.stringify(message));
-    } catch {
-      // A socket can disappear between getWebSockets() and send().
-    }
-  }
-
-  private sendError(socket: RoomWebSocket, code: string, message: string, requestId?: string): void {
-    const error: RoomServerMessage = requestId
-      ? { type: 'error', code, message, requestId }
-      : { type: 'error', code, message };
-    this.send(socket, error);
-  }
-
-  private broadcast(message: RoomServerMessage, except?: RoomWebSocket): void {
-    const payload = JSON.stringify(message);
-    for (const socket of this.liveSockets()) {
-      const attachment = this.getAttachment(socket);
-      if (socket === except || !attachment.authenticated) continue;
-      if (message.type === 'room.avatars' && attachment.avatarCursor === undefined) continue;
-      try {
-        socket.send(payload);
-      } catch {
-        // A disconnected peer must not interrupt the remaining recipients.
-      }
-    }
-  }
-
-  private liveSockets(): RoomWebSocket[] {
-    try {
-      return this.state
-        .getWebSockets(ROOM_TAG)
-        .filter((socket) => socket.readyState === undefined || socket.readyState === 1);
-    } catch {
-      return [];
-    }
-  }
-
-  private isHostConnected(): boolean {
-    return this.liveSockets().some((socket) => {
-      const attachment = this.getAttachment(socket);
-      return attachment.authenticated && attachment.role === 'host';
-    });
-  }
-
-  private replaceOlderHostSockets(current: RoomWebSocket): void {
-    for (const socket of this.liveSockets()) {
-      if (socket === current) continue;
-      const attachment = this.getAttachment(socket);
-      if (attachment.authenticated && attachment.role === 'host') {
-        this.setAttachment(socket, { role: 'unknown', authenticated: false });
-        this.safeClose(socket, 4001, 'replaced');
-      }
-    }
-  }
-
-  private replaceOlderGuestSockets(current: RoomWebSocket, participantId: string): void {
-    for (const socket of this.liveSockets()) {
-      if (socket === current) continue;
-      const attachment = this.getAttachment(socket);
-      if (attachment.authenticated && attachment.role === 'guest' && attachment.participantId === participantId) {
-        this.safeClose(socket, 4001, 'replaced');
-      }
-    }
-  }
-
-  private requireHost(socket: RoomWebSocket, attachment: SocketAttachment, requestId?: string): boolean {
-    if (attachment.authenticated && attachment.role === 'host') return true;
-    this.sendError(socket, 'not_authenticated', 'Host authentication is required', requestId);
-    return false;
-  }
-
-  private setAttachment(socket: RoomWebSocket, attachment: SocketAttachment): void {
-    const copy: SocketAttachment = {
-      role: attachment.role,
-      authenticated: attachment.authenticated,
-      ...(attachment.avatarCursor !== undefined && { avatarCursor: attachment.avatarCursor }),
-      ...(attachment.broadcastSession && { broadcastSession: attachment.broadcastSession }),
-      ...(attachment.participantId ? { participantId: attachment.participantId } : {}),
-      ...(attachment.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
-    };
-    this.attachments.set(socket, copy);
-    try {
-      socket.serializeAttachment?.({ ...copy, protocolVersion: SHARED_ROOM_PROTOCOL_VERSION });
-    } catch {
-      // The fallback is used by local test doubles without hibernation methods.
-    }
-  }
-
-  private getAttachment(socket: RoomWebSocket): SocketAttachment {
-    const cached = this.attachments.get(socket);
-    if (cached) return cached;
-    try {
-      if (socket.deserializeAttachment) {
-        const serialized = socket.deserializeAttachment();
-        if (serialized !== undefined) {
-          // A hibernated connection can outlive the code that authorized it.
-          // Only a fresh hello may authenticate a socket from an older build.
-          if (
-            isRecord(serialized) &&
-            serialized.authenticated &&
-            serialized.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION
-          ) {
-            this.setAttachment(socket, { role: 'unknown', authenticated: false });
-            this.sendError(socket, 'protocol_mismatch', ROOM_VERSION_ERROR);
-            this.safeClose(socket, 4003, 'room version changed');
-            return { role: 'unknown', authenticated: false };
-          }
-          const attachment = attachmentRole(serialized);
-          this.attachments.set(socket, attachment);
-          return attachment;
-        }
-      }
-    } catch {
-      // Fall through to the local fallback for a socket without a readable attachment.
-    }
-    return { role: 'unknown', authenticated: false };
-  }
-
-  private safeClose(socket: RoomWebSocket, code: number, reason: string): void {
-    try {
-      socket.close(code, reason);
-    } catch {
-      // The socket is already closed.
-    }
   }
 }
