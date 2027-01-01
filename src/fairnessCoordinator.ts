@@ -820,12 +820,12 @@ export class FairnessCoordinator {
     this.invalidateStart();
     await this.withDurableStateMutation('draw-void', async () => {
       await this.ensureOperational();
-      const current = this.history.projection.draws.find((candidate) => candidate.id === drawId);
+      const current = this.history.draw(drawId);
       if (!current) throw new Error('Fairness draw was not found');
       if (current.status === 'voided') return;
       if (current.status !== 'confirmed') throw new Error('Only a confirmed fairness draw can be voided');
       await this.mutations.run(async () => {
-        const draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
+        const draw = this.history.draw(drawId);
         if (!draw || draw.status === 'voided') return;
         if (draw.status !== 'confirmed') throw new Error('Only a confirmed fairness draw can be voided');
         const base = createBaseEvent('drawVoided', this.now, this.createId);
@@ -984,7 +984,7 @@ export class FairnessCoordinator {
     await this.ensureLoaded();
     if (!this.available) return { confirmed: false, reason: this.error ?? DEFAULT_RECENT_ERROR };
     return this.mutations.run(async () => {
-      const draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
+      const draw = this.history.draw(drawId);
       if (!draw || draw.status !== 'prepared') return { confirmed: false, reason: 'Fairness draw is not prepared' };
       if (token !== null && !this.isStartCurrent(token)) {
         await this.finalizeClaimedReservation(drawId, {
@@ -1025,7 +1025,7 @@ export class FairnessCoordinator {
     await this.ensureLoaded();
     if (!this.available) return;
     await this.mutations.run(async () => {
-      const draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
+      const draw = this.history.draw(drawId);
       if (!draw || draw.status !== 'prepared') return;
       await this.finalizeClaimedReservation(drawId, {
         ...createBaseEvent('drawCancelled', this.now, this.createId),
@@ -1101,12 +1101,7 @@ export class FairnessCoordinator {
     const profile = this.directory.activeId;
     const snapshot = await this.reservations.read(profile);
     this.foreignActiveDraw = snapshot.quarantined;
-    if (
-      !snapshot.records.some(
-        (r) => r.state === 'claimed' || this.history.prepared(r.drawId) || this.history.hasTerminal(r.drawId)
-      )
-    )
-      return snapshot.records;
+    if (!snapshot.records.some((r) => r.state === 'claimed' || this.history.draw(r.drawId))) return snapshot.records;
     let review = reviewReservations(snapshot, this.history);
     if (review.interrupted.length) {
       try {
@@ -1756,7 +1751,7 @@ export class FairnessCoordinator {
     try {
       this.recordDiagnostic('draw.finalize.start', { drawId });
       await this.refreshDurableHistoryIfStale();
-      const draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
+      const draw = this.history.draw(drawId);
       if (!draw || draw.status !== 'prepared') return;
       await this.appendEventDirect(terminalEvent);
       this.recordDiagnostic('draw.finalize.ready', { drawId });
@@ -1798,10 +1793,10 @@ export class FairnessCoordinator {
     if (!ownership) throw new FairnessStateBusyError();
     try {
       await this.refreshDurableHistoryIfStale();
-      let draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
+      let draw = this.history.draw(drawId);
       if (!draw && preparedEvent) {
         await this.appendEventDirect(preparedEvent);
-        draw = this.history.projection.draws.find((candidate) => candidate.id === drawId);
+        draw = this.history.draw(drawId);
       }
       if (draw && draw.status !== 'prepared') return;
       await this.appendEventDirect({ ...createBaseEvent('drawFailed', this.now, this.createId), drawId, reason });

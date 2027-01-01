@@ -1,5 +1,5 @@
-import type { FairnessDrawPreparedEvent, FairnessEvent, FairnessProjection } from './model';
-import { applyFairnessEvent, applyFairnessEvents, projectFairnessEvents } from './projection';
+import type { FairnessDrawPreparedEvent, FairnessEvent, FairnessProjectedDraw, FairnessProjection } from './model';
+import { IndexedFairnessProjection } from './projection';
 import type { FairnessEventStore, FairnessHistoryStamp } from './storage/types';
 
 export type HistorySnapshot = { events: FairnessEvent[]; historyStamp: FairnessHistoryStamp | null };
@@ -34,17 +34,15 @@ export class FairnessJournal {
   private log: FairnessEvent[] = [];
   private stamp: FairnessHistoryStamp | null = null;
   private readonly eventIds = new Set<string>();
-  private readonly open = new Map<string, FairnessDrawPreparedEvent>();
-  private readonly terminal = new Set<string>();
   private readonly aliases = new Map<string, string>();
-  private view = projectFairnessEvents([]);
+  private view = new IndexedFairnessProjection([], { reusePreparedSnapshotArrays: true });
   private revision = 0;
 
   get events(): readonly FairnessEvent[] {
     return this.log;
   }
   get projection(): FairnessProjection {
-    return this.view;
+    return this.view.value;
   }
   get manualRenames(): ReadonlyMap<string, string> {
     return this.aliases;
@@ -52,34 +50,32 @@ export class FairnessJournal {
   get version(): number {
     return this.revision;
   }
-  prepared(drawId: string): FairnessDrawPreparedEvent | undefined {
-    return this.open.get(drawId);
+  draw(drawId: string): FairnessProjectedDraw | undefined {
+    return this.view.draw(drawId);
+  }
+  prepared(drawId: string): FairnessProjectedDraw | undefined {
+    const draw = this.draw(drawId);
+    return draw?.status === 'prepared' ? draw : undefined;
   }
   hasTerminal(drawId: string): boolean {
-    return this.terminal.has(drawId);
+    const draw = this.draw(drawId);
+    return draw !== undefined && draw.status !== 'prepared';
   }
 
   private index(event: FairnessEvent) {
     this.eventIds.add(event.eventId);
     if (event.type === 'participantRenamed' && event.rawInput !== undefined)
       this.aliases.set(event.participantId, event.rawInput);
-    if (event.type === 'drawPrepared') this.open.set(event.drawId, event);
-    else if ('drawId' in event) {
-      this.open.delete(event.drawId);
-      this.terminal.add(event.drawId);
-    }
   }
 
   install(snapshot: HistorySnapshot): void {
     // The store returns detached, validated events. Read models make their own
     // copies on demand. Do not keep a second deep copy of every large roster.
-    const view = projectFairnessEvents(snapshot.events, { reusePreparedSnapshotArrays: true });
+    const view = new IndexedFairnessProjection(snapshot.events, { reusePreparedSnapshotArrays: true });
     this.log = snapshot.events.slice();
     this.view = view;
     this.stamp = snapshot.historyStamp;
     this.eventIds.clear();
-    this.open.clear();
-    this.terminal.clear();
     this.aliases.clear();
     for (const event of this.log) this.index(event);
     this.revision++;
@@ -125,9 +121,7 @@ export class FairnessJournal {
   }
 
   private apply(events: readonly FairnessEvent[], increment: number): void {
-    const options = { reusePreparedSnapshotArrays: true };
-    if (events.length === 1) applyFairnessEvent(this.view, events[0], options);
-    else applyFairnessEvents(this.view, events, options);
+    this.view.apply(events);
     for (const event of events) {
       this.log.push(event);
       this.index(event);

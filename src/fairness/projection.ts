@@ -86,14 +86,6 @@ function getDraw(projection: FairnessProjection, id: string, index?: ReplayIndex
   return index ? index.draws.get(id) : projection.draws.find((draw) => draw.id === id);
 }
 
-function setCurrentEpochValues(projection: FairnessProjection): void {
-  const epoch = getEpoch(projection, projection.currentEpochId);
-  projection.participants.forEach((participant) => {
-    participant.effectiveBalance = getBalance(epoch, participant.id);
-    participant.currentEpochWins = epoch?.wins[participant.id] ?? 0;
-  });
-}
-
 export function copyWinnerSnapshots(winners: readonly FairnessWinnerSnapshot[]): FairnessWinnerSnapshot[] {
   return winners.map((winner) => ({ ...winner, members: winner.members.map((member) => ({ ...member })) }));
 }
@@ -144,9 +136,12 @@ function adjustWins(
       participant.fairnessCountedWins = adjust(participant.fairnessCountedWins);
       epoch.balances[id] = adjust(getBalance(epoch, id));
       epoch.wins[id] = adjust(epoch.wins[id] ?? 0);
-      // A rejoin uses the corrected balance of the current epoch only.
-      if (!participant.active && epoch.id === projection.currentEpochId) {
-        participant.previousEffectiveBalance = epoch.balances[id];
+      // Delayed confirmation/void can refer to an older epoch. Update
+      // only the affected members of the live epoch, including absentees.
+      if (epoch.id === projection.currentEpochId) {
+        participant.effectiveBalance = epoch.balances[id];
+        participant.currentEpochWins = epoch.wins[id];
+        if (!participant.active) participant.previousEffectiveBalance = epoch.balances[id];
       }
     }
   }
@@ -197,12 +192,13 @@ function startEpoch(projection: FairnessProjection, event: FairnessEpochStartedE
   };
   projection.participants.forEach((participant) => {
     participant.previousEffectiveBalance = 0;
+    participant.effectiveBalance = 0;
+    participant.currentEpochWins = 0;
     if (participant.active) epoch.balances[participant.id] = 0;
   });
   projection.epochs.push(epoch);
   if (index && !index.epochs.has(epoch.id)) index.epochs.set(epoch.id, epoch);
   projection.currentEpochId = epoch.id;
-  if (!index) setCurrentEpochValues(projection);
 }
 
 function discoverParticipant(
@@ -253,7 +249,6 @@ function changeParticipation(
     if (epoch) epoch.balances[participant.id] = rejoinBalance;
   }
   participant.participationHistory.push({ timestamp: event.timestamp, active: nextActive });
-  if (!index) setCurrentEpochValues(projection);
 }
 
 function prepareDraw(
@@ -319,7 +314,6 @@ function applyFairnessEventToProjection(
       break;
     }
     case 'participantParticipationChanged':
-
     case 'participantInactive':
       changeParticipation(projection, event, index);
       break;
@@ -334,7 +328,6 @@ function applyFairnessEventToProjection(
       break;
     case 'drawConfirmed':
       applyConfirmedDraw(projection, event, index);
-      if (!index) setCurrentEpochValues(projection);
       break;
     case 'drawFailed':
     case 'drawCancelled': {
@@ -347,7 +340,6 @@ function applyFairnessEventToProjection(
     }
     case 'drawVoided':
       applyVoidedDraw(projection, event, index);
-      if (!index) setCurrentEpochValues(projection);
       break;
   }
 }
@@ -377,32 +369,39 @@ export function applyFairnessEvents(
     projection,
     events.some((event) => event.type.startsWith('draw'))
   );
-  let needsCurrentValues = false;
-  for (const event of events) {
-    applyFairnessEventToProjection(projection, event, options, index);
-    if (
-      event.type === 'epochStarted' ||
-      event.type === 'participantParticipationChanged' ||
-      event.type === 'participantInactive' ||
-      event.type === 'drawConfirmed' ||
-      event.type === 'drawVoided'
-    ) {
-      needsCurrentValues = true;
-    }
-  }
-  if (needsCurrentValues) setCurrentEpochValues(projection);
+  for (const event of events) applyFairnessEventToProjection(projection, event, options, index);
   return projection;
+}
+
+/**
+ * Keep the indexes alive only for an owned journal. A caller of the public
+ * projection API can mutate its result, so standalone batches build fresh
+ * indexes and never cache them on the returned object.
+ */
+export class IndexedFairnessProjection {
+  readonly value = emptyProjection();
+  private readonly index = indexProjection(this.value, true);
+  constructor(
+    events: readonly FairnessEvent[] = [],
+    private readonly options: FairnessEventApplyOptions = {}
+  ) {
+    this.apply(events);
+  }
+
+  apply(events: readonly FairnessEvent[]): void {
+    for (const event of events) applyFairnessEventToProjection(this.value, event, this.options, this.index);
+  }
+
+  draw(id: string): FairnessProjectedDraw | undefined {
+    return this.index.draws.get(id);
+  }
 }
 
 export function projectFairnessEvents(
   events: readonly FairnessEvent[],
   options: FairnessEventApplyOptions = {}
 ): FairnessProjection {
-  const projection = emptyProjection();
-  const index = indexProjection(projection, true);
-  events.forEach((event) => applyFairnessEventToProjection(projection, event, options, index));
-  setCurrentEpochValues(projection);
-  return projection;
+  return new IndexedFairnessProjection(events, options).value;
 }
 
 export function getCurrentEpoch(projection: FairnessProjection): FairnessCurrentEpoch | null {
