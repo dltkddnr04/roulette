@@ -1213,7 +1213,7 @@ export class FairnessCoordinator {
       ? await this.store.loadReservations.call(this.store, this.activeProfileId)
       : [];
     const hasQuarantinedClaimedReservations = this.store.hasQuarantinedClaimedReservations
-      ? await this.store.hasQuarantinedClaimedReservations()
+      ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
       : false;
 
     if (profileId !== this.activeProfileId || this.hasOwnedFairnessDraw()) return false;
@@ -1328,7 +1328,7 @@ export class FairnessCoordinator {
     const profileId = this.activeProfileId;
     const reservations = await this.store.loadReservations.call(this.store, profileId);
     const hasQuarantinedClaimedReservations = this.store.hasQuarantinedClaimedReservations
-      ? await this.store.hasQuarantinedClaimedReservations()
+      ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
       : false;
     if (profileId !== this.activeProfileId || this.hasOwnedFairnessDraw()) return false;
     this.foreignActiveDraw = hasQuarantinedClaimedReservations;
@@ -2408,7 +2408,7 @@ export class FairnessCoordinator {
     // present in this tab's fresh projection.
     const reservations = await loadReservations.call(this.store, this.activeProfileId);
     const hasQuarantinedClaimedReservations = this.store.hasQuarantinedClaimedReservations
-      ? await this.store.hasQuarantinedClaimedReservations()
+      ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
       : false;
     const preparedDrawIds = new Set(
       this.events
@@ -2431,7 +2431,7 @@ export class FairnessCoordinator {
     await this.recoverReservationsWhileOwned(await this.collectRecoverableReservations());
     const remaining = await loadReservations.call(this.store, this.activeProfileId);
     const remainingHasQuarantinedClaimedReservations = this.store.hasQuarantinedClaimedReservations
-      ? await this.store.hasQuarantinedClaimedReservations()
+      ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
       : false;
     this.foreignActiveDraw =
       remainingHasQuarantinedClaimedReservations ||
@@ -2500,7 +2500,7 @@ export class FairnessCoordinator {
           this.store.loadReservations ? this.store.loadReservations(this.activeProfileId) : Promise.resolve([]),
         ]);
         const hasQuarantinedClaimedReservations = this.store.hasQuarantinedClaimedReservations
-          ? await this.store.hasQuarantinedClaimedReservations()
+          ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
           : false;
         this.events = events.map((event) => clone(event));
         this.projection = projectFairnessEvents(this.events);
@@ -2634,7 +2634,7 @@ export class FairnessCoordinator {
             ? await this.store.loadReservations(this.activeProfileId)
             : [];
           const remainingHasQuarantinedClaimedReservations = this.store.hasQuarantinedClaimedReservations
-            ? await this.store.hasQuarantinedClaimedReservations()
+            ? await this.store.hasQuarantinedClaimedReservations(this.activeProfileId)
             : false;
           this.foreignActiveDraw =
             remainingHasQuarantinedClaimedReservations ||

@@ -2878,6 +2878,8 @@ test('a ready reservation verified with the old contact rules cannot start a new
   const [ready] = await store.loadReservations();
   assert.equal(ready.rulesetVersion, 2);
   assert.equal(ready.state, 'ready');
+  // Simulate a pre-upgrade database without overwriting a live reservation.
+  await store.removeReservation(ready.reservationId);
   await store.reserve({ ...ready, rulesetVersion: 1 });
   const reload = new FairnessCoordinator({
     store,
