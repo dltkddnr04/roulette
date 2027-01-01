@@ -1,6 +1,5 @@
 import {
   type RoomParticipant,
-  roomMarbles,
   SHARED_ROOM_MAX_DISPLAY_NAME_LENGTH,
   SHARED_ROOM_MAX_PARTICIPANTS,
 } from '../../sharedRoomProtocol';
@@ -62,16 +61,20 @@ export function admitEntries(
   makeId: () => string,
   awarded?: EntryAward
 ) {
-  const byAccount = new Map<string, number>();
+  // Receipt and account hashes are already strings. Rebuilding a source-prefixed
+  // copy of every existing hash for every batch dominates large bursts.
+  const accounts: Partial<Record<Platform | 'soop', Map<string, number>>> = Object.create(null);
   const taken = new Set<string>();
   const cursors = new Map<string, number>();
   const ids = { chat: state.chatIds, donation: state.donationIds };
   const seen: Partial<Record<BroadcastEntry['kind'], Set<string>>> = {};
-  state.participants.forEach((member, index) => {
-    if (member.source) byAccount.set(`${member.source}:${member.identity}`, index);
+  let available = SHARED_ROOM_MAX_PARTICIPANTS;
+  for (let index = 0; index < state.participants.length; index++) {
+    const member = state.participants[index];
+    if (member.source) (accounts[member.source] ??= new Map()).set(member.identity, index);
     taken.add(member.displayName.toLowerCase());
-  });
-  let available = SHARED_ROOM_MAX_PARTICIPANTS - roomMarbles(state.participants);
+    available -= member.marbles ?? 1;
+  }
   let added = 0;
   let skipped = 0;
   let limited = 0;
@@ -80,8 +83,8 @@ export function admitEntries(
       skipped++;
       continue;
     }
-    const account = `${entry.source}:${entry.identity}`;
-    const index = byAccount.get(account);
+    const byAccount = (accounts[entry.source] ??= new Map());
+    const index = byAccount.get(entry.identity);
     const existing = index === undefined ? undefined : state.participants[index];
     const viewer = existing?.source ? existing : undefined;
     const chat = entry.kind === 'chat';
@@ -112,7 +115,7 @@ export function admitEntries(
     } else {
       const displayName = distinctName(entry, taken, cursors);
       taken.add(displayName.toLowerCase());
-      byAccount.set(account, state.participants.length);
+      byAccount.set(entry.identity, state.participants.length);
       state.participants.push({
         participantId: makeId(),
         displayName,

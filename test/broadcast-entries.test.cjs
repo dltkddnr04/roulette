@@ -353,3 +353,36 @@ test('a nickname burst fills holes in order across QR names, platform suffixes a
   assert.equal(new Set(names).size, 64);
   assert.ok(names.every((name) => name.length <= 128 && name.isWellFormed()));
 });
+
+test('account lookup keeps matching IDs separate across providers, QR and restored rows', () => {
+  const state = {
+    participants: [
+      { displayName: 'QR', identity: 'id' },
+      { displayName: 'Legacy', source: 'soop', identity: 'id', marbles: 3 },
+    ],
+    chatIds: [],
+    donationIds: [],
+    nextParticipantOrder: 2,
+  };
+  const join = (source, kind, eventId) => ({
+    identity: 'id',
+    displayName: source,
+    kind,
+    source,
+    eventId,
+    count: 1,
+    cap: 5,
+  });
+  const admit = (...events) => admitEntries(state, events, 1, () => String(state.nextParticipantOrder));
+  admit(join('twitch', 'chat', 'a'), join('chzzk', 'chat', 'b'), join('twitch', 'donation', 'c'));
+  admit(join('chzzk', 'donation', 'd'), join('chzzk', 'donation', 'e'), join('twitch', 'chat', 'f'));
+  assert.deepEqual(
+    state.participants.map(({ displayName, marbles }) => [displayName, marbles ?? 1]),
+    [
+      ['QR', 1],
+      ['Legacy', 3],
+      ['twitch', 2],
+      ['chzzk', 3],
+    ]
+  );
+});
