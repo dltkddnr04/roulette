@@ -1,6 +1,6 @@
 import type { SharedRoomClient, SharedRoomClientEvent } from '../sharedRoomClient';
 import { hasRoomSource } from '../sharedRoomProtocol';
-import type { StreamSettings } from './control';
+import type { StreamNotice, StreamSettings } from './control';
 import { LoginFailure, login } from './login';
 import { type Platform, platformIds, platforms } from './platforms';
 import { type BroadcastPreferences, readBroadcastPreferences, saveBroadcastPreferences } from './preferences';
@@ -58,6 +58,9 @@ export class BroadcastHost {
   private readonly pendingStops = new Map<Platform, string>();
   private readonly lifetime = new AbortController();
   private readonly saving = new Map<Platform, Promise<void>>();
+  private readonly revisions = new Map<Platform, number>();
+  private statusCheck?: AbortController;
+  private statusWork?: Promise<void>;
   private activation = 0;
   private watching = false;
 
@@ -88,24 +91,47 @@ export class BroadcastHost {
   private change(id: Platform, delta: Partial<Connection>) {
     this.update({ connections: { ...this.state.connections, [id]: { ...this.state.connections[id], ...delta } } });
   }
+  private invalidateStatus(source: Platform) {
+    this.revisions.set(source, (this.revisions.get(source) ?? 0) + 1);
+  }
   private watchDisconnects() {
     if (this.watching) return;
     this.watching = true;
     onPlatformDisconnect(this.lifetime.signal, (source) => {
+      this.invalidateStatus(source);
       const connection = this.state.connections[source];
       if (connection.forgetting || !connection.saved) return;
       this.drop(source);
       this.change(source, { saved: false, storageError: undefined });
     });
   }
-  async checkAvailable(refresh = false) {
+  checkAvailable(refresh = false): Promise<void> {
     this.watchDisconnects();
-    if (!refresh && this.state.available) return;
+    if (this.lifetime.signal.aborted || (!refresh && this.state.available)) return Promise.resolve();
+    if (!refresh && this.statusWork) return this.statusWork;
+    this.statusCheck?.abort();
+    const check = new AbortController();
+    this.statusCheck = check;
+    const revisions = new Map(this.revisions);
+    const work = this.loadStatus(check, revisions).finally(() => {
+      if (this.statusCheck === check) {
+        this.statusCheck = undefined;
+        this.statusWork = undefined;
+      }
+    });
+    this.statusWork = work;
+    return work;
+  }
+
+  private async loadStatus(check: AbortController, revisions: Map<Platform, number>) {
+    const current = (source: Platform) =>
+      revisions.get(source) === this.revisions.get(source) && !this.state.connections[source].forgetting;
     try {
-      const { available, saved } = await platformStatus(this.lifetime.signal);
+      const { available, saved } = await platformStatus(AbortSignal.any([this.lifetime.signal, check.signal]), current);
+      if (check.signal.aborted || this.lifetime.signal.aborted) return;
       const connections = { ...this.state.connections };
       for (const source of platformIds) {
-        if (!this.links.has(source) && !connections[source].forgetting)
+        if (!this.links.has(source) && current(source))
           connections[source] = { ...connections[source], saved: saved.includes(source) };
       }
       this.update({ available, connections });
@@ -124,6 +150,8 @@ export class BroadcastHost {
     // Preferences may have changed while the provider sockets were paused.
     for (const [source, link] of this.links) this.sync(source, link, 'configure');
     await this.checkAvailable(true);
+    // A newer check may have superseded ours while the switch was pending.
+    while (this.statusWork) await this.statusWork;
     if (turn !== this.activation || this.lifetime.signal.aborted) return;
     if (this.room.status !== 'connected' || !hasRoomSource(this.room.currentSnapshot?.mode, 'broadcast')) {
       this.update({ activation: this.room.status === 'reconnecting' ? 'waiting' : 'idle' });
@@ -150,30 +178,40 @@ export class BroadcastHost {
   private remember(source: Platform, link: Link) {
     link.attemptedSave = true;
     this.change(source, { saving: true });
-    const operation = this.room
-      .streamRequest(
-        source,
-        'remember',
-        { id: link.id },
-        AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10000)])
-      )
-      .then(
-        (response) => response.ok,
-        () => false
-      )
-      .then((saved) => {
-        if (saved) rememberBadge(source);
-        if (this.links.get(source) === link) {
-          this.change(source, { saved, saving: false, storageError: saved ? undefined : 'save' });
-        }
-      })
-      .finally(() => this.saving.delete(source));
+    // Cookie updates are ordered per platform. A late previous response
+    // must not replace the new secret or remove its pending logout barrier.
+    const previous = this.saving.get(source);
+    const save = async () => {
+      if (previous) await previous;
+      if (this.links.get(source) !== link || this.lifetime.signal.aborted) return;
+      let saved = false;
+      try {
+        const response = await this.room.streamRequest(
+          source,
+          'remember',
+          { id: link.id },
+          AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(10000)])
+        );
+        saved = response.ok;
+      } catch {
+        // Keep the current live link usable if its remembered login failed.
+      }
+      if (saved && !this.lifetime.signal.aborted && !this.state.connections[source].forgetting) {
+        this.invalidateStatus(source);
+        rememberBadge(source);
+      }
+      if (this.links.get(source) === link) {
+        this.change(source, { saved, saving: false, storageError: saved ? undefined : 'save' });
+      }
+    };
+    const operation = save().finally(() => {
+      if (this.saving.get(source) === operation) this.saving.delete(source);
+    });
     this.saving.set(source, operation);
   }
 
-  private readonly onRoom = (event: Event) => {
-    const detail = (event as CustomEvent<SharedRoomClientEvent>).detail;
-    if (detail.type === 'snapshot' && !hasRoomSource(detail.snapshot.mode, 'broadcast')) {
+  private onSnapshot(snapshot: Extract<SharedRoomClientEvent, { type: 'snapshot' }>['snapshot']) {
+    if (!hasRoomSource(snapshot.mode, 'broadcast')) {
       this.activation++;
       if (this.state.setup || this.state.activation !== 'idle') this.update({ setup: false, activation: 'idle' });
       for (const [source, link] of this.links) {
@@ -181,42 +219,64 @@ export class BroadcastHost {
         if (this.state.connections[source].status === 'authorizing') this.drop(source);
         else if (link.acknowledged) clearTimeout(link.timeout);
       }
-    } else if (detail.type === 'broadcast.warning') {
-      this.update({ limited: this.state.limited + detail.limited, failed: this.state.failed || detail.failed });
-    } else if (detail.type === 'broadcast.status') {
-      const link = this.links.get(detail.source);
-      if (link?.id === detail.id) {
-        link.acknowledged = true;
-        clearTimeout(link.timeout);
-        this.status(detail.source, detail.id, detail.status);
-        if (link.pendingSync && active(detail.status)) {
-          this.sync(detail.source, link, link.pendingSync);
-          link.pendingSync = undefined;
-        }
+    }
+  }
+
+  private onStatus(detail: Extract<StreamNotice, { type: 'broadcast.status' }>) {
+    const link = this.links.get(detail.source);
+    if (link?.id !== detail.id) return;
+    link.acknowledged = true;
+    clearTimeout(link.timeout);
+    this.status(detail.source, detail.id, detail.status);
+    if (link.pendingSync && active(detail.status)) {
+      this.sync(detail.source, link, link.pendingSync);
+      link.pendingSync = undefined;
+    }
+  }
+
+  private onSync(ids: readonly string[]) {
+    for (const [source, link] of this.links) {
+      // Ignore pongs sent before the first server acknowledgement.
+      if (link.acknowledged && !ids.includes(link.id))
+        this.status(source, link.id, platforms[source].auth === 'oauth' ? 'auth' : 'network');
+    }
+  }
+
+  private onConnection(status: SharedRoomClient['status']) {
+    if (status === 'connected') {
+      for (const [source, id] of this.pendingStops) {
+        if (this.room.controlStream({ type: 'host.broadcast', action: 'stop', source, id }))
+          this.pendingStops.delete(source);
       }
-    } else if (detail.type === 'broadcast.sync') {
+      for (const [source, link] of this.links) this.sync(source, link, 'resume');
+      // Complete only a switch-on that was interrupted during the status check.
+      if (this.state.activation === 'waiting' && hasRoomSource(this.room.currentSnapshot?.mode, 'broadcast')) {
+        void this.activate();
+      }
+    } else if (status === 'reconnecting') {
       for (const [source, link] of this.links) {
-        // Ignore pongs sent before the first server acknowledgement.
-        if (link.acknowledged && !detail.ids.includes(link.id))
-          this.status(source, link.id, platforms[source].auth === 'oauth' ? 'auth' : 'network');
+        if (this.state.connections[source].status === 'authorizing') this.status(source, link.id, 'network');
+        else this.change(source, { status: 'retrying' });
       }
-    } else if (detail.type === 'connection') {
-      if (detail.status === 'connected') {
-        for (const [source, id] of this.pendingStops) {
-          if (this.room.controlStream({ type: 'host.broadcast', action: 'stop', source, id }))
-            this.pendingStops.delete(source);
-        }
-        for (const [source, link] of this.links) this.sync(source, link, 'resume');
-        // Complete only a switch-on that was interrupted during the status check.
-        if (this.state.activation === 'waiting' && hasRoomSource(this.room.currentSnapshot?.mode, 'broadcast')) {
-          void this.activate();
-        }
-      } else if (detail.status === 'reconnecting') {
-        for (const [source, link] of this.links) {
-          if (this.state.connections[source].status === 'authorizing') this.status(source, link.id, 'network');
-          else this.change(source, { status: 'retrying' });
-        }
-      } else if (detail.status === 'closed') this.dispose();
+    } else if (status === 'closed') this.dispose();
+  }
+
+  private readonly onRoom = (event: Event) => {
+    const detail = (event as CustomEvent<SharedRoomClientEvent>).detail;
+    switch (detail.type) {
+      case 'snapshot':
+        return this.onSnapshot(detail.snapshot);
+      case 'broadcast.warning':
+        return this.update({
+          limited: this.state.limited + detail.limited,
+          failed: this.state.failed || detail.failed,
+        });
+      case 'broadcast.status':
+        return this.onStatus(detail);
+      case 'broadcast.sync':
+        return this.onSync(detail.ids);
+      case 'connection':
+        return this.onConnection(detail.status);
     }
   };
 
@@ -228,7 +288,10 @@ export class BroadcastHost {
       this.links.delete(source);
       link.controller.abort();
     }
-    this.change(source, { status: status === 'cancelled' ? 'idle' : status });
+    this.change(source, {
+      status: status === 'cancelled' ? 'idle' : status,
+      ...(!active(status) && { saving: false }),
+    });
     if (status === 'live') {
       link.everLive = true;
       if (!link.restored && !link.attemptedSave) this.remember(source, link);
@@ -360,12 +423,14 @@ export class BroadcastHost {
   async disconnect(source: Platform) {
     const connection = this.state.connections[source];
     if (connection.forgetting) return false;
+    this.invalidateStatus(source);
     const saving = this.saving.get(source);
     this.drop(source);
-    if (!connection.saved && !saving && !connection.storageError) return true;
+    if (!connection.saved && !saving && !connection.storageError && !this.statusCheck) return true;
     this.change(source, { forgetting: true, storageError: undefined });
     if (saving) await saving;
     const removed = await forgetPlatform(source);
+    this.invalidateStatus(source);
     this.change(source, {
       saved: !removed,
       forgetting: false,
@@ -388,6 +453,7 @@ export class BroadcastHost {
   }
   dispose() {
     this.lifetime.abort();
+    this.statusCheck?.abort();
     this.room.removeEventListener('room', this.onRoom);
     for (const source of this.links.keys()) this.drop(source);
     this.pendingStops.clear();

@@ -47,7 +47,8 @@ export class RoomStreams {
   private readonly grants = new PendingGrants();
   private readonly links = new Map<Platform, Link>();
   // A host can send a socket stop while an HTTP restore is still in flight.
-  private readonly cancelledRestores = new Map<Platform, string>();
+  private readonly cancelledRestores = new Map<Platform, Map<string, number>>();
+  private readonly restoreBlockedUntil = new Map<Platform, number>();
   private readonly queue: EntryQueue;
   private readonly starts: number[] = [];
   private grace: ReturnType<typeof setTimeout> | undefined;
@@ -107,6 +108,32 @@ export class RoomStreams {
     return true;
   }
 
+  private restoreCancelled(source: Platform, id: string) {
+    const now = Date.now();
+    return (
+      (this.restoreBlockedUntil.get(source) ?? 0) > now || (this.cancelledRestores.get(source)?.get(id) ?? 0) > now
+    );
+  }
+
+  private cancelRestore(source: Platform, id: string) {
+    const now = Date.now();
+    let cancelled = this.cancelledRestores.get(source);
+    if (!cancelled) {
+      cancelled = new Map();
+      this.cancelledRestores.set(source, cancelled);
+    }
+    // Keep several outstanding HTTP restores safe across successive stops.
+    // If the bounded set fills, fail closed for the remaining request window.
+    if (cancelled.size >= 128) {
+      for (const [key, expires] of cancelled) if (expires <= now) cancelled.delete(key);
+    }
+    if (cancelled.size >= 128 && !cancelled.has(id)) {
+      this.restoreBlockedUntil.set(source, now + 300_000);
+      return;
+    }
+    cancelled.set(id, now + 300_000);
+  }
+
   async request(source: string, action: string, origin: string, data: Json) {
     if (this.retired || this.paused || !isPlatform(source)) return reply(404);
     if (action === 'remember' || action === 'restore') {
@@ -121,7 +148,7 @@ export class RoomStreams {
         settings.donation !== platforms[source].donation
       )
         return reply(400);
-      if (this.links.has(source) || this.cancelledRestores.get(source) === data.id) return reply(409);
+      if (this.links.has(source) || this.restoreCancelled(source, data.id)) return reply(409);
       if (!this.allowStart()) return reply(429);
       this.start(source, data.id, settings, () => this.redeem(source, proof), proof);
       return reply(204);
@@ -191,7 +218,7 @@ export class RoomStreams {
     const { source, id, action } = message;
     const notify = (status: StreamStatus) => this.notify({ type: 'broadcast.status', source, id, status });
     if (action === 'stop') {
-      this.cancelledRestores.set(source, id);
+      this.cancelRestore(source, id);
       return this.stop(source, id);
     }
     if (this.paused) return;
@@ -423,6 +450,8 @@ export class RoomStreams {
     clearTimeout(this.idle);
     clearTimeout(this.grace);
     this.grants.clear();
+    this.cancelledRestores.clear();
+    this.restoreBlockedUntil.clear();
     this.resetWarning();
     this.cancelPhotos();
     this.queue.close();

@@ -162,60 +162,63 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
     }
   }
 
+  function chatEvent(data: ObjectValue): BroadcastEvent | null {
+    const profile = object(data.profile);
+    if (
+      !identifier(data.senderChannelId) ||
+      typeof profile.nickname !== 'string' ||
+      !profile.nickname.trim() ||
+      profile.nickname.length > 64 ||
+      typeof data.content !== 'string' ||
+      data.content.length > 500
+    )
+      return null;
+    const timestamp =
+      typeof data.messageTime === 'number' && Number.isSafeInteger(data.messageTime) ? data.messageTime : undefined;
+    if (timestamp !== undefined) {
+      const key = JSON.stringify([data.senderChannelId, data.messageTime, data.content]);
+      if (seenChat.has(key)) return null;
+      seenChat.add(key);
+      if (seenChat.size > 2048) seenChat.delete(seenChat.values().next().value as string);
+    }
+    return {
+      type: 'chat',
+      // A sender and message time identify redelivery across socket renewals.
+      eventId: timestamp === undefined ? `chzzk-${Date.now()}-${++sequence}` : `chat-${channelId}-${timestamp}`,
+      userId: data.senderChannelId,
+      displayName: profile.nickname,
+      text: data.content,
+    };
+  }
+
+  function donationEvent(data: ObjectValue): BroadcastEvent | null {
+    if (
+      (data.donationType !== undefined && data.donationType !== 'CHAT' && data.donationType !== 'VIDEO') ||
+      !identifier(data.donatorChannelId) ||
+      /^(anonymous|null|undefined)$/i.test(data.donatorChannelId) ||
+      typeof data.donatorNickname !== 'string' ||
+      !data.donatorNickname.trim() ||
+      data.donatorNickname.length > 64 ||
+      (typeof data.payAmount !== 'number' && (typeof data.payAmount !== 'string' || !/^\d{1,10}$/.test(data.payAmount)))
+    )
+      return null;
+    const amount = Number(data.payAmount);
+    if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1_000_000_000) return null;
+    // CHZZK does not document a donation ID. Each delivered packet gets a local ID.
+    return {
+      type: 'donation',
+      eventId: `chzzk-${Date.now()}-${++sequence}`,
+      userId: data.donatorChannelId,
+      displayName: data.donatorNickname,
+      amount,
+    };
+  }
+
   function event(name: unknown, data: ObjectValue) {
     if (!ready || data.channelId !== channelId) return;
-    let result: BroadcastEvent;
-    if (name === 'CHAT' && chat) {
-      const profile = object(data.profile);
-      if (
-        !identifier(data.senderChannelId) ||
-        typeof profile.nickname !== 'string' ||
-        !profile.nickname.trim() ||
-        profile.nickname.length > 64 ||
-        typeof data.content !== 'string' ||
-        data.content.length > 500
-      )
-        return;
-      const timestamp =
-        typeof data.messageTime === 'number' && Number.isSafeInteger(data.messageTime) ? data.messageTime : undefined;
-      if (timestamp !== undefined) {
-        const key = JSON.stringify([data.senderChannelId, data.messageTime, data.content]);
-        if (seenChat.has(key)) return;
-        seenChat.add(key);
-        if (seenChat.size > 2048) seenChat.delete(seenChat.values().next().value as string);
-      }
-      result = {
-        type: 'chat',
-        // A sender and message time identify redelivery across socket renewals.
-        eventId: timestamp === undefined ? `chzzk-${Date.now()}-${++sequence}` : `chat-${channelId}-${timestamp}`,
-        userId: data.senderChannelId,
-        displayName: profile.nickname,
-        text: data.content,
-      };
-    } else if (name === 'DONATION' && donation) {
-      if (
-        (data.donationType !== undefined && data.donationType !== 'CHAT' && data.donationType !== 'VIDEO') ||
-        !identifier(data.donatorChannelId) ||
-        /^(anonymous|null|undefined)$/i.test(data.donatorChannelId) ||
-        typeof data.donatorNickname !== 'string' ||
-        !data.donatorNickname.trim() ||
-        data.donatorNickname.length > 64 ||
-        (typeof data.payAmount !== 'number' &&
-          (typeof data.payAmount !== 'string' || !/^\d{1,10}$/.test(data.payAmount)))
-      )
-        return;
-      const amount = Number(data.payAmount);
-      if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1_000_000_000) return;
-      // CHZZK does not document a donation ID. Each delivered packet gets a local ID.
-      result = {
-        type: 'donation',
-        eventId: `chzzk-${Date.now()}-${++sequence}`,
-        userId: data.donatorChannelId,
-        displayName: data.donatorNickname,
-        amount,
-      };
-    } else return;
-    options.onEvent(result);
+    const result =
+      name === 'CHAT' && chat ? chatEvent(data) : name === 'DONATION' && donation ? donationEvent(data) : null;
+    if (result) options.onEvent(result);
   }
 
   function receive(packet: unknown) {

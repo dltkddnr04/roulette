@@ -1,10 +1,11 @@
+import { readJsonBody } from '../../server/http';
 import { isValidRoomCode } from '../../sharedRoomProtocol';
 import type { Env } from '../../worker';
 import { validLinkId } from '../control';
-import { isPlatform, platformIds, platforms } from '../platforms';
+import { isPlatform, type Platform, platformIds, platforms } from '../platforms';
 import { type BroadcastBindings, loginCookie, nonce, type OAuthProvider, type OAuthService } from './authorization';
 import { chzzk } from './chzzk';
-import { boundedText, object, reply } from './http';
+import { object, reply } from './http';
 import { readSavedCookie, savedCookie, vaultFor } from './saved';
 import { twitch } from './twitch';
 
@@ -80,53 +81,46 @@ async function receiveCallback(request: Request, url: URL, env: Env, provider: O
   return popup(provider, url.protocol === 'https:', data);
 }
 
-export async function broadcastRoute(request: Request, env: Env, url: URL): Promise<Response> {
+async function platformAvailability(request: Request, env: Env, url: URL): Promise<Response> {
   const trusted = allowedOrigin(url, env);
   const secure = url.protocol === 'https:';
-  if (url.pathname === '/api/broadcast/platforms' && request.method === 'GET') {
-    const available = platformIds.filter((id) => !isOAuth(id) || (trusted && oauth[id].registered(env)));
-    if (!trusted || request.headers.get('x-broadcast-status') !== 'saved') return reply(200, { available });
-    const results = await Promise.all(
-      platformIds.map(async (source) => {
-        const proof = readSavedCookie(request, source, secure);
-        if (!proof) return;
-        try {
-          return await (await vaultFor(env, source, proof)).present();
-        } catch {
-          // A transient storage failure must not discard the browser proof.
-          return true;
-        }
-      })
-    );
-    const response = reply(200, { available, saved: platformIds.filter((_, index) => results[index]) });
-    results.forEach((valid, index) => {
-      if (valid === false) response.headers.append('Set-Cookie', savedCookie(platformIds[index], secure));
-    });
-    return response;
+  const available = platformIds.filter((id) => !isOAuth(id) || (trusted && oauth[id].registered(env)));
+  if (!trusted || request.headers.get('x-broadcast-status') !== 'saved') return reply(200, { available });
+  const results = await Promise.all(
+    platformIds.map(async (source) => {
+      const proof = readSavedCookie(request, source, secure);
+      if (!proof) return;
+      try {
+        return await (await vaultFor(env, source, proof)).present();
+      } catch {
+        // A transient storage failure must not discard the browser proof.
+        return true;
+      }
+    })
+  );
+  const response = reply(200, { available, saved: platformIds.filter((_, index) => results[index]) });
+  results.forEach((valid, index) => {
+    if (valid === false) response.headers.append('Set-Cookie', savedCookie(platformIds[index], secure));
+  });
+  return response;
+}
+
+async function forgetPlatform(request: Request, env: Env, url: URL, source: Platform): Promise<Response> {
+  const secure = url.protocol === 'https:';
+  if (request.method !== 'POST') return reply(405);
+  if (request.headers.get('origin') !== url.origin || request.headers.get('x-broadcast-status') !== 'forget')
+    return reply(403);
+  const secret = readSavedCookie(request, source, secure);
+  try {
+    if (secret) await (await vaultFor(env, source, secret)).forget();
+    return reply(204, undefined, savedCookie(source, secure));
+  } catch {
+    return reply(502, { error: 'network' });
   }
-  if (!trusted) return reply(403);
-  const callback = /^\/api\/broadcast\/([a-z]+)\/callback$/.exec(url.pathname);
-  if (callback && request.method === 'GET' && isOAuth(callback[1])) {
-    try {
-      return await receiveCallback(request, url, env, callback[1]);
-    } catch {
-      return popup(callback[1], url.protocol === 'https:', {});
-    }
-  }
-  const forget = /^\/api\/broadcast\/([a-z]+)\/forget$/.exec(url.pathname);
-  if (forget && isPlatform(forget[1])) {
-    if (request.method !== 'POST') return reply(405);
-    if (request.headers.get('origin') !== url.origin || request.headers.get('x-broadcast-status') !== 'forget')
-      return reply(403);
-    const source = forget[1];
-    const secret = readSavedCookie(request, source, secure);
-    try {
-      if (secret) await (await vaultFor(env, source, secret)).forget();
-      return reply(204, undefined, savedCookie(source, secure));
-    } catch {
-      return reply(502, { error: 'network' });
-    }
-  }
+}
+
+async function hostBroadcastRequest(request: Request, env: Env, url: URL): Promise<Response> {
+  const secure = url.protocol === 'https:';
   // Only the current authenticated host may bind a remembered login. No
   // public route returns a token or makes a provider request on its own.
   const path = /^\/api\/rooms\/([^/]+)\/broadcast\/([a-z]+)\/(authorize|remember|restore)$/.exec(url.pathname);
@@ -144,12 +138,8 @@ export async function broadcastRoute(request: Request, env: Env, url: URL): Prom
     request.headers.get('content-type')?.split(';')[0].trim() !== 'application/json'
   )
     return reply(403);
-  let input;
-  try {
-    input = object(JSON.parse(await boundedText(request, 2048)));
-  } catch {
-    return reply(400);
-  }
+  const input = await readJsonBody(request, 2048);
+  if (!input) return reply(400);
   const { id, chat, donation, settings } = input;
   const proof = action === 'authorize' ? undefined : readSavedCookie(request, provider, secure);
   if (action === 'restore' && !proof) return reply(401);
@@ -164,4 +154,22 @@ export async function broadcastRoute(request: Request, env: Env, url: URL): Prom
   } catch {
     return reply(502, { error: 'network' });
   }
+}
+
+export async function broadcastRoute(request: Request, env: Env, url: URL): Promise<Response> {
+  const trusted = allowedOrigin(url, env);
+  if (url.pathname === '/api/broadcast/platforms' && request.method === 'GET')
+    return platformAvailability(request, env, url);
+  if (!trusted) return reply(403);
+  const callback = /^\/api\/broadcast\/([a-z]+)\/callback$/.exec(url.pathname);
+  if (callback && request.method === 'GET' && isOAuth(callback[1])) {
+    try {
+      return await receiveCallback(request, url, env, callback[1]);
+    } catch {
+      return popup(callback[1], url.protocol === 'https:', {});
+    }
+  }
+  const forget = /^\/api\/broadcast\/([a-z]+)\/forget$/.exec(url.pathname);
+  if (forget && isPlatform(forget[1])) return forgetPlatform(request, env, url, forget[1]);
+  return hostBroadcastRequest(request, env, url);
 }

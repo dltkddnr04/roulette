@@ -41,7 +41,10 @@ export function onPlatformDisconnect(signal: AbortSignal, handle: (source: Platf
   signal.addEventListener('abort', () => channel.close(), { once: true });
 }
 
-export async function platformStatus(signal: AbortSignal): Promise<{ available: Platform[]; saved: Platform[] }> {
+export async function platformStatus(
+  signal: AbortSignal,
+  isCurrent: (source: Platform) => boolean = () => true
+): Promise<{ available: Platform[]; saved: Platform[] }> {
   const hints = displayPlatforms.map((source) => [source, readLocalStorage(badgeKey(source))] as const);
   const response = await fetch('/api/broadcast/platforms', {
     cache: 'no-store',
@@ -57,7 +60,7 @@ export async function platformStatus(signal: AbortSignal): Promise<{ available: 
   if (!signal.aborted && Array.isArray(saved)) {
     for (const [source, previous] of hints) {
       // Don't overwrite a newer save or removal while a check is in flight.
-      if (previous !== readLocalStorage(badgeKey(source))) continue;
+      if (!isCurrent(source) || previous !== readLocalStorage(badgeKey(source))) continue;
       if (confirmed.includes(source)) {
         if (!validBadgeHint(previous)) rememberBadge(source);
       } else if (previous !== null) writeLocalStorage(badgeKey(source), null);
