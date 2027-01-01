@@ -1,11 +1,11 @@
 import type { BroadcastBindings } from './broadcast/server/authorization';
 import { admitEntries, type StoredMember } from './broadcast/server/enrollment';
 import type { BroadcastEntry, EntryAward, EntryTarget } from './broadcast/server/entries';
-import { reply } from './broadcast/server/http';
 import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
-import { isBoundedString, isFiniteNumber, isRecord } from './room/protocol/guards';
+import { isBoundedString, isFiniteNumber } from './room/protocol/guards';
 import { type AlarmStorage, RoomAlarms } from './room/server/alarms';
+import { decodeClientFrame } from './room/server/frame';
 import { type RoomConnections, RoomPeers, type RoomWebSocket, type SocketAttachment } from './room/server/peers';
 import { cloneResult, cloneRound, roomSnapshot, rosterUpdate } from './room/server/publicState';
 import { applyRosterCommand, needsEntryBoundary, type RosterCommand, type RosterEffect } from './room/server/roster';
@@ -14,6 +14,8 @@ import type { PersistedRoomState, PersistedSyncRequest } from './room/server/sta
 import { type RoomSqlStorage, RoomStorage } from './room/server/storage';
 import { checkSyncSample, enqueueSync } from './room/server/sync';
 import { AVATAR_PAGE_SIZE, type RoomAvatar } from './roomAvatar';
+import { equalSecrets, generateToken, hashSecret } from './server/credentials';
+import { jsonError, readJsonBody, reply } from './server/http';
 import {
   entriesPaused,
   hasRoomSource,
@@ -21,89 +23,21 @@ import {
   isValidRoomCode,
   isValidRoomDisplayName,
   normalizeRoomDisplayName,
-  parseRoomClientMessage,
-  ROOM_VERSION_ERROR,
   type RoomClientMessage,
   roomMarbles,
   SHARED_ROOM_MAX_MESSAGE_BYTES,
   SHARED_ROOM_MAX_PARTICIPANTS,
-  SHARED_ROOM_MAX_REQUEST_ID_LENGTH,
   SHARED_ROOM_MAX_TOKEN_LENGTH,
   SHARED_ROOM_PROTOCOL_VERSION,
   SHARED_ROOM_SYNC_FAILURE_REASONS,
   SHARED_ROOM_TTL_MS,
   type SharedRoomSyncFailureReason,
-  validateRoomReplay,
 } from './sharedRoomProtocol';
 
 const HOST_DISCONNECT_GRACE_MS = 2500;
 const MAX_INTERNAL_CREATE_BODY_BYTES = 16 * 1024;
-const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-
 interface DurableObjectStateLike extends RoomConnections {
   storage: AlarmStorage & { sql: RoomSqlStorage };
-}
-
-type JsonRecord = Record<string, unknown>;
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-    },
-  });
-}
-
-function jsonError(code: string, message: string, status: number): Response {
-  return jsonResponse({ error: code, code, message }, status);
-}
-
-function randomBytes(length: number): Uint8Array {
-  const bytes = new Uint8Array(length);
-  globalThis.crypto.getRandomValues(bytes);
-  return bytes;
-}
-
-function encodeBase64Url(bytes: Uint8Array): string {
-  let result = '';
-  for (let index = 0; index < bytes.length; index += 3) {
-    const first = bytes[index];
-    const second = bytes[index + 1];
-    const third = bytes[index + 2];
-    const value = (first << 16) | ((second ?? 0) << 8) | (third ?? 0);
-
-    result += BASE64URL_ALPHABET[(value >>> 18) & 63];
-    result += BASE64URL_ALPHABET[(value >>> 12) & 63];
-    if (second !== undefined) result += BASE64URL_ALPHABET[(value >>> 6) & 63];
-    if (third !== undefined) result += BASE64URL_ALPHABET[value & 63];
-  }
-  return result;
-}
-
-function generateToken(byteLength = 32): string {
-  return encodeBase64Url(randomBytes(byteLength));
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  let result = '';
-  for (const byte of bytes) result += byte.toString(16).padStart(2, '0');
-  return result;
-}
-
-async function hashSecret(secret: string): Promise<string> {
-  const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
-  return bytesToHex(new Uint8Array(digest));
-}
-
-function equalSecrets(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let difference = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
-  }
-  return difference === 0;
 }
 
 function refreshRoomExpiry(state: PersistedRoomState, now: number): boolean {
@@ -111,19 +45,6 @@ function refreshRoomExpiry(state: PersistedRoomState, now: number): boolean {
   if (nextExpiry === state.expiresAt) return false;
   state.expiresAt = nextExpiry;
   return true;
-}
-
-function requestIdFromUnknown(value: unknown): string | undefined {
-  if (!isRecord(value) || !isBoundedString(value.requestId, SHARED_ROOM_MAX_REQUEST_ID_LENGTH)) return undefined;
-  return value.requestId;
-}
-
-function protocolMismatch(value: unknown): boolean {
-  return isRecord(value) && value.type === 'hello' && value.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION;
-}
-
-function messageByteLength(value: string): number {
-  return new TextEncoder().encode(value).byteLength;
 }
 
 export class RoomDurableObject {
@@ -152,7 +73,7 @@ export class RoomDurableObject {
       if (streamPath && request.method === 'POST') {
         if (!allowedOrigin(url, this.env)) return reply(403);
         const [, source, action] = streamPath;
-        const data = await this.readJsonBody(request, MAX_INTERNAL_CREATE_BODY_BYTES);
+        const data = await readJsonBody(request, MAX_INTERNAL_CREATE_BODY_BYTES);
         if (!data) return reply(400);
         const token = request.headers.get('authorization')?.match(/^Bearer ([A-Za-z0-9_-]{1,256})$/)?.[1];
         const digest = action !== 'callback' && token ? await hashSecret(token) : null;
@@ -213,40 +134,8 @@ export class RoomDurableObject {
 
   async webSocketMessage(webSocket: WebSocket, message: string | ArrayBuffer): Promise<void> {
     const socket = webSocket as RoomWebSocket;
-    if (typeof message !== 'string') {
-      this.peers.sendError(socket, 'invalid_message', 'Only JSON text messages are supported');
-      return;
-    }
-    if (messageByteLength(message) > SHARED_ROOM_MAX_MESSAGE_BYTES) {
-      this.peers.sendError(socket, 'message_too_large', 'Message exceeds the room message limit');
-      return;
-    }
-
-    let raw: unknown;
-    try {
-      raw = JSON.parse(message) as unknown;
-    } catch {
-      this.peers.sendError(socket, 'invalid_message', 'Message must be valid JSON');
-      return;
-    }
-
-    if (protocolMismatch(raw)) {
-      this.peers.sendError(socket, 'protocol_mismatch', ROOM_VERSION_ERROR);
-      return;
-    }
-
-    const parsed = parseRoomClientMessage(raw);
-    if (!parsed) {
-      if (isRecord(raw) && raw.type === 'host.schedule' && !validateRoomReplay(raw.replay)) {
-        this.peers.sendError(socket, 'invalid_replay', 'Replay descriptor is invalid', requestIdFromUnknown(raw));
-      } else if (isRecord(raw) && raw.type === 'host.result') {
-        this.peers.sendError(socket, 'invalid_winners', 'Winner list is invalid', requestIdFromUnknown(raw));
-      } else {
-        this.peers.sendError(socket, 'invalid_message', 'Message does not match the room protocol');
-      }
-      return;
-    }
-
+    const parsed = decodeClientFrame(message);
+    if (parsed.type === 'error') return this.peers.send(socket, parsed);
     try {
       await this.handleMessage(socket, parsed);
     } catch {
@@ -307,7 +196,7 @@ export class RoomDurableObject {
 
   private async handleCreate(request: Request): Promise<Response> {
     if (request.method !== 'POST') return jsonError('method_not_allowed', 'Room creation requires POST', 405);
-    const body = await this.readJsonBody(request, MAX_INTERNAL_CREATE_BODY_BYTES);
+    const body = await readJsonBody(request, MAX_INTERNAL_CREATE_BODY_BYTES);
     if (!body || !isBoundedString(body.hostToken, SHARED_ROOM_MAX_TOKEN_LENGTH)) {
       return jsonError('invalid_request', 'Room creation payload is invalid', 400);
     }
@@ -348,7 +237,7 @@ export class RoomDurableObject {
     this.storage.clearAvatars();
     this.writeState(state);
     await this.alarms.schedule(state);
-    return jsonResponse({
+    return reply(200, {
       protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
       roomCode: state.roomCode,
       expiresAt: state.expiresAt,
@@ -383,19 +272,6 @@ export class RoomDurableObject {
       status: 101,
       webSocket: clientSocket,
     } as ResponseInit & { webSocket: RoomWebSocket });
-  }
-
-  private async readJsonBody(request: Request, maximumBytes: number): Promise<JsonRecord | null> {
-    const contentLength = request.headers.get('content-length');
-    if (contentLength !== null && Number(contentLength) > maximumBytes) return null;
-    const text = await request.text();
-    if (messageByteLength(text) > maximumBytes) return null;
-    try {
-      const parsed = JSON.parse(text) as unknown;
-      return isRecord(parsed) ? parsed : null;
-    } catch {
-      return null;
-    }
   }
 
   private async handleMessage(socket: RoomWebSocket, message: RoomClientMessage): Promise<void> {

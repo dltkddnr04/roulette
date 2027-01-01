@@ -1,3 +1,4 @@
+import { hashSecret } from '../../server/credentials';
 import { type Platform, REMEMBER_SECONDS } from '../platforms';
 import type { BroadcastBindings } from './authorization';
 
@@ -20,7 +21,5 @@ export function savedCookie(source: Platform, secure: boolean, value = '') {
 
 export async function vaultFor(env: BroadcastBindings, source: Platform, secret: string) {
   if (!env.BROADCAST_VAULT || !/^[\w-]{43}$/.test(secret)) throw new Error('No saved login');
-  const input = new TextEncoder().encode(`roulette:link:v1:${source}:${secret}`);
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input));
-  return env.BROADCAST_VAULT.getByName(Array.from(digest, (value) => value.toString(16).padStart(2, '0')).join(''));
+  return env.BROADCAST_VAULT.getByName(await hashSecret(`roulette:link:v1:${source}:${secret}`));
 }

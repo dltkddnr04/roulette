@@ -1,5 +1,7 @@
 import type { BroadcastBindings } from './broadcast/server/authorization';
 import { broadcastRoute } from './broadcast/server/routes';
+import { generateToken, randomBytes } from './server/credentials';
+import { jsonError, reply } from './server/http';
 import { isRoomMode, isValidRoomCode, SHARED_ROOM_PROTOCOL_VERSION, SHARED_ROOM_TTL_MS } from './sharedRoomProtocol';
 
 export { RoomDurableObject } from './roomDurableObject';
@@ -24,44 +26,16 @@ export interface Env extends BroadcastBindings {
 const ROOM_CREATE_PATH = '/api/rooms';
 const MAX_CREATE_ATTEMPTS = 8;
 const ROOM_CODE_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
-
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: {
-      'content-type': 'application/json; charset=utf-8',
-      'cache-control': 'no-store',
-      'referrer-policy': 'no-referrer',
-      'x-content-type-options': 'nosniff',
-    },
-  });
-}
-
-function jsonError(code: string, message: string, status: number): Response {
-  return jsonResponse({ error: code, code, message }, status);
-}
-
-function randomBytes(length: number): Uint8Array {
-  const bytes = new Uint8Array(length);
-  globalThis.crypto.getRandomValues(bytes);
-  return bytes;
-}
-
-function encodeBase64Url(bytes: Uint8Array): string {
-  let result = '';
-  for (let index = 0; index < bytes.length; index += 3) {
-    const first = bytes[index];
-    const second = bytes[index + 1];
-    const third = bytes[index + 2];
-    const value = (first << 16) | ((second ?? 0) << 8) | (third ?? 0);
-
-    result += BASE64URL_ALPHABET[(value >>> 18) & 63];
-    result += BASE64URL_ALPHABET[(value >>> 12) & 63];
-    if (second !== undefined) result += BASE64URL_ALPHABET[(value >>> 6) & 63];
-    if (third !== undefined) result += BASE64URL_ALPHABET[value & 63];
-  }
-  return result;
+// QR sockets authenticate with their first protocol message. Neither the
+// asset server nor a room socket needs cookies or broadcast request headers.
+function withoutCredentials(request: Request): Request {
+  if (!request.headers.has('cookie') && !request.headers.has('authorization') && !request.headers.has('x-room-session'))
+    return request;
+  const anonymous = new Request(request);
+  anonymous.headers.delete('cookie');
+  anonymous.headers.delete('authorization');
+  anonymous.headers.delete('x-room-session');
+  return anonymous;
 }
 
 function generateRoomCode(): string {
@@ -69,10 +43,6 @@ function generateRoomCode(): string {
   let roomCode = '';
   for (const byte of bytes) roomCode += ROOM_CODE_ALPHABET[byte & 31];
   return roomCode;
-}
-
-function generateHostToken(): string {
-  return encodeBase64Url(randomBytes(32));
 }
 
 async function createRoom(url: URL, env: Env): Promise<Response> {
@@ -87,7 +57,7 @@ async function createRoom(url: URL, env: Env): Promise<Response> {
     let hostToken: string;
     try {
       roomCode = generateRoomCode();
-      hostToken = generateHostToken();
+      hostToken = generateToken();
     } catch {
       return jsonError('entropy_unavailable', 'Secure room credentials could not be generated', 503);
     }
@@ -110,7 +80,7 @@ async function createRoom(url: URL, env: Env): Promise<Response> {
     if (response.status === 409) continue;
     if (!response.ok) return jsonError('room_unavailable', 'The room could not be created', 503);
 
-    return jsonResponse({
+    return reply(200, {
       protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
       roomCode,
       hostToken,
@@ -131,9 +101,7 @@ async function forwardWebSocket(request: Request, env: Env, roomCode: string): P
   try {
     const stub = env.ROOMS.getByName(roomCode);
     const internalUrl = new URL('/ws', request.url);
-    const forwarded = new Request(internalUrl, request);
-    forwarded.headers.delete('cookie');
-    return await stub.fetch(forwarded);
+    return await stub.fetch(new Request(internalUrl, withoutCredentials(request)));
   } catch {
     return jsonError('room_unavailable', 'The room service is temporarily unavailable', 503);
   }
@@ -166,10 +134,7 @@ export async function fetch(request: Request, env: Env): Promise<Response> {
     return jsonError('not_found', 'API route not found', 404);
   }
 
-  if (!request.headers.has('cookie')) return env.ASSETS.fetch(request);
-  const anonymous = new Request(request);
-  anonymous.headers.delete('cookie');
-  return env.ASSETS.fetch(anonymous);
+  return env.ASSETS.fetch(withoutCredentials(request));
 }
 
 export default { fetch };

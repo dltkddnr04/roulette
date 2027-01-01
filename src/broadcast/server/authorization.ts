@@ -1,4 +1,5 @@
 import type { DurableObjectNamespace } from '@cloudflare/workers-types';
+import { encodeBase64Url as encode, generateToken, equalSecrets as matches } from '../../server/credentials';
 import { validLinkId } from '../control';
 import type { Platform, platforms } from '../platforms';
 import { field, type Json, providerJson, reply } from './http';
@@ -48,22 +49,8 @@ interface Registration {
 type Client = { clientId: string; secret?: string };
 type AuthCode = { code: string; verifier: string; state: string; redirect: string };
 
-function encode(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '');
-}
-
 export function nonce(): string {
-  return encode(crypto.getRandomValues(new Uint8Array(32)));
-}
-
-export function matches(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let different = 0;
-  for (let i = 0; i < left.length; i++) different |= left.charCodeAt(i) ^ right.charCodeAt(i);
-  return different === 0;
+  return generateToken();
 }
 
 export function oauthService(id: OAuthProvider, app: Registration) {

@@ -1,3 +1,4 @@
+import { hashSecret } from '../../server/credentials';
 import {
   entriesPaused,
   isValidRoomDisplayName,
@@ -48,9 +49,8 @@ function calculateGrant(amount: number, rules: EntryRules): number | null {
 }
 
 // Match stable IDs within this room without storing raw platform account IDs.
-async function digest(parts: string[]): Promise<string> {
-  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(parts)));
-  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+function digest(parts: string[]): Promise<string> {
+  return hashSecret(JSON.stringify(parts));
 }
 
 type PendingEntry = () => Promise<BroadcastEntry>;
