@@ -10,9 +10,7 @@ const { Miniflare, convertV4MiniflareOptions } = wrangler('miniflare');
 const { buildSync } = wrangler('esbuild');
 const site = 'https://roulette.example';
 
-function runtime(port) {
-  const configPath = 'wrangler.jsonc';
-  const { config } = parseConfigFileTextToJson(configPath, readFileSync(configPath, 'utf8'));
+function buildWorker(config) {
   const bundle = buildSync({
     entryPoints: [config.main],
     format: 'esm',
@@ -20,6 +18,7 @@ function runtime(port) {
     external: ['cloudflare:workers'],
     mainFields: ['module', 'main'],
     keepNames: config.keep_names ?? true,
+    minify: config.minify ?? false,
     bundle: true,
     write: false,
     metafile: true,
@@ -28,7 +27,16 @@ function runtime(port) {
   for (const input of Object.keys(bundle.metafile.inputs)) {
     if (path.resolve(input).startsWith(experiments)) throw new Error(`Experiment in Worker build: ${input}`);
   }
-  const script = bundle.outputFiles[0].text;
+  return bundle.outputFiles[0].text;
+}
+
+function runtime(port) {
+  const configPath = 'wrangler.jsonc';
+  const { config } = parseConfigFileTextToJson(configPath, readFileSync(configPath, 'utf8'));
+  // CI also exercises the exact artifact emitted by Wrangler's dry run.
+  const script = process.env.ROOM_WORKER_BUNDLE
+    ? readFileSync(process.env.ROOM_WORKER_BUNDLE, 'utf8')
+    : buildWorker(config);
   const options = {
     modules: true,
     compatibilityDate: config.compatibility_date,

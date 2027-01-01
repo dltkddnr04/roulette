@@ -2,6 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "marble-roulette",
   "main": "src/cloudflare.ts",
+  "minify": true,
   "compatibility_date": "2026-08-30",
   "compatibility_flags": ["enable_request_signal", "fetch_redirect_error"],
   // OAuth redirects include short-lived grant codes. Also avoid capturing

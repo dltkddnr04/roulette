@@ -7,6 +7,7 @@ const { values } = parseArgs({
   options: {
     'dist-dir': { type: 'string', default: 'dist' },
     profile: { type: 'string', default: 'desktop' },
+    'max-rows': { type: 'string' },
   },
 });
 
@@ -123,6 +124,11 @@ withBuild(values['dist-dir'], values.profile, {}, async (page) => {
   const result = await page.evaluate(measureInPage);
   assert.equal(result.eventCount, 1 + result.size + result.rounds * 2);
   assert.ok(result.maxRows > 0 && result.maxMembers > 0);
+  if (values['max-rows']) {
+    const limit = Number(values['max-rows']);
+    assert.ok(result.maxRows <= limit, `Read ${result.maxRows} history rows at once, expected at most ${limit}`);
+    assert.ok(result.maxMembers <= limit * result.size);
+  }
   console.log(JSON.stringify({ profile: values.profile, ...result }));
 }).catch((error) => {
   console.error(error);
