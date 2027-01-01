@@ -13,9 +13,12 @@ function fixture() {
   });
   const diagnostics = [];
   const standby = new StandbyPreparation(
-    () => preparation,
-    () => {
-      discarded++;
+    {
+      prepareAuthoritativeStandby: () => preparation,
+      discardAuthoritativeStandby() {
+        discarded++;
+      },
+      adoptPreparedAuthoritativeRound: () => ({ layout: true }),
     },
     (name) => diagnostics.push(name),
     (callback) => {

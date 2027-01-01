@@ -1,6 +1,7 @@
 import type { FairnessPrecomputedPlan as StandbyPlan } from '../fairness/contracts';
+import type { RoundSession } from '../roundSession';
 import { scheduleBackgroundWork } from '../utils/backgroundWork';
-import type { Seed } from '../utils/random';
+import type { MarbleSpawnLayout } from '../utils/marbleSpawn';
 
 type OwnedPlan = StandbyPlan & { token: number };
 type Preparation = OwnedPlan & { promise: Promise<unknown> };
@@ -23,8 +24,10 @@ export class StandbyPreparation {
   private ready: OwnedPlan | null = null;
 
   constructor(
-    private readonly prepare: (seed: Seed) => Promise<unknown>,
-    private readonly discard: () => void,
+    private readonly world: Pick<
+      RoundSession,
+      'prepareAuthoritativeStandby' | 'discardAuthoritativeStandby' | 'adoptPreparedAuthoritativeRound'
+    >,
     private readonly diagnostic: (name: string, detail: StandbyPlan) => void,
     private readonly scheduleWork = scheduleBackgroundWork
   ) {}
@@ -37,8 +40,22 @@ export class StandbyPreparation {
     return this.ready !== null && this.ready.token === token && samePlan(this.ready, plan);
   }
 
-  consumeReady(): void {
-    this.ready = null;
+  adopt(plan: StandbyPlan): MarbleSpawnLayout | null {
+    // The session checks map, skills, seed and exact roster again. An old
+    // reservation may share a physical world only when all four match.
+    const layout = this.world.adoptPreparedAuthoritativeRound(plan.seed);
+    if (layout) {
+      this.ready = null;
+      this.diagnostic('start.standby-adopt', plan);
+    }
+    return layout;
+  }
+
+  waitFor(plan: StandbyPlan): Promise<unknown> | null {
+    this.startScheduled(plan, this.requestToken);
+    const work = this.preparationFor(plan, this.requestToken);
+    if (work) this.diagnostic('start.standby-wait', plan);
+    return work;
   }
 
   preparationFor(plan: StandbyPlan, token: number): Promise<unknown> | null {
@@ -75,9 +92,17 @@ export class StandbyPreparation {
     this.cancelScheduled();
     this.scheduled = null;
     if (this.preparationFor(plan, token)) return;
-    if (this.preparing) this.discard();
+    if (this.preparing) this.world.discardAuthoritativeStandby();
     this.diagnostic('standby.start', plan);
-    const promise = this.prepare(plan.seed);
+    let promise: Promise<unknown>;
+    try {
+      promise = this.world.prepareAuthoritativeStandby(plan.seed);
+    } catch {
+      // Construction is speculative. Start can still build the same seed
+      // synchronously if this allocation failed before returning a promise.
+      this.preparing = null;
+      return;
+    }
     this.preparing = { ...plan, token, promise };
     void promise.then(
       (layout) => {
@@ -100,7 +125,7 @@ export class StandbyPreparation {
     this.scheduled = null;
     this.ready = null;
     this.preparing = null;
-    this.discard();
+    this.world.discardAuthoritativeStandby();
   }
 
   private cancelScheduled(): void {

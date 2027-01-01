@@ -1,5 +1,5 @@
 import { Camera, focusIntensity } from './camera';
-import { canvasHeight, canvasWidth, initialZoom, Themes, zoomThreshold } from './data/constants';
+import { initialZoom, Themes, zoomThreshold } from './data/constants';
 import { stages } from './data/maps';
 import type {
   FairnessExport,
@@ -25,6 +25,7 @@ import { RankRenderer } from './rankRenderer';
 import { type ReplayDescriptor, type RouletteState, type ThemeName, validateReplayDescriptor } from './replay';
 import { bindCanvasInput } from './roulette/canvasInput';
 import { RoundHistory } from './roulette/roundHistory';
+import { installRound, roundRequest, spawnZoom } from './roulette/roundSetup';
 import { advanceSharedReplay } from './roulette/sharedReplayCatchUp';
 import { StandbyPreparation } from './roulette/standbyPreparation';
 import { RouletteRenderer } from './rouletteRenderer';
@@ -92,7 +93,7 @@ export type {
 } from './simulationClient';
 
 export class Roulette extends EventTarget {
-  private _roundSession = new RoundSession();
+  private readonly _roundSession = new RoundSession();
   private readonly _fairnessCoordinator: FairnessCoordinator;
   private readonly _ownsFairnessCoordinator: boolean;
   private readonly _removeFairnessListener: () => void;
@@ -108,7 +109,7 @@ export class Roulette extends EventTarget {
   private _fairnessBatchPrecomputeDelay: number | null = null;
   private _pendingReplayRuleset: SimulationRuleset | null = null;
   private _applyingReplay = false;
-  private _sharedPreparedRound: (SharedPreparedRound & { activate: () => void }) | null = null;
+  private _sharedPreparedRound: (SharedPreparedRound & { activate: () => boolean }) | null = null;
 
   private _lastTime?: number;
   private _idleGeneration?: number;
@@ -172,16 +173,13 @@ export class Roulette extends EventTarget {
     this._ownsFairnessCoordinator = fairnessCoordinator === undefined;
     this._fairnessCoordinator = fairnessCoordinator ?? new FairnessCoordinator();
     this._roundHistory = new RoundHistory(this._fairnessCoordinator);
-    this._standby = new StandbyPreparation(
-      (seed) => this._roundSession.prepareAuthoritativeStandby(seed),
-      () => this._roundSession.discardAuthoritativeStandby(),
-      (phase, detail) =>
-        this._fairnessCoordinator.recordDiagnostic(phase, {
-          key: detail.key,
-          generation: detail.generation,
-          seed: detail.seed,
-          reservationId: detail.reservationId,
-        })
+    this._standby = new StandbyPreparation(this._roundSession, (phase, detail) =>
+      this._fairnessCoordinator.recordDiagnostic(phase, {
+        key: detail.key,
+        generation: detail.generation,
+        seed: detail.seed,
+        reservationId: detail.reservationId,
+      })
     );
     this._removeFairnessListener = this._fairnessCoordinator.addStateChangeListener((change) => {
       if (change.external && change.autoPrecompute && !change.foreignActiveDraw) {
@@ -190,7 +188,7 @@ export class Roulette extends EventTarget {
         // speculative physical preparation; the visible round remains owned
         // by this session and is never interrupted by a state notification.
         this._invalidateStandby();
-        this._scheduleFairnessPrecompute(0, true);
+        this._scheduleFairnessPrecompute(0);
       }
       this._emitFairnessStateChange();
     });
@@ -433,13 +431,10 @@ export class Roulette extends EventTarget {
     }
   }
 
-  private _scheduleFairnessPrecompute(delay = 150, includeFinished = true): void {
+  private _scheduleFairnessPrecompute(delay = 150): void {
     if (this._disposed || this._applyingReplay) return;
     if (!this._fairnessCoordinator.getFairnessEnabled()) return;
-    if (
-      this._roundSession.roundState !== 'ready' &&
-      !(includeFinished && this._roundSession.roundState === 'finished')
-    ) {
+    if (this._roundSession.roundState !== 'ready' && this._roundSession.roundState !== 'finished') {
       return;
     }
     if (this._roundSession.getCount() === 0) return;
@@ -450,18 +445,8 @@ export class Roulette extends EventTarget {
       return;
     }
 
-    const stage = this._roundSession.currentStage;
-    if (!stage) return;
-    const request = {
-      stage,
-      mapIndex: stages.indexOf(stage),
-      participantInputs: this._roundSession.getParticipantInputs(),
-      winnerRange: this._roundSession.getWinnerRange(),
-      skillsEnabled: this._roundSession.getSkillsEnabled(),
-      currentSeed: this._roundSession.getSeed(),
-      nextRoundSeed: this._roundSession.getNextRoundSeed(),
-      allowPersistedReservationSeed: this._allowPersistedFairnessReservationSeed,
-    } as const;
+    const request = roundRequest(this._roundSession, this._allowPersistedFairnessReservationSeed);
+    if (!request) return;
     const token = this._standby.token;
     this._fairnessCoordinator.recordDiagnostic('precompute.schedule', {
       delay,
@@ -537,7 +522,7 @@ export class Roulette extends EventTarget {
         if (!confirmation.confirmed && confirmation.reason) this._emitMessage(confirmation.reason);
         if (fair && confirmation.confirmed && this._roundSession.generation === generation) {
           this._invalidateStandby();
-          this._scheduleFairnessPrecompute(0, true);
+          this._scheduleFairnessPrecompute(0);
         }
       })
       .catch((error) => {
@@ -662,29 +647,28 @@ export class Roulette extends EventTarget {
   }
 
   public start(): void | Promise<void> {
-    if (this._disposed) return;
-    if (this._pendingReplayRuleset !== null) {
-      return this._startWithoutFairness(false);
-    }
-
-    if (this._fairnessCoordinator.getFairnessEnabled()) {
-      if (this._fairnessStartPromise) return this._fairnessStartPromise;
-
-      let trackedPromise!: Promise<void>;
-      trackedPromise = this._startWithFairness().then(
-        () => {
-          if (this._fairnessStartPromise === trackedPromise) this._fairnessStartPromise = null;
-        },
-        (error) => {
-          if (this._fairnessStartPromise === trackedPromise) this._fairnessStartPromise = null;
-          throw error;
-        }
-      );
-      this._fairnessStartPromise = trackedPromise;
-      return trackedPromise;
-    }
-
+    if (this._disposed || this._sharedPreparedRound) return;
+    if (this._pendingReplayRuleset !== null) return this._startWithoutFairness(false);
+    if (this._fairnessCoordinator.getFairnessEnabled())
+      return this._fairnessStartPromise ?? this._beginFairStart(false);
     return this._startWithoutFairness();
+  }
+
+  private _canPrepareRound(): boolean {
+    return (
+      !this._disposed &&
+      this._roundSession.isInitialized &&
+      (this._roundSession.roundState === 'ready' || this._roundSession.roundState === 'finished') &&
+      this._roundSession.getCount() > 0
+    );
+  }
+
+  private _beginFairStart(deferActivation: boolean): Promise<void> {
+    const pending = this._startWithFairness(deferActivation).finally(() => {
+      if (this._fairnessStartPromise === pending) this._fairnessStartPromise = null;
+    });
+    this._fairnessStartPromise = pending;
+    return pending;
   }
 
   public getPhysicsTick(): number {
@@ -771,19 +755,11 @@ export class Roulette extends EventTarget {
    * Durable Object choose the common future activation time.
    */
   public async prepareRoundForSharedStart(): Promise<SharedPreparedRound | null> {
-    if (
-      !this._roundSession.isInitialized ||
-      (this._roundSession.roundState !== 'ready' && this._roundSession.roundState !== 'finished') ||
-      this._roundSession.getCount() === 0
-    ) {
-      return null;
-    }
-    if (this._sharedPreparedRound) return this._sharedPreparedRound;
-
+    if (this._fairnessStartPromise || !this._canPrepareRound()) return null;
     if (this._pendingReplayRuleset !== null) {
       this._startWithoutFairness(false, true);
     } else if (this._fairnessCoordinator.getFairnessEnabled()) {
-      await this._startWithFairness(true);
+      await this._beginFairStart(true);
     } else {
       this._startWithoutFairness(true, true);
     }
@@ -797,7 +773,7 @@ export class Roulette extends EventTarget {
     const prepared = this._sharedPreparedRound;
     if (!prepared || prepared.token !== token) return false;
     this._sharedPreparedRound = null;
-    prepared.activate();
+    if (!prepared.activate()) return false;
     this._fairnessCoordinator.recordDiagnostic('shared-round.activate', { generation: prepared.generation });
     return true;
   }
@@ -828,201 +804,151 @@ export class Roulette extends EventTarget {
     this._pendingReplayRuleset = null;
 
     if (recordHistory) {
-      const stage = this._roundSession.currentStage;
-      if (stage) {
-        this._roundHistory.beginOrdinary(roundGeneration, {
-          stage,
-          mapIndex: stages.indexOf(stage),
-          participantInputs: this._roundSession.getParticipantInputs(),
-          winnerRange: this._roundSession.getWinnerRange(),
-          skillsEnabled: this._roundSession.getSkillsEnabled(),
-          currentSeed: this._roundSession.getSeed(),
-        });
-      }
+      const request = roundRequest(this._roundSession);
+      if (request) this._roundHistory.beginOrdinary(roundGeneration, request);
     }
-
     this._activateOrDeferRound(roundGeneration, deferActivation);
   }
 
-  private _restoreRandomSeedMode(): void {
-    this._roundSession.setRandomSeedMode();
-  }
-
-  private async _startWithFairness(deferActivation = false): Promise<void> {
-    if (
-      !this._roundSession.isInitialized ||
-      (this._roundSession.roundState !== 'ready' && this._roundSession.roundState !== 'finished')
-    ) {
-      return;
-    }
-    if (this._roundSession.getCount() === 0) return;
-
+  private async _startWithFairness(deferActivation: boolean): Promise<void> {
+    if (!this._canPrepareRound()) return;
     const winnerRange = this._roundSession.getWinnerRange();
     if (winnerRange.start !== winnerRange.end) {
       this._emitMessage('Cumulative fairness supports one winning rank at a time');
       return;
     }
-
-    const stage = this._roundSession.currentStage;
-    if (!stage) return;
-
-    const operationToken = this._fairnessCoordinator.beginStart();
-    this._fairnessCoordinator.recordDiagnostic('start.click', { operationToken });
-    const request = {
-      stage,
-      mapIndex: stages.indexOf(stage),
-      participantInputs: this._roundSession.getParticipantInputs(),
-      winnerRange,
-      skillsEnabled: this._roundSession.getSkillsEnabled(),
-      currentSeed: this._roundSession.getSeed(),
-      nextRoundSeed: this._roundSession.getNextRoundSeed(),
-      allowPersistedReservationSeed: this._allowPersistedFairnessReservationSeed,
-    } as const;
-    const restoreRandomSeedMode = this._roundSession.getSeedMode() === 'random';
-
-    let prepared: FairnessPreparedDraw;
+    const request = roundRequest(this._roundSession, this._allowPersistedFairnessReservationSeed);
+    if (!request) return;
+    const coordinator = this._fairnessCoordinator;
+    const operationToken = coordinator.beginStart();
+    coordinator.recordDiagnostic('start.click', { operationToken });
+    const restoreRandom = this._roundSession.getSeedMode() === 'random';
+    let draw: FairnessPreparedDraw;
     try {
-      const cached = await this._fairnessCoordinator.tryPrepareDrawFromCache(request, operationToken, {
-        includeEvent: false,
-      });
-      prepared =
-        cached ?? (await this._fairnessCoordinator.prepareDraw(request, operationToken, { includeEvent: false }));
-      this._fairnessCoordinator.recordDiagnostic('start.prepare.ready', {
-        operationToken,
-        drawId: prepared.drawId,
-        key: prepared.key,
-        generation: prepared.generation,
-        seed: prepared.seed,
-        reservationId: prepared.reservationId,
-        readyToStart: this._standby.matchesReady(prepared, this._standby.token),
-      });
+      // prepareDraw performs the cache probe itself, before its first await.
+      draw = await coordinator.prepareDraw(request, operationToken, { includeEvent: false });
     } catch (error) {
-      if (this._disposed) return;
-      if (error instanceof FairnessCancelledError) {
-        if (error instanceof FairnessStaleStateError) {
-          this._invalidateStandby();
-          this._scheduleFairnessPrecompute(0, true);
-        }
-        if (deferActivation) throw error;
-        this.dispatchEvent(new Event('startcancelled'));
-        return;
-      }
-      const state = await this._fairnessCoordinator.getState({ deferDrawDetails: true });
-      if (this._disposed) return;
-      this._emitMessage(error instanceof Error ? error.message : 'Fairness could not start this draw');
-      // A storage failure disables fairness and leaves the old roulette path
-      // usable. Search/policy failures deliberately do not fall back to a draw.
-      if (!state.available) {
-        if (deferActivation) throw error instanceof Error ? error : new Error('Fairness could not start this draw');
-        this._startWithoutFairness();
-      }
-      return;
+      return this._handlePreparationError(error, operationToken, deferActivation);
     }
 
-    if (this._disposed || !this._fairnessCoordinator.isStartCurrent(operationToken)) {
-      void this._fairnessCoordinator.cancelDraw(prepared.drawId, 'Fairness draw was cancelled before start');
-      return;
-    }
-
-    this._invalidateRecording();
-    this._presentationEffects.clear();
-    let spawnLayout = this._roundSession.adoptPreparedAuthoritativeRound(prepared.seed);
-    if (spawnLayout) {
-      this._standby.consumeReady();
-      this._fairnessCoordinator.recordDiagnostic('start.standby-adopt', {
-        key: prepared.key,
-        generation: prepared.generation,
-        seed: prepared.seed,
-        reservationId: prepared.reservationId,
+    // Between a successful claim and beginFair no other object can release
+    // the durable reservation. All exits in this interval must settle it.
+    let generation: number;
+    try {
+      this._assertStartCurrent(operationToken);
+      coordinator.recordDiagnostic('start.prepare.ready', {
+        operationToken,
+        drawId: draw.drawId,
+        key: draw.key,
+        generation: draw.generation,
+        seed: draw.seed,
+        reservationId: draw.reservationId,
+        readyToStart: this._standby.matchesReady(draw, this._standby.token),
       });
-    }
-    if (!spawnLayout) {
-      this._standby.startScheduled(prepared, this._standby.token);
-      const standby = this._standby.preparationFor(prepared, this._standby.token);
-      if (standby) {
-        this._fairnessCoordinator.recordDiagnostic('start.standby-wait', {
-          key: prepared.key,
-          generation: prepared.generation,
-          seed: prepared.seed,
-        });
-        await standby;
-        if (this._disposed || !this._fairnessCoordinator.isStartCurrent(operationToken)) {
-          await this._fairnessCoordinator.cancelDraw(prepared.drawId, 'Fairness draw was cancelled before start');
-          return;
-        }
-        spawnLayout = this._roundSession.adoptPreparedAuthoritativeRound(prepared.seed);
-        if (spawnLayout) {
-          this._standby.consumeReady();
-          this._fairnessCoordinator.recordDiagnostic('start.standby-adopt', {
-            key: prepared.key,
-            generation: prepared.generation,
-            seed: prepared.seed,
-            reservationId: prepared.reservationId,
-          });
+      this._invalidateRecording();
+      this._presentationEffects.clear();
+      let layout = this._standby.adopt(draw);
+      if (!layout) {
+        const pending = this._standby.waitFor(draw);
+        if (pending) {
+          await pending;
+          this._assertStartCurrent(operationToken);
+          layout = this._standby.adopt(draw);
         }
       }
-    }
-    if (!this._fairnessCoordinator.isStartCurrent(operationToken)) {
-      await this._fairnessCoordinator.cancelDraw(prepared.drawId, 'Fairness draw was cancelled before start');
+      this._assertStartCurrent(operationToken);
+      const spawn = installRound(this._roundSession, draw.seed, layout, restoreRandom);
+      this._camera.initializePosition(spawn.center, spawnZoom(spawn));
+      const roundGeneration = this._roundSession.prepareStart();
+      coordinator.recordDiagnostic('start.prepare-start', { roundGeneration });
+      if (roundGeneration === null) throw new Error('Fairness could not start the round');
+      generation = roundGeneration;
+    } catch (error) {
+      const cancelled = error instanceof FairnessCancelledError;
+      const reason = cancelled ? 'Fairness draw was cancelled before start' : 'Fairness could not start the round';
+      await coordinator.cancelDraw(draw.drawId, reason);
+      if (this._disposed) return;
+      if (deferActivation) throw error;
+      if (!cancelled) this._emitMessage(error instanceof Error ? error.message : reason);
+      this.dispatchEvent(new Event('startcancelled'));
       return;
     }
-    if (!spawnLayout) {
-      this._roundSession.setSeed(prepared.seed);
-      spawnLayout = this._roundSession.rebuildAuthoritativeRoundForCurrentParticipants();
-    }
-    if (!spawnLayout) {
-      await this._fairnessCoordinator.cancelDraw(prepared.drawId, 'Fairness could not rebuild the round');
-      this._emitMessage('Fairness could not rebuild the round');
-      return;
-    }
-    if (restoreRandomSeedMode) this._restoreRandomSeedMode();
 
-    const margin = 3;
-    const viewW = canvasWidth / initialZoom;
-    const viewH = canvasHeight / initialZoom;
-    const zoom = Math.max(
-      1.5,
-      Math.min(Math.min(viewW / (spawnLayout.width + margin * 2), viewH / (spawnLayout.height + margin * 2)), 3)
-    );
-    this._camera.initializePosition(spawnLayout.center, zoom);
-
-    const roundGeneration = this._roundSession.prepareStart();
-    this._fairnessCoordinator.recordDiagnostic('start.prepare-start', { roundGeneration });
-    if (roundGeneration === null) {
-      await this._fairnessCoordinator.cancelDraw(prepared.drawId, 'Fairness could not start the round');
-      this._emitMessage('Fairness could not start the round');
-      return;
-    }
-    this._roundHistory.beginFair(roundGeneration, prepared);
-    this._activateOrDeferRound(roundGeneration, deferActivation);
-    if (!deferActivation) this._fairnessCoordinator.recordDiagnostic('start.activate-requested', { roundGeneration });
+    this._roundHistory.beginFair(generation, draw);
+    this._activateOrDeferRound(generation, deferActivation);
+    if (!deferActivation) coordinator.recordDiagnostic('start.activate-requested', { roundGeneration: generation });
   }
 
-  private _activateOrDeferRound(roundGeneration: number, deferActivation: boolean) {
-    if (this._disposed) return;
-    if (this._recordingStopTimer !== null) this._invalidateRecording();
-    this._camera.startFollowingMarbles();
-    const activate = () => {
-      // Recorder startup may complete after a reset or during a subsequent round.
-      if (!this._roundSession.isRunning(roundGeneration)) return;
-      if (this._roundHistory.fairGeneration === roundGeneration) {
-        this._fairnessCoordinator.recordDiagnostic('start.activate', { roundGeneration });
-      }
-      this._roundSession.activate(roundGeneration);
-    };
+  private _assertStartCurrent(token: number): void {
+    if (this._disposed || !this._fairnessCoordinator.isStartCurrent(token)) throw new FairnessCancelledError();
+  }
 
-    if (deferActivation) {
-      this._sharedPreparedRound = {
-        token: createLocalRoundToken(),
-        replay: this.exportReplay(),
-        generation: roundGeneration,
-        activate,
-      };
-    } else if (this._autoRecording) {
-      void this.startRecording().then(activate);
-    } else {
-      activate();
+  private async _handlePreparationError(error: unknown, token: number, deferred: boolean): Promise<void> {
+    if (this._disposed) return;
+    if (error instanceof FairnessCancelledError) {
+      if (error instanceof FairnessStaleStateError) {
+        this._invalidateStandby();
+        this._scheduleFairnessPrecompute(0);
+      }
+      if (deferred) throw error;
+      this.dispatchEvent(new Event('startcancelled'));
+      return;
     }
+    const state = await this._fairnessCoordinator.getState({ deferDrawDetails: true });
+    if (this._disposed || !this._fairnessCoordinator.isStartCurrent(token)) return;
+    this._emitMessage(error instanceof Error ? error.message : 'Fairness could not start this draw');
+    // Only an unavailable ledger may revert to an ordinary local draw.
+    // Policy and search errors must never relax the eligibility rule.
+    if (!state.available) {
+      if (deferred) throw error instanceof Error ? error : new Error('Fairness could not start this draw');
+      this._startWithoutFairness();
+    }
+  }
+
+  private _activateOrDeferRound(generation: number, deferActivation: boolean): void {
+    if (this._disposed) return;
+    try {
+      if (this._recordingStopTimer !== null) this._invalidateRecording();
+      this._camera.startFollowingMarbles();
+      const activate = () => this._activateRound(generation);
+      if (deferActivation) {
+        this._sharedPreparedRound = {
+          token: createLocalRoundToken(),
+          replay: this.exportReplay(),
+          generation,
+          activate,
+        };
+      } else if (this._autoRecording) {
+        void this.startRecording().then(activate);
+      } else {
+        activate();
+      }
+    } catch (error) {
+      this._abortPreparedStart(generation, error);
+    }
+  }
+
+  private _activateRound(generation: number): boolean {
+    // Recorder startup may complete after a reset or during a subsequent round.
+    if (this._disposed || !this._roundSession.isRunning(generation)) return false;
+    try {
+      if (this._roundHistory.fairGeneration === generation) {
+        this._fairnessCoordinator.recordDiagnostic('start.activate', { roundGeneration: generation });
+      }
+      return this._roundSession.activate(generation);
+    } catch (error) {
+      this._abortPreparedStart(generation, error);
+      return false;
+    }
+  }
+
+  private _abortPreparedStart(generation: number, error: unknown): void {
+    if (!this._roundSession.isRunning(generation)) return;
+    this._cancelActiveFairnessDraw('Round activation failed');
+    this._invalidateRecording();
+    this._roundSession.cancelPreparedStart(generation);
+    this._emitMessage(error instanceof Error ? error.message : 'Round activation failed');
+    this.dispatchEvent(new Event('startcancelled'));
   }
 
   public setSpeed(value: number) {
@@ -1207,7 +1133,7 @@ export class Roulette extends EventTarget {
     if (this._sharedPreparedRound) return Promise.reject(new Error('Shared round preparation is in progress'));
     this._invalidateStandby();
     return this._fairnessCoordinator.selectProfile(profileId).then(() => {
-      this._scheduleFairnessPrecompute(0, true);
+      this._scheduleFairnessPrecompute(0);
     });
   }
 
@@ -1339,16 +1265,7 @@ export class Roulette extends EventTarget {
     this._scheduleFairnessPrecompute(fairnessPrecomputeDelay);
     if (!spawnLayout) return;
 
-    // 카메라를 구슬 생성 위치 중앙으로 이동 + 줌인
-    const margin = 3;
-    const viewW = canvasWidth / initialZoom;
-    const viewH = canvasHeight / initialZoom;
-    const zoom = Math.max(
-      1.5,
-      Math.min(Math.min(viewW / (spawnLayout.width + margin * 2), viewH / (spawnLayout.height + margin * 2)), 3)
-    );
-
-    this._camera.initializePosition(spawnLayout.center, zoom);
+    this._camera.initializePosition(spawnLayout.center, spawnZoom(spawnLayout));
   }
 
   public reset() {

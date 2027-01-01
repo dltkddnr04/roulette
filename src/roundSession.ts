@@ -354,23 +354,11 @@ export class RoundSession {
         this.preparingSimulations.delete(simulation);
       }
     })();
-    let trackedPromise!: Promise<MarbleSpawnLayout | null>;
-    trackedPromise = promise.then(
-      (layout) => {
-        if (this.standbyPromise === trackedPromise) {
-          this.standbyPromise = null;
-          this.standbyPromiseSpec = null;
-        }
-        return layout;
-      },
-      (error) => {
-        if (this.standbyPromise === trackedPromise) {
-          this.standbyPromise = null;
-          this.standbyPromiseSpec = null;
-        }
-        throw error;
-      }
-    );
+    const trackedPromise = promise.finally(() => {
+      if (this.standbyPromise !== trackedPromise) return;
+      this.standbyPromise = null;
+      this.standbyPromiseSpec = null;
+    });
     this.standbyPromise = trackedPromise;
     this.standbyPromiseSpec = {
       seed,
