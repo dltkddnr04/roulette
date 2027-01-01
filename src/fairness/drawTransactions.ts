@@ -1,4 +1,5 @@
 import {
+  FAIRNESS_MAX_REASON_LENGTH,
   FAIRNESS_SIMULATION_RULESET_VERSION,
   type FairnessDrawCancelledEvent,
   type FairnessDrawPreparedEvent,
@@ -22,6 +23,11 @@ import type { FairnessDrawOwnership } from './ownership';
 import { type DurableFairnessReservation, getReservationIdentity } from './reservations';
 import type { SearchCandidate } from './searchCache';
 import { settleClaim, strictPolicyStillCurrent } from './settlement';
+
+function historyReason(value: string): string {
+  const reason = value.slice(0, FAIRNESS_MAX_REASON_LENGTH);
+  return reason.trim() ? reason : DEFAULT_RECENT_ERROR;
+}
 
 type Finish = {
   drawId: string;
@@ -123,6 +129,8 @@ export class DrawTransactions {
         const persisted = this.session.reservations.selectForWrite(records, context, this.session.history, result.seed);
         this.assertFresh(context);
         if (persisted) return persisted;
+        if (this.session.history.draw(reservation.drawId) || records.some((row) => row.drawId === reservation.drawId))
+          throw new Error('Fairness draw ID already exists');
         await reserve.call(this.session.store, reservation);
       } catch (error) {
         if (!isCancellationError(error)) this.session.markUnavailable(error);
@@ -163,8 +171,10 @@ export class DrawTransactions {
         drawId,
         reason: 'Fairness draw was cancelled before start',
       };
+      const events = this.session.reservations.claimed.has(drawId) ? [terminal] : [prepared, terminal];
+      this.session.history.assertNewEvents(events);
       const revision = await settleClaim(this.session.store, getReservationIdentity(reservation), prepared, terminal);
-      this.session.persisted(this.session.history.prepared(drawId) ? [terminal] : [prepared, terminal], revision);
+      this.session.persisted(events, revision);
       this.session.diagnostic('reservation.cancelled-before-start', {
         generation: context.generation,
         key: context.key,
@@ -351,7 +361,7 @@ export class DrawTransactions {
       await this.finalizeDraw(drawId, () => ({
         ...createBaseEvent('drawCancelled', this.session.now, this.session.createId),
         drawId,
-        reason,
+        reason: historyReason(reason),
       }));
     });
   }
@@ -365,6 +375,7 @@ export class DrawTransactions {
     this.session.diagnostic('draw.finalize.start', details);
     try {
       const event = terminal();
+      this.session.history.assertNewEvents([event]);
       const revision = await settleClaim(this.session.store, claim.identity, claim.event, event);
       this.session.persisted([event], revision);
       committed = true;
@@ -409,50 +420,30 @@ export class DrawTransactions {
     }
   }
 
+  // A failed search has no claim. Record it only if its policy and roster
+  // are still current under the lock. In particular, a peer may have cleared
+  // or replaced the profile while the simulation was running.
   async recordFailure(
-    drawId: string,
-    reason: string,
-    preparedEvent: FairnessDrawPreparedEvent | null = null
+    context: FairnessSearchContext,
+    token: number,
+    prepared: FairnessDrawPreparedEvent,
+    reason: string
   ): Promise<void> {
     if (!this.session.available) return;
-    await this.session.run(async () => {
-      if (this.session.reservations.claimed.has(drawId)) {
-        await this.finalizeDraw(drawId, () => ({
-          ...createBaseEvent('drawFailed', this.session.now, this.session.createId),
-          drawId,
-          reason,
-        }));
-        return;
-      }
-      await this.recordStandaloneFailedDraw(drawId, reason, preparedEvent);
-    });
-  }
-
-  /**
-   * Failure reporting without an in-memory reservation must still re-check
-   * the current durable projection under the origin lock. A peer may have
-   * finalized the draw since this document last observed it as prepared.
-   */
-  private async recordStandaloneFailedDraw(
-    drawId: string,
-    reason: string,
-    preparedEvent: FairnessDrawPreparedEvent | null
-  ): Promise<void> {
-    const ownership = await this.session.acquire('draw-failure', { drawId });
-    if (!ownership) throw new FairnessStateBusyError();
-    try {
-      await this.session.refreshHistory();
-      const draw = this.session.history.draw(drawId);
-      if (draw && draw.status !== 'prepared') return;
-      if (!draw && !preparedEvent) return;
+    await this.session.mutate('draw-failure', async () => {
+      this.assertFresh(context, token);
+      const { drawId } = prepared;
+      const history = this.session.history;
+      const draw = history.draw(drawId);
+      // A matching string alone cannot give this failure ownership of
+      // another draw. Only the same local append may need just a terminal.
+      if (draw && (draw.status !== 'prepared' || !history.events.includes(prepared))) return;
       const failed: FairnessReservationTerminalEvent = {
         ...createBaseEvent('drawFailed', this.session.now, this.session.createId),
         drawId,
-        reason,
+        reason: historyReason(reason),
       };
-      await this.session.appendAll(!draw && preparedEvent ? [preparedEvent, failed] : [failed]);
-    } finally {
-      await this.session.release(ownership, 'failure', { drawId });
-    }
+      await this.session.appendAll(draw ? [failed] : [prepared, failed]);
+    });
   }
 }

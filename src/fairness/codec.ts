@@ -4,6 +4,7 @@ import {
   FAIRNESS_DATA_VERSION,
   FAIRNESS_MAX_INPUT_LENGTH,
   FAIRNESS_MAX_NAME_LENGTH,
+  FAIRNESS_MAX_REASON_LENGTH,
   type FairnessDrawConfirmedEvent,
   type FairnessDrawEntrySnapshot,
   type FairnessDrawPreparedEvent,
@@ -353,11 +354,13 @@ export function validateFairnessEvent(value: unknown): FairnessEvent {
       return decodeConfirmation(value, base);
     case 'drawFailed':
     case 'drawCancelled':
-      if (!isSafeString(value.drawId, 256) || !isSafeString(value.reason, 2048)) invalid('draw failure is invalid');
+      if (!isSafeString(value.drawId, 256) || !isSafeString(value.reason, FAIRNESS_MAX_REASON_LENGTH))
+        invalid('draw failure is invalid');
       return { ...base, type: value.type, drawId: value.drawId, reason: value.reason };
     case 'drawVoided':
       if (!isSafeString(value.drawId, 256)) invalid('draw void is invalid');
-      if (value.reason !== undefined && !isSafeString(value.reason, 2048)) invalid('draw void reason is invalid');
+      if (value.reason !== undefined && !isSafeString(value.reason, FAIRNESS_MAX_REASON_LENGTH))
+        invalid('draw void reason is invalid');
       return {
         ...base,
         type: value.type,

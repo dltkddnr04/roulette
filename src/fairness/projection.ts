@@ -399,6 +399,10 @@ export class IndexedFairnessProjection {
   draw(id: string): FairnessProjectedDraw | undefined {
     return this.index.draws.get(id);
   }
+
+  hasEpoch(id: string): boolean {
+    return this.index.epochs.has(id);
+  }
 }
 
 export function projectFairnessEvents(

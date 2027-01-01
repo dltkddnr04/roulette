@@ -4,6 +4,7 @@ export const FAIRNESS_DATA_VERSION = 2 as const;
 export const LEGACY_FAIRNESS_DATA_VERSION = 1 as const;
 export const FAIRNESS_MAX_NAME_LENGTH = 512;
 export const FAIRNESS_MAX_INPUT_LENGTH = 1024;
+export const FAIRNESS_MAX_REASON_LENGTH = 2048;
 /**
  * Increment when deterministic production simulation semantics relevant to
  * Fairness candidate verification change.

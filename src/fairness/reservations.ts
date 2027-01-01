@@ -68,8 +68,7 @@ function decodeReservation(reservation: FairnessReservationRecord): DurableFairn
 function canRecover(record: DurableFairnessReservation, journal: FairnessJournal): boolean {
   const prepared = journal.prepared(record.drawId);
   if (prepared) return prepared.seed === record.seed;
-  const { epochs } = journal.projection;
-  if (!epochs.some((epoch) => epoch.id === record.draft.epochId)) return false;
+  if (!journal.hasEpoch(record.draft.epochId)) return false;
   return record.draft.members.every((member) => journal.participant(member.participantId) !== undefined);
 }
 

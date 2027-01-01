@@ -60,6 +60,9 @@ export class FairnessJournal {
   get identityVersion(): number {
     return this.identities;
   }
+  hasEpoch(id: string): boolean {
+    return this.view.hasEpoch(id);
+  }
   participant(id: string) {
     return this.view.participant(id);
   }
@@ -155,6 +158,7 @@ export class FairnessJournal {
 
   /** Provisional entries are already counted when their terminal transaction commits. */
   claim(event: FairnessDrawPreparedEvent): void {
+    this.assertNewEvents([event]);
     this.apply([event], 0);
   }
 
@@ -192,14 +196,31 @@ export class FairnessJournal {
     this.revision++;
   }
 
+  // Event rows use an auto-increment key. A duplicate domain ID would be
+  // accepted by IndexedDB but rejected by the next reload. Check only the
+  // new IDs against the live indexes, including provisional preparations.
+  assertNewEvents(events: readonly FairnessEvent[]): void {
+    const pending = events.length > 1 ? new Set<string>() : null;
+    let epochs: Set<string> | undefined;
+    let draws: Set<string> | undefined;
+    for (const event of events) {
+      if (this.eventIds.has(event.eventId) || pending?.has(event.eventId))
+        throw new Error('Fairness event ID already exists');
+      pending?.add(event.eventId);
+      if (event.type === 'drawPrepared') {
+        if (this.draw(event.drawId) || draws?.has(event.drawId)) throw new Error('Fairness draw ID already exists');
+        if (pending) (draws ??= new Set()).add(event.drawId);
+      } else if (event.type === 'epochStarted') {
+        if (this.hasEpoch(event.epochId) || epochs?.has(event.epochId))
+          throw new Error('Fairness epoch ID already exists');
+        if (pending) (epochs ??= new Set()).add(event.epochId);
+      }
+    }
+  }
+
   async append(store: FairnessEventStore, profile: string, events: readonly FairnessEvent[]): Promise<void> {
     if (!events.length) return;
-    const pending = new Set<string>();
-    for (const event of events) {
-      if (this.eventIds.has(event.eventId) || pending.has(event.eventId))
-        throw new Error('Fairness event ID already exists');
-      pending.add(event.eventId);
-    }
+    this.assertNewEvents(events);
     if (events.length > 1 && store.appendMany) {
       await store.appendMany(events, profile);
       this.apply(events, 1);

@@ -521,11 +521,6 @@ export class FairnessCoordinator {
     const context = await this.createSearchContext(request, token);
     const { syncedInputs, totalCount } = context;
     let seed = getRequestedRoundSeed(request);
-    let drawId: string | null = null;
-    const getDrawId = (): string => {
-      if (drawId === null) drawId = this.createId('draw');
-      return drawId;
-    };
     let preparedEvent: FairnessDrawPreparedEvent | null = null;
 
     try {
@@ -542,7 +537,7 @@ export class FairnessCoordinator {
       seed = candidate.seed;
       const reservation = await this.draws.reserve(context, candidate);
       if (reservation) return this.draws.claim({ context, reservation }, token, includeEvent);
-      const event = this.draws.materialize(getDrawId(), candidate.draft);
+      const event = this.draws.materialize(this.createId('draw'), candidate.draft);
       preparedEvent = event;
       await this.draws.appendStrict(context, token, event, candidate.winnerMarbleIds[context.request.winnerRange.end]);
       return preparedResult(
@@ -557,15 +552,19 @@ export class FairnessCoordinator {
       );
     } catch (error) {
       if (error instanceof FairnessCancelledError) throw error;
-      if (!preparedEvent) {
-        try {
-          preparedEvent = this.createPreparedEvent(request, seed, syncedInputs, totalCount, getDrawId(), true);
-        } catch {
-          // A storage or cancellation failure should not mask the original
-          // search error or prevent the legacy race path from continuing.
-        }
+      try {
+        preparedEvent ??= this.createPreparedEvent(
+          request,
+          seed,
+          syncedInputs,
+          totalCount,
+          this.createId('draw'),
+          true
+        );
+        await this.draws.recordFailure(context, token, preparedEvent, getErrorMessage(error));
+      } catch {
+        // Failure reporting must not mask the original search error.
       }
-      await this.draws.recordFailure(getDrawId(), getErrorMessage(error), preparedEvent).catch(() => undefined);
       throw error;
     }
   }

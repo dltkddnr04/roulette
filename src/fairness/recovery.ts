@@ -53,6 +53,7 @@ export async function recoverInterruptedDraws(
     });
     const events = prepared ? [prepared, terminal] : [terminal];
     if (store.recoverClaimedReservation) {
+      journal.assertNewEvents(events);
       await store.recoverClaimedReservation(reservationId, prepared, terminal, identity);
       journal.persisted(events);
     } else {
