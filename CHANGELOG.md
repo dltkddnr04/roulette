@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Separated cumulative fairness policy, simulation, reservation ownership, history and recovery. Kept v1/v2 exports readable and the existing IndexedDB schema.
+- Fixed the eligibility shortcut when inactive entries still have marbles. Preserved recorded replays, including legacy contact handling.
+- Preserved completed results across immediate resets and overlapping tabs. Prevented stale starts, duplicate terminal events and orphaned worker jobs.
+- Reduced browser history reads, repeated roster work and retained Box2D wrappers. Kept the fixed 10 ms physics tick and the physical shuffle order.
+- Separated room protocol decoders, state migration, roster rules, connections and SQLite writes. Improved guest catch-up, host handover and broadcast reconnection.
+- Added automated Node, workerd, Chromium and WebKit checks and before/after comparison tools. See the [refactoring report](docs/refactoring.md).
+
+## Earlier changes
+
 - 2026-09-13:
     - Added cumulative and grouped fairness support.
     - Added a public deterministic simulation API.

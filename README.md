@@ -20,7 +20,7 @@
 
 그래서 반대로 생각했습니다. **완전히 무작위인 추첨이 항상 공평한 결과를 만드는 것은 아니라면, 차라리 모두가 공평하게 한 번씩 걸리도록 조작하자.** 특정 사람을 피하게 만드는 조작이 아니라, 이전 추첨 결과를 기억하고 장기적인 쏠림을 줄이는 방향으로 추첨에 개입하는 것입니다.
 
-그 생각에서 **누적 공정성(Cumulative Fairness)** 기능이 시작됐습니다.
+그 생각에서 **누적 공정성(Cumulative Fairness)** 기능이 시작됐습니다. [누적 균등 추첨의 기준과 복구](docs/fairness.md)에서 팀 평균, 복귀자 점수, 시드 탐색과 다른 탭의 경기 처리 방식을 확인할 수 있습니다.
 
 ## 주요 변경점
 
@@ -34,7 +34,7 @@
 - 시뮬레이션에 영향을 주는 난수를 seeded PRNG로 분리하고, 동일한 빌드/런타임에서 같은 시드의 경기를 재현 가능하게 구성
 - `Roulette` / `RoundSession` / `RaceSimulation`으로 라운드 상태와 시뮬레이션 책임을 분리
 - 로컬 이미지 기반 **Branding & Sponsors** 기능
-- 선택형 누적 공정성과 기록/리플레이 제어 플레인 (`A`, `B+C`, `D`처럼 `+`로 대상을 하나의 추첨 항목으로 묶을 수 있음)
+- 선택형 누적 공정성, 추첨 기록 관리와 리플레이 (`A`, `B+C`, `D`처럼 `+`로 대상을 하나의 추첨 항목으로 묶을 수 있음)
 - Cloudflare Workers Static Assets 기반 자체 호스팅
 - 입력, 녹화, 에셋 로딩 및 여러 렌더링 예외 처리 강화
 - **공유**와 **방송**을 따로 켜거나 두 경로의 참가자를 한 명단에서 받을 수 있습니다. 경기 중 접수는 다음 경기에 반영하거나 잠시 닫을 수 있습니다.
@@ -85,10 +85,15 @@ pnpm exec wrangler dev --local
 
 ### 검증
 
-[프로젝트 검토 보고서](docs/project-review.md)에서 초기 최적화의 측정 조건과 결과를, [업스트림 반영 기록](docs/upstream.md)에서 이후 반영한 변경과 리플레이 호환성 검사를 확인할 수 있습니다.
+[전체 리팩터링 보고서](docs/refactoring.md)에 기준 커밋, 변경 전후 수치, 저장 호환성과 재현 절차를 정리했습니다. 이전 작업은 [초기 검토 보고서](docs/project-review.md)와 [업스트림 반영 기록](docs/upstream.md)에서 확인할 수 있습니다.
+
+[CI](.github/workflows/ci.yml)는 PR과 `main` 푸시에서 Node 22.19.0과 26으로 기본 검사와 로컬 Worker 검사를 실행합니다. Node 26에서는 복잡도 상한, Chromium·WebKit 경기, 브라우저 이력 읽기 크기와 배포용 Worker 파일도 검사합니다. CI에는 운영 계정이나 외부 플랫폼 키가 필요 없습니다.
 
 - `pnpm run check`는 파일을 수정하지 않고 Biome 검사, TypeScript 타입 검사, Node 테스트를 차례로 실행합니다. 자동 수정은 `pnpm run lint:fix`로 분리했습니다.
 - `pnpm run test:worker`로 로컬 Cloudflare 런타임에서 공유방 진행자 인증, OAuth 갱신·권한 철회, 플랫폼 구독과 진행자 변경 시 연결 해제를 검사합니다. 모의 플랫폼을 사용하므로 계정이나 실제 결제가 필요 없습니다.
+- `pnpm run complexity --max 30`은 `src`의 함수별 분기 복잡도를 검사합니다. `pnpm run benchmark:fairness`는 균등 계산, 예약과 이력을 측정하고 `pnpm run benchmark:room`은 공유방의 SQLite 호출, 전송량과 처리 시간을 측정합니다.
+- `pnpm run build` 후 `pnpm run benchmark:history --max-rows 128`과 `pnpm run benchmark:headless --advances 30000 --check-reference`로 브라우저의 프로필 전환과 고정 시드의 실제 골인 결과를 검증합니다. `--profile mobile`을 붙이면 모바일 크기의 WebKit에서도 실행합니다.
+- `pnpm run benchmark:search`는 네이티브 워커와 직렬 실행에서 실제 경기를 돌려 앞의 일곱 후보를 탈락시키고 여덟 번째 시드로 예약하는지 검사합니다. `--profile mobile`로 WebKit에서도 확인할 수 있습니다.
 - `pnpm run benchmark`는 고정 시드로 Box2D를 400단계 실행하고 1,000명 명단을 다시 동기화합니다. 예열 후 5회 중앙값을 출력합니다. 명단 실험은 `fake-indexeddb`를 사용하며 실제 브라우저 저장 속도와 다를 수 있습니다.
 - `pnpm run build` 후 `pnpm run benchmark:browser`로 대기 화면과 경기 중 처리 시간을 측정합니다. [렌더링 성능 보고서](docs/performance.md)에 화면별 비교 결과와 원본 빌드의 픽셀을 대조하는 방법이 있습니다.
 - `pnpm run benchmark:refresh`는 120Hz 부하를 재현합니다. 고주사율 모니터에서는 `pnpm run benchmark:refresh --headed`로 브라우저의 프레임 간격을 확인할 수 있습니다. Chromium의 합성 횟수도 보려면 `--trace`를 붙입니다. [고주사율 측정 방법과 결과](docs/high-refresh.md)에 지표와 제약을 정리했습니다.
@@ -109,7 +114,8 @@ HTML이나 웹 매니페스트가 업로드 목록에서 빠진 해시 파일을
 
 ```sh
 pnpm run build
-pnpm exec wrangler deploy --dry-run
+pnpm run check:bundle
+ROOM_WORKER_BUNDLE=.wrangler/ci-bundle/cloudflare.js pnpm run test:worker
 ```
 
 `pnpm run deploy`는 새로 빌드한 뒤 Cloudflare에 실제 배포합니다. `RoomDurableObject`의 SQLite 마이그레이션은 `wrangler.jsonc`에서 함께 관리합니다.
