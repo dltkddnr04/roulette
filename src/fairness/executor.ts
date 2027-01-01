@@ -4,12 +4,13 @@ import { DEFAULT_HEADLESS_STEP_LIMIT, simulateHeadlessRace } from '../headlessSi
 import type { Seed } from '../utils/random';
 import type { FairnessSearchContext } from './context';
 import type {
+  DiagnosticSink,
   FairnessCoordinatorOptions,
   FairnessHeadlessRunner,
   FairnessHeadlessRunnerOptions,
   FairnessHeadlessSearchRequest,
 } from './contracts';
-import { findEligibleSeed, type SearchDiagnostic } from './orderedSearch';
+import { findEligibleSeed } from './orderedSearch';
 
 export async function runHeadlessRace(
   request: FairnessHeadlessSearchRequest,
@@ -30,7 +31,7 @@ export class SearchExecutor {
   private owned: Promise<FairnessWorkerPoolLike | null> | null = null;
   constructor(
     options: FairnessCoordinatorOptions,
-    private readonly diagnostic: SearchDiagnostic
+    private readonly diagnostic: DiagnosticSink
   ) {
     this.stepLimit = options.headlessStepLimit ?? DEFAULT_HEADLESS_STEP_LIMIT;
     this.injected = options.workerPool;

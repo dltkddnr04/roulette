@@ -1,11 +1,15 @@
 import type { Seed } from '../utils/random';
 import { type FairnessSearchContext, sameSearchRequest } from './context';
-import type { FairnessCoordinatorOptions, FairnessPrecomputedPlan, FairnessStartRequest } from './contracts';
+import type {
+  DiagnosticSink,
+  FairnessCoordinatorOptions,
+  FairnessPrecomputedPlan,
+  FairnessStartRequest,
+} from './contracts';
 import type { PreparedDrawDraft } from './draw';
 import type { SearchResult } from './eligibility';
 import { FairnessCancelledError, isCancellationError } from './errors';
 import { SearchExecutor } from './executor';
-import type { SearchDiagnostic } from './orderedSearch';
 
 export type SearchCandidate = SearchResult & { draft: PreparedDrawDraft };
 type SearchWork = { controller: AbortController; promise: Promise<SearchCandidate> };
@@ -30,7 +34,7 @@ export class SearchCache {
 
   constructor(
     options: FairnessCoordinatorOptions,
-    private readonly diagnostic: SearchDiagnostic
+    private readonly diagnostic: DiagnosticSink
   ) {
     this.executor = new SearchExecutor(options, diagnostic);
   }

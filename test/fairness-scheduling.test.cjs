@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
+const { installOriginLock } = require('./fairness-lock.cjs');
 const { loadTypeScriptModule: load } = require('./load-typescript.cjs');
 const { stages } = load('src/data/maps.ts');
 const { FairnessCoordinator, mapMarbleIdsToEntries } = load('src/fairnessCoordinator.ts');
@@ -267,13 +268,12 @@ async function contendedInputs(t) {
   const { coordinator, store } = await setup({}, 'none');
   t.after(() => coordinator.dispose());
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const original = coordinator.acquireFairnessDrawOwnership.bind(coordinator);
   let busy = true;
   let attempts = 0;
-  coordinator.acquireFairnessDrawOwnership = async (...args) => {
+  installOriginLock(t, () => {
     attempts++;
-    return busy ? null : original(...args);
-  };
+    return busy;
+  });
   return {
     coordinator,
     store,

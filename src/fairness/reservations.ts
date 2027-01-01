@@ -7,9 +7,9 @@ import {
 } from '../fairness';
 import type { Seed } from '../utils/random';
 import { type FairnessSearchContext, matchesSearchKey } from './context';
+import type { DiagnosticSink } from './contracts';
 import type { PreparedDrawDraft } from './draw';
 import type { FairnessJournal } from './journal';
-import type { SearchDiagnostic } from './orderedSearch';
 import type { FairnessDrawOwnership } from './ownership';
 import { reservationMatchesDraw } from './reservationValidation';
 import { profileMatches, sameReservationIdentity } from './storage/records';
@@ -146,7 +146,7 @@ export class ReservationCatalog {
   constructor(
     private readonly store: FairnessEventStore,
     private readonly publish: () => void,
-    private readonly diagnostic: SearchDiagnostic
+    private readonly diagnostic: DiagnosticSink
   ) {}
 
   get revision(): number {

@@ -1,8 +1,8 @@
+import type { DiagnosticSink } from './contracts';
 import { FairnessCancelledError } from './errors';
 import { createBaseEvent } from './events';
 import type { FairnessJournal } from './journal';
 import type { FairnessDrawCancelledEvent, FairnessDrawPreparedEvent } from './model';
-import type { SearchDiagnostic } from './orderedSearch';
 import type { FairnessDrawOwnership } from './ownership';
 import { type DurableFairnessReservation, getReservationIdentity } from './reservations';
 import type { FairnessEventStore } from './storage/types';
@@ -19,7 +19,7 @@ export async function recoverInterruptedDraws(
   profile: string,
   now: () => number,
   createId: (prefix: string) => string,
-  diagnostic: SearchDiagnostic
+  diagnostic: DiagnosticSink
 ): Promise<boolean> {
   let changed = false;
   for (const reservation of reservations) {

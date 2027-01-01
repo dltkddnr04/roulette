@@ -58,6 +58,8 @@ export type FairnessConfirmationResult = Readonly<{
   reason?: string;
 }>;
 
+export type DiagnosticSink = (phase: string, details: Record<string, unknown>) => void;
+
 export type FairnessDiagnostic = Readonly<{
   phase: string;
   at: number;

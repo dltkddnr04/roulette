@@ -3,13 +3,12 @@ import type { HeadlessSimulationRequest } from '../headlessSimulation';
 import { getMarbleSpawnLayout } from '../utils/marbleSpawn';
 import type { Seed } from '../utils/random';
 import type { FairnessSearchContext } from './context';
-import type { FairnessHeadlessRunner } from './contracts';
+import type { DiagnosticSink, FairnessHeadlessRunner } from './contracts';
 import { createEligibilityCheck, type SearchResult } from './eligibility';
 import { FairnessCancelledError, isCancellationError, isWorkerPoolUnavailableError } from './errors';
 
 type Attempt = { index: number; seed: Seed; outcome?: Outcome };
 type Outcome = { ids: readonly number[] } | { error: unknown };
-export type SearchDiagnostic = (phase: string, details: Record<string, unknown>) => void;
 type Execution = {
   signal: AbortSignal;
   nextSeed: () => Seed;
@@ -17,7 +16,7 @@ type Execution = {
   serial: FairnessHeadlessRunner;
   pool: FairnessWorkerPoolLike | null;
   disablePool: () => void;
-  diagnostic: SearchDiagnostic;
+  diagnostic: DiagnosticSink;
 };
 
 function setupFor(context: FairnessSearchContext): Omit<HeadlessSimulationRequest, 'seed'> {
@@ -60,7 +59,7 @@ class WorkerWindow {
     private readonly pool: FairnessWorkerPoolLike,
     private readonly setup: Omit<HeadlessSimulationRequest, 'seed'>,
     private readonly execution: Execution,
-    private readonly report: SearchDiagnostic
+    private readonly report: DiagnosticSink
   ) {
     this.limit = Number.isSafeInteger(pool.concurrency) && pool.concurrency > 0 ? pool.concurrency : 1;
     execution.signal.addEventListener('abort', this.close, { once: true });
@@ -183,7 +182,7 @@ export async function findEligibleSeed(context: FairnessSearchContext, execution
   const pending: Attempt[] = [];
   let lastError: unknown;
   let fallback = false;
-  const report: SearchDiagnostic = (phase, details) =>
+  const report: DiagnosticSink = (phase, details) =>
     execution.diagnostic(phase, { generation, key, ...details, ...(fallback ? { fallback } : {}) });
   const issue = (index: number): Attempt => {
     const seed = execution.nextSeed();

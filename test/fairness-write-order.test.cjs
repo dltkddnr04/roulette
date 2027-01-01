@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { installOriginLock } = require('./fairness-lock.cjs');
 const { loadTypeScriptModule: load } = require('./load-typescript.cjs');
 const { FairnessCoordinator } = load('src/fairnessCoordinator.ts');
 const { InMemoryFairnessStore } = load('src/fairnessStore.ts');
@@ -21,35 +22,6 @@ async function fixture(t, options = {}) {
   owner.setCurrentParticipantInputs(request.participantInputs);
   await owner.setEnabled(true);
   return { owner, store };
-}
-
-function installOriginLock(t) {
-  let held = false;
-  let conflicts = 0;
-  const locks = {
-    async request(_name, options, callback) {
-      assert.equal(options.ifAvailable, true);
-      if (held) {
-        conflicts++;
-        return callback(null);
-      }
-      held = true;
-      try {
-        return await callback({});
-      } finally {
-        held = false;
-      }
-    },
-  };
-  for (const [key, value] of Object.entries({ window: new EventTarget(), navigator: { locks } })) {
-    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
-    Object.defineProperty(globalThis, key, { value, configurable: true });
-    t.after(() => {
-      if (previous) Object.defineProperty(globalThis, key, previous);
-      else delete globalThis[key];
-    });
-  }
-  return () => ({ held, conflicts });
 }
 
 for (const terminal of ['confirm', 'cancel']) {
