@@ -12,6 +12,7 @@ import { applyRosterCommand, needsEntryBoundary, type RosterCommand, type Roster
 import { advanceScheduledRound, applyRoundCommand, type RoundChange, type RoundCommand } from './room/server/rounds';
 import type { PersistedRoomState, PersistedSyncRequest } from './room/server/stateCodec';
 import { type RoomSqlStorage, RoomStorage } from './room/server/storage';
+import { checkSyncSample, enqueueSync } from './room/server/sync';
 import { AVATAR_PAGE_SIZE, type RoomAvatar } from './roomAvatar';
 import {
   entriesPaused,
@@ -36,9 +37,6 @@ import {
 } from './sharedRoomProtocol';
 
 const HOST_DISCONNECT_GRACE_MS = 2500;
-const SYNC_REQUEST_TIMEOUT_MS = 10_000;
-const SYNC_SAMPLE_MAX_AGE_MS = 5_000;
-const SYNC_SAMPLE_MAX_FUTURE_MS = 2_000;
 const MAX_INTERNAL_CREATE_BODY_BYTES = 16 * 1024;
 const BASE64URL_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
@@ -514,33 +512,12 @@ export class RoomDurableObject {
       return;
     }
 
-    const existing = state.pendingSyncRequests.find(
-      (pending) => pending.participantId === attachment.participantId && pending.roundId === message.roundId
-    );
-    if (existing) {
-      if (existing.requestId !== message.requestId) {
-        this.sendCatchupFailed(socket, message.requestId, message.roundId, 'timeout');
-      }
+    const decision = enqueueSync(state.pendingSyncRequests, attachment.participantId, message, now);
+    if (decision === 'duplicate') return;
+    if (decision !== 'accepted') {
+      this.sendCatchupFailed(socket, message.requestId, message.roundId, decision);
       return;
     }
-    // Host responses carry only the request ID. Never save two owners for
-    // one key: the persisted codec rightly rejects that ambiguous state.
-    if (state.pendingSyncRequests.some((pending) => pending.requestId === message.requestId)) {
-      this.sendCatchupFailed(socket, message.requestId, message.roundId, 'timeout');
-      return;
-    }
-    if (state.pendingSyncRequests.length >= SHARED_ROOM_MAX_PARTICIPANTS) {
-      this.sendCatchupFailed(socket, message.requestId, message.roundId, 'host_unavailable');
-      return;
-    }
-
-    state.pendingSyncRequests.push({
-      requestId: message.requestId,
-      participantId: attachment.participantId,
-      roundId: message.roundId,
-      createdAt: now,
-      expiresAt: now + SYNC_REQUEST_TIMEOUT_MS,
-    });
     this.writeState(state);
     await this.alarms.schedule(state);
     this.peers.send(hostSocket, {
@@ -573,65 +550,19 @@ export class RoomDurableObject {
       return;
     }
 
-    if (now >= pending.expiresAt) {
-      state.pendingSyncRequests.splice(pendingIndex, 1);
-      this.writeState(state);
-      await this.alarms.schedule(state);
-      this.failSyncRequest(pending, 'timeout');
-      return;
-    }
-    if (state.status !== 'open') {
-      state.pendingSyncRequests.splice(pendingIndex, 1);
-      this.writeState(state);
-      await this.alarms.schedule(state);
-      this.failSyncRequest(pending, 'room_closed');
-      return;
-    }
-
-    const round = state.scheduledRound;
-    if (
-      !round ||
-      round.roundId !== pending.roundId ||
-      round.roundId !== message.roundId ||
-      round.status !== 'running'
-    ) {
-      state.pendingSyncRequests.splice(pendingIndex, 1);
-      this.writeState(state);
-      await this.alarms.schedule(state);
-      this.failSyncRequest(pending, 'round_not_running');
-      return;
-    }
-    if (
-      message.sampledAt < pending.createdAt - SYNC_SAMPLE_MAX_FUTURE_MS ||
-      message.sampledAt > now + SYNC_SAMPLE_MAX_FUTURE_MS ||
-      now - message.sampledAt > SYNC_SAMPLE_MAX_AGE_MS
-    ) {
-      state.pendingSyncRequests.splice(pendingIndex, 1);
-      this.writeState(state);
-      await this.alarms.schedule(state);
-      this.failSyncRequest(pending, 'invalid_sample');
-      return;
-    }
-
-    const participantExists = state.participants.some(
-      (participant) => participant.participantId === pending.participantId
-    );
-    if (!participantExists) {
-      state.pendingSyncRequests.splice(pendingIndex, 1);
-      this.writeState(state);
-      await this.alarms.schedule(state);
-      return;
-    }
-    const guestSocket = this.peers.findGuestSocket(pending.participantId);
-    if (!guestSocket) return;
+    const outcome = checkSyncSample(state, pending, message, now);
+    const guestSocket = outcome.type === 'deliver' ? this.peers.findGuestSocket(pending.participantId) : undefined;
+    if (outcome.type === 'deliver' && !guestSocket) return;
 
     state.pendingSyncRequests.splice(pendingIndex, 1);
     this.writeState(state);
     await this.alarms.schedule(state);
+    if (outcome.type === 'failed') return this.failSyncRequest(pending, outcome.reason);
+    if (outcome.type !== 'deliver' || !guestSocket) return;
     this.peers.send(guestSocket, {
       type: 'round.catchup',
       requestId: pending.requestId,
-      round: cloneRound(round),
+      round: cloneRound(outcome.round),
       physicsTick: message.physicsTick,
       sampledAt: message.sampledAt,
       playback: { ...message.playback },
@@ -1173,23 +1104,32 @@ export class RoomDurableObject {
       return;
     }
 
-    const now = Date.now();
-    this.disposeStreams();
     this.storage.clearAvatars();
-    state.status = 'closed';
+    this.closeRoomState(state, 'closed');
+    await this.alarms.schedule(state);
+    this.notifyClosed(state, 'host_closed');
+  }
+
+  private closeRoomState(state: PersistedRoomState, status: 'closed' | 'expired'): void {
+    this.disposeStreams();
+    state.status = status;
     state.preparation = undefined;
     state.joinsOpen = false;
-    if (state.scheduledRound?.status === 'scheduled' || state.scheduledRound?.status === 'running') {
-      state.scheduledRound.status = 'cancelled';
-    }
+    const round = state.scheduledRound;
+    if (round?.status === 'scheduled' || round?.status === 'running') round.status = 'cancelled';
     this.failPendingSyncRequests(state, () => true, 'room_closed');
-    state.revision += 1;
-    state.updatedAt = now;
+    state.revision++;
+    state.updatedAt = Date.now();
     state.hostDisconnectCheckAt = undefined;
     this.writeState(state);
-    await this.alarms.schedule(state);
-    this.peers.broadcast({ type: 'room.closed', reason: 'host_closed', snapshot: roomSnapshot(state) });
-    for (const connectedSocket of this.peers.liveSockets()) this.peers.safeClose(connectedSocket, 4002, 'room closed');
+  }
+
+  private notifyClosed(state: PersistedRoomState, reason: 'host_closed' | 'expired'): void {
+    this.peers.broadcast({ type: 'room.closed', reason, snapshot: roomSnapshot(state) });
+    for (const socket of this.peers.liveSockets()) {
+      this.peers.setAttachment(socket, { role: 'unknown', authenticated: false });
+      this.peers.safeClose(socket, 4002, reason === 'expired' ? 'room expired' : 'room closed');
+    }
   }
 
   private async handleLeave(socket: RoomWebSocket, attachment: SocketAttachment): Promise<void> {
@@ -1229,28 +1169,14 @@ export class RoomDurableObject {
   }
 
   private async expireRoom(state: PersistedRoomState): Promise<void> {
-    if (state.status === 'expired') return;
-    this.disposeStreams();
-    state.status = 'expired';
-    state.preparation = undefined;
-    state.joinsOpen = false;
-    if (state.scheduledRound?.status === 'scheduled' || state.scheduledRound?.status === 'running') {
-      state.scheduledRound.status = 'cancelled';
+    if (state.status !== 'expired') {
+      this.closeRoomState(state, 'expired');
+      this.notifyClosed(state, 'expired');
     }
-    this.failPendingSyncRequests(state, () => true, 'room_closed');
-    state.revision += 1;
-    state.updatedAt = Date.now();
-    state.hostDisconnectCheckAt = undefined;
-    this.writeState(state);
-    this.peers.broadcast({ type: 'room.closed', reason: 'expired', snapshot: roomSnapshot(state) });
-    for (const connectedSocket of this.peers.liveSockets()) this.peers.safeClose(connectedSocket, 4002, 'room expired');
-
-    try {
-      this.storage.delete();
-      await this.alarms.clear();
-    } catch {
-      this.writeState(state);
-    }
+    // A failed alarm deletion must not write an expired snapshot back over
+    // a new room created while the deletion was pending. A retry is safe.
+    this.storage.delete();
+    await this.alarms.clear();
   }
 
   private failPendingSyncRequests(

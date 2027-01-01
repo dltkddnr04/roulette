@@ -148,3 +148,31 @@ test('public room projections always round-trip without private fields or writab
   assert.equal(draft.participants[1].displayName, 'A');
   assert.equal(delta.members[0].displayName, 'A');
 });
+
+test('sync samples respect the original owner, round, finite deadline and clock skew boundaries', () => {
+  const { enqueueSync, checkSyncSample } = load('src/room/server/sync.ts');
+  const state = room();
+  const { round } = applyRoundCommand(state, schedule(), 100, suffix);
+  advanceScheduledRound(state, round.startAt, true);
+  const request = { type: 'guest.sync-request', requestId: 'unique', roundId: round.roundId };
+  const now = round.startAt + 10000;
+  const enqueue = (id, req = request) => enqueueSync(state.pendingSyncRequests, id, req, now);
+  assert.equal(enqueue('guest'), 'accepted');
+  assert.equal(enqueue('guest'), 'duplicate');
+  assert.equal(enqueue('other'), 'timeout');
+  assert.equal(enqueue('guest', { ...request, requestId: 'other' }), 'timeout');
+  assert.equal(state.pendingSyncRequests.length, 1);
+  const [pending] = state.pendingSyncRequests;
+  const sample = (sampledAt, at = now, roundId = round.roundId) =>
+    checkSyncSample(state, pending, { roundId, sampledAt }, at);
+  assert.equal(sample(now + 2000).type, 'deliver');
+  assert.equal(sample(now + 2001).reason, 'invalid_sample');
+  assert.equal(sample(now - 2000).type, 'deliver');
+  assert.equal(sample(now - 2001).reason, 'invalid_sample');
+  assert.equal(sample(now, now + 5000).type, 'deliver');
+  assert.equal(sample(now, now + 5001).reason, 'invalid_sample');
+  assert.equal(sample(now, now, 'old').reason, 'round_not_running');
+  assert.equal(sample(now, pending.expiresAt).reason, 'timeout');
+  state.participants = [];
+  assert.equal(sample(now).type, 'departed');
+});

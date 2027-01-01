@@ -11,7 +11,7 @@ const roomCode = 'ABCDEFGHJK';
 const guestPhoto =
   'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCABgAGADASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAYH/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AkgEu2sAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/9k=';
 
-function makeRoom(env = {}) {
+function makeRoom(env = {}, alarmOverrides = {}) {
   const db = new DatabaseSync(':memory:');
   const sockets = [];
   const state = {
@@ -23,6 +23,7 @@ function makeRoom(env = {}) {
       },
       setAlarm() {},
       deleteAlarm() {},
+      ...alarmOverrides,
     },
     acceptWebSocket(socket) {
       sockets.push(socket);
@@ -1629,4 +1630,39 @@ test('an attachment write failure cannot replace a host or leave an unreachable 
   assert.equal(fixture.state().participants.length, 0);
   await fixture.hello(fixture.socket(), { role: 'guest', displayName: 'Alice' });
   assert.equal(host.messages.at(-1).type, 'roster.update');
+});
+
+test('late alarm cleanup failure never recreates expired data over a replacement room', async () => {
+  const gate = Promise.withResolvers();
+  const called = Promise.withResolvers();
+  const fixture = makeRoom(
+    {},
+    {
+      deleteAlarm() {
+        called.resolve();
+        return gate.promise;
+      },
+    }
+  );
+  await fixture.create();
+  const old = fixture.socket();
+  await fixture.hello(old, { role: 'guest', displayName: 'Old' });
+  fixture.persist({ ...fixture.state(), expiresAt: 1 });
+  const expiring = fixture.room.alarm();
+  await called.promise;
+  assert.equal(old.closed, true);
+  assert.equal(old.attachment.authenticated, false);
+  assert.equal((await fixture.create()).status, 200);
+  const current = fixture.socket();
+  await fixture.hello(current, { role: 'guest', displayName: 'New' });
+  const replacement = fixture.state();
+  assert.deepEqual(
+    replacement.participants.map((m) => m.displayName),
+    ['New']
+  );
+  gate.reject(new Error('alarm cleanup'));
+  await assert.rejects(expiring, /alarm cleanup/);
+  assert.deepEqual(fixture.state(), replacement);
+  await fixture.wake().alarm();
+  assert.deepEqual(fixture.state(), replacement);
 });
