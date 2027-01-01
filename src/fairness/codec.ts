@@ -1,9 +1,10 @@
+import { isReplaySeed, isReplayWinnerRange } from '../replayDescriptor';
 import { MAX_MARBLES } from '../utils/participants';
-import type { Seed } from '../utils/random';
+import { isFiniteNumber, isRecord, isSafeInteger } from '../utils/validation';
+import { isSafeString } from './guards';
 import {
   FAIRNESS_DATA_VERSION,
   FAIRNESS_MAX_INPUT_LENGTH,
-  FAIRNESS_MAX_NAME_LENGTH,
   FAIRNESS_MAX_REASON_LENGTH,
   type FairnessDrawConfirmedEvent,
   type FairnessDrawEntrySnapshot,
@@ -18,26 +19,6 @@ import {
   STRICT_BALANCE_POLICY_VERSION,
 } from './model';
 import { getPolicyDescriptor } from './policy';
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isSafeString(value: unknown, maxLength: number = FAIRNESS_MAX_NAME_LENGTH): value is string {
-  return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength;
-}
-
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function isSafeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value);
-}
-
-function isSeed(value: unknown): value is Seed {
-  return (typeof value === 'string' && value.length <= 512) || (typeof value === 'number' && Number.isFinite(value));
-}
 
 function invalid(message: string): never {
   throw new Error(`Invalid fairness data: ${message}`);
@@ -173,16 +154,14 @@ function decodeDrawFields(value: Record<string, unknown>) {
   if (
     !isSafeString(drawId, 256) ||
     !isSafeString(epochId, 256) ||
-    !isSeed(seed) ||
+    !isReplaySeed(seed) ||
+    (typeof seed === 'string' && seed.length > 512) ||
     !isSafeInteger(mapIndex) ||
     mapIndex < 0 ||
     !isSafeString(mapTitle) ||
     !Array.isArray(rawParticipantInputs) ||
     !isRecord(winnerRange) ||
-    !isSafeInteger(winnerRange.start) ||
-    !isSafeInteger(winnerRange.end) ||
-    winnerRange.start < 0 ||
-    winnerRange.end < winnerRange.start ||
+    !isReplayWinnerRange(winnerRange) ||
     typeof skillsEnabled !== 'boolean' ||
     typeof fairnessEnabledAtDraw !== 'boolean' ||
     !isRecord(policy) ||

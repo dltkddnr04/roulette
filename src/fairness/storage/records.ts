@@ -1,4 +1,7 @@
 import { type FairnessDrawPreparedEvent, type FairnessProfile, validateFairnessEvent } from '../../fairness';
+import { isReplaySeed } from '../../replayDescriptor';
+import { isFiniteNumber, isSafeInteger } from '../../utils/validation';
+import { isMarbleIdList, isSafeString } from '../guards';
 import { DEFAULT_FAIRNESS_PROFILE_ID } from './constants';
 import type { FairnessReservationIdentity, FairnessReservationRecord, FairnessReservationTerminalEvent } from './types';
 
@@ -51,12 +54,6 @@ export function validateReservationEvents(
   return { preparedEvent: prepared, terminalEvent: terminal };
 }
 
-function validMarbles(value: unknown): value is readonly number[] {
-  if (!Array.isArray(value)) return false;
-  for (const id of value) if (!Number.isSafeInteger(id) || id < 0) return false;
-  return true;
-}
-
 function validEntries(value: unknown): value is readonly string[] {
   if (!Array.isArray(value)) return false;
   for (const id of value) if (typeof id !== 'string') return false;
@@ -68,38 +65,27 @@ function validEntries(value: unknown): value is readonly string[] {
 export function readStoredReservation(value: unknown): FairnessReservationRecord {
   if (!value || typeof value !== 'object') throw new Error('Fairness reservation is corrupt');
   const candidate = value as Partial<FairnessReservationRecord>;
-  const rawProfileId = (value as { profileId?: unknown }).profileId;
+  // Missing fields were valid before profile-scoped reservations. Reject
+  // explicitly malformed values, including null, instead of defaulting them.
+  const { profileId = DEFAULT_FAIRNESS_PROFILE_ID, rulesetVersion = 0, state = 'ready', claimedAt } = candidate;
   if (
-    rawProfileId !== undefined &&
-    (typeof rawProfileId !== 'string' || rawProfileId.trim().length === 0 || rawProfileId.length > 256)
-  ) {
-    throw new Error('Fairness reservation is corrupt');
-  }
-  if (
+    !isSafeString(profileId, 256) ||
     typeof candidate.reservationId !== 'string' ||
     typeof candidate.drawId !== 'string' ||
     typeof candidate.key !== 'string' ||
-    (typeof candidate.seed !== 'string' && (typeof candidate.seed !== 'number' || !Number.isFinite(candidate.seed))) ||
-    !validMarbles(candidate.winnerMarbleIds) ||
+    !isReplaySeed(candidate.seed) ||
+    !isMarbleIdList(candidate.winnerMarbleIds) ||
     !validEntries(candidate.winnerEntryIds) ||
-    candidate.draft === undefined
+    candidate.draft === undefined ||
+    !isSafeInteger(rulesetVersion) ||
+    rulesetVersion < 0 ||
+    (state !== 'ready' && state !== 'claimed') ||
+    (claimedAt !== undefined && (!isFiniteNumber(claimedAt) || claimedAt < 0))
   ) {
     throw new Error('Fairness reservation is corrupt');
   }
-  const rulesetVersion = candidate.rulesetVersion === undefined ? 0 : candidate.rulesetVersion;
-  if (!Number.isSafeInteger(rulesetVersion) || rulesetVersion < 0) {
-    throw new Error('Fairness reservation is corrupt');
-  }
-  const state = candidate.state === undefined ? 'ready' : candidate.state;
-  if (state !== 'ready' && state !== 'claimed') {
-    throw new Error('Fairness reservation is corrupt');
-  }
-  const claimedAt = candidate.claimedAt;
-  if (claimedAt !== undefined && (typeof claimedAt !== 'number' || !Number.isFinite(claimedAt) || claimedAt < 0)) {
-    throw new Error('Fairness reservation is corrupt');
-  }
   return {
-    profileId: rawProfileId === undefined ? DEFAULT_FAIRNESS_PROFILE_ID : (rawProfileId as string),
+    profileId,
     reservationId: candidate.reservationId,
     drawId: candidate.drawId,
     key: candidate.key,
@@ -128,16 +114,10 @@ export function validateProfile(value: unknown): FairnessProfile {
   if (!value || typeof value !== 'object') throw new Error('Fairness profile is corrupt');
   const candidate = value as Partial<FairnessProfile>;
   if (
-    typeof candidate.id !== 'string' ||
-    candidate.id.trim().length === 0 ||
-    candidate.id.length > 256 ||
-    typeof candidate.name !== 'string' ||
-    candidate.name.trim().length === 0 ||
-    candidate.name.length > 256 ||
-    typeof candidate.createdAt !== 'number' ||
-    !Number.isFinite(candidate.createdAt) ||
-    typeof candidate.updatedAt !== 'number' ||
-    !Number.isFinite(candidate.updatedAt)
+    !isSafeString(candidate.id, 256) ||
+    !isSafeString(candidate.name, 256) ||
+    !isFiniteNumber(candidate.createdAt) ||
+    !isFiniteNumber(candidate.updatedAt)
   ) {
     throw new Error('Fairness profile is corrupt');
   }

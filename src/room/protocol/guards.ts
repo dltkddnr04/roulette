@@ -1,16 +1,6 @@
-export type RecordLike = Record<string, unknown>;
-
-export function isRecord(value: unknown): value is RecordLike {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-export function isFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-export function isSafeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value);
-}
+// Primitive checks are shared with local replays and Fair storage. Room payloads
+// additionally reject control characters and have their own wire limits.
+export { isFiniteNumber, isIntegerInRange, isRecord, isSafeInteger, type RecordLike } from '../../utils/validation';
 
 export function hasControlCharacter(value: string): boolean {
   for (const character of value) {
@@ -27,10 +17,6 @@ export function isBoundedString(value: unknown, maximum: number, allowEmpty = fa
     value.length <= maximum &&
     !hasControlCharacter(value)
   );
-}
-
-export function isIntegerInRange(value: unknown, minimum: number, maximum = Number.MAX_SAFE_INTEGER): value is number {
-  return isSafeInteger(value) && value >= minimum && value <= maximum;
 }
 
 /** Decode optional fields without confusing an absent value with an invalid one. */

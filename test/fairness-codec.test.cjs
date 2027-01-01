@@ -192,3 +192,47 @@ test('roster reuse compares each field and ordered ID without retaining the prev
     assert.deepEqual(journal.events, expected);
   }
 });
+
+test('Fair history limits the seed string without narrowing replay seeds', () => {
+  for (const seed of ['', 0, -1.5, 'x'.repeat(512)]) {
+    assert.equal(validateFairnessEvent({ ...prepared(), seed }).seed, seed);
+  }
+  for (const seed of [null, undefined, NaN, Infinity, 'x'.repeat(513)]) {
+    assert.throws(() => validateFairnessEvent({ ...prepared(), seed }), /draw preparation/);
+  }
+});
+
+test('unversioned reservations accept missing metadata but never repair explicit corruption', () => {
+  const { readStoredReservation } = load('src/fairness/storage/records.ts');
+  const raw = {
+    key: 'older',
+    reservationId: 'first',
+    drawId: 'draw',
+    seed: 0,
+    winnerMarbleIds: [0],
+    winnerEntryIds: ['entry'],
+    draft: {},
+  };
+  assert.deepEqual(readStoredReservation(raw), {
+    ...raw,
+    profileId: 'default',
+    rulesetVersion: 0,
+    state: 'ready',
+  });
+  for (const patch of [
+    { profileId: null },
+    { profileId: ' ' },
+    { profileId: 'x'.repeat(257) },
+    { rulesetVersion: null },
+    { rulesetVersion: -1 },
+    { state: null },
+    { state: 'unknown' },
+    { claimedAt: null },
+    { claimedAt: -1 },
+    { seed: Infinity },
+    { winnerMarbleIds: new Array(1) },
+    { winnerEntryIds: new Array(1) },
+  ]) {
+    assert.throws(() => readStoredReservation({ ...raw, ...patch }), /reservation is corrupt/);
+  }
+});

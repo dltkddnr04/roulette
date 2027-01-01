@@ -1,4 +1,5 @@
 import type { HeadlessSimulationRequest } from '../headlessSimulation';
+import { isMarbleIdList } from './guards';
 
 export type WorkerSetup = Omit<HeadlessSimulationRequest, 'seed'>;
 
@@ -36,13 +37,6 @@ export type WorkerResponse =
 
 export type WorkerJobResponse = Extract<WorkerResponse, { jobId: string }>;
 
-function isFinishOrder(value: unknown): value is readonly number[] {
-  if (!Array.isArray(value)) return false;
-  // Array.every skips holes in a sparse structured clone.
-  for (const id of value) if (!Number.isSafeInteger(id) || id < 0) return false;
-  return true;
-}
-
 export function isWorkerResponse(value: unknown): value is WorkerResponse {
   if (typeof value !== 'object' || value === null) return false;
   const data = value as Record<string, unknown>;
@@ -56,7 +50,7 @@ export function isWorkerResponse(value: unknown): value is WorkerResponse {
     case 'fatal':
       return (data.jobId === undefined || typeof data.jobId === 'string') && typeof data.message === 'string';
     case 'result':
-      return typeof data.jobId === 'string' && isFinishOrder(data.finishedMarbleIds);
+      return typeof data.jobId === 'string' && isMarbleIdList(data.finishedMarbleIds);
     case 'cancelled':
       return typeof data.jobId === 'string';
     case 'simulationError':
