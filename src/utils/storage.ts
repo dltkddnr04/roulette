@@ -25,10 +25,11 @@ export function readSessionStorage(key: string): string | null {
   }
 }
 
-export function writeSessionStorage(key: string, value: string): boolean {
+export function writeSessionStorage(key: string, value: string | null): boolean {
   try {
     if (typeof window === 'undefined') return false;
-    window.sessionStorage.setItem(key, value);
+    if (value === null) window.sessionStorage.removeItem(key);
+    else window.sessionStorage.setItem(key, value);
     return true;
   } catch {
     return false;
