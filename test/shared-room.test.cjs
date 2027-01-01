@@ -1748,3 +1748,68 @@ test('legacy orphaned avatar rows never reach a new subscriber, even across a wh
   );
   assert.equal(page.more, undefined);
 });
+
+test('leaving revokes guest delivery before a delayed expiry alarm can race a new admission', async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const delay = Promise.withResolvers();
+  let slow = false;
+  const fixture = makeRoom(
+    {},
+    {
+      setAlarm() {
+        if (slow) return delay.promise;
+      },
+    }
+  );
+  await fixture.create();
+  const host = fixture.socket(),
+    guest = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  await fixture.hello(guest, { role: 'guest', displayName: 'Alice' });
+  now += 1000;
+  slow = true;
+  const leaving = sendRoom(fixture, guest, { type: 'leave' });
+  const count = guest.messages.length;
+  now += 1000;
+  slow = false;
+  await fixture.hello(fixture.socket(), { role: 'guest', displayName: 'Bob' });
+  delay.resolve();
+  await leaving;
+  assert.equal(guest.messages.length, count);
+  assert.equal(guest.closed, true);
+  assert.equal(host.messages.at(-1).type, 'roster.update');
+  assert.equal(host.messages.at(-1).members[0].displayName, 'Bob');
+});
+
+test('a delayed scheduling alarm never publishes a scheduled round after cancellation', async () => {
+  const gate = Promise.withResolvers();
+  let slow = false;
+  const fixture = makeRoom(
+    {},
+    {
+      setAlarm() {
+        if (slow) return gate.promise;
+      },
+    }
+  );
+  await fixture.create();
+  const host = fixture.socket();
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret' });
+  await fixture.hello(fixture.socket(), { role: 'guest', displayName: 'Alice' });
+  slow = true;
+  const scheduling = sendRoom(fixture, host, { type: 'host.schedule', requestId: 'scheduled', replay, playback });
+  const { roundId } = fixture.state().scheduledRound;
+  slow = false;
+  await sendRoom(fixture, host, { type: 'host.cancel', roundId });
+  gate.resolve();
+  await scheduling;
+  const index = host.messages.findIndex((m) => m.type === 'round.cancelled');
+  assert.ok(index >= 0);
+  assert.equal(
+    host.messages
+      .slice(index + 1)
+      .some((m) => m.type === 'round.scheduled' || m.snapshot?.scheduledRound?.status === 'scheduled'),
+    false
+  );
+});

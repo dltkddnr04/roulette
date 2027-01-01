@@ -70,6 +70,10 @@ export class RoomStorage {
     )`);
   }
 
+  isCurrentRevision(state: PersistedRoomState): boolean {
+    return this.committed?.revision === state.revision && this.committed.hostTokenHash === state.hostTokenHash;
+  }
+
   read(): PersistedRoomState | null {
     if (this.committed) return forkRoom(this.committed);
     const rows = rowsFromSqlResult(this.sql.exec('SELECT value FROM room_state WHERE id = ?', 1));

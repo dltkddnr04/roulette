@@ -393,13 +393,13 @@ export class RoomDurableObject {
       return;
     }
     this.writeState(state);
-    await this.alarms.schedule(state);
     this.peers.send(hostSocket, {
       type: 'round.sync-request',
       requestId: message.requestId,
       roundId: message.roundId,
       participantId: attachment.participantId,
     });
+    await this.alarms.schedule(state);
   }
 
   private async handleHostSyncResponse(
@@ -430,18 +430,19 @@ export class RoomDurableObject {
 
     state.pendingSyncRequests.splice(pendingIndex, 1);
     this.writeState(state);
+    if (outcome.type === 'failed') this.failSyncRequest(pending, outcome.reason);
+    if (outcome.type === 'deliver' && guestSocket) {
+      this.peers.send(guestSocket, {
+        type: 'round.catchup',
+        requestId: pending.requestId,
+        round: cloneRound(outcome.round),
+        physicsTick: message.physicsTick,
+        sampledAt: message.sampledAt,
+        playback: { ...message.playback },
+        playbackSequence: message.playbackSequence,
+      });
+    }
     await this.alarms.schedule(state);
-    if (outcome.type === 'failed') return this.failSyncRequest(pending, outcome.reason);
-    if (outcome.type !== 'deliver' || !guestSocket) return;
-    this.peers.send(guestSocket, {
-      type: 'round.catchup',
-      requestId: pending.requestId,
-      round: cloneRound(outcome.round),
-      physicsTick: message.physicsTick,
-      sampledAt: message.sampledAt,
-      playback: { ...message.playback },
-      playbackSequence: message.playbackSequence,
-    });
   }
 
   private async handleHello(
@@ -560,17 +561,15 @@ export class RoomDurableObject {
       state.revision += 1;
       state.updatedAt = now;
     }
-    if (state.hostDisconnectCheckAt !== undefined) {
+    const reconnected = state.hostDisconnectCheckAt !== undefined;
+    if (reconnected) {
       state.hostDisconnectCheckAt = undefined;
       state.revision += 1;
       state.updatedAt = now;
-      this.writeState(state);
-      await this.alarms.schedule(state);
-    } else if (expiryRefreshed) {
-      this.writeState(state);
-      await this.alarms.schedule(state);
     }
+    if (reconnected || expiryRefreshed) this.writeState(state);
     this.peers.send(socket, { type: 'snapshot', snapshot: roomSnapshot(state) });
+    if (reconnected || expiryRefreshed) await this.alarms.schedule(state);
   }
 
   private async handleGuestHello(
@@ -609,11 +608,11 @@ export class RoomDurableObject {
             return;
           this.peers.replaceOlder(socket, participant.participantId);
           const now = Date.now();
-          if (refreshRoomExpiry(state, now)) {
+          const expiryRefreshed = refreshRoomExpiry(state, now);
+          if (expiryRefreshed) {
             state.revision += 1;
             state.updatedAt = now;
             this.writeState(state);
-            await this.alarms.schedule(state);
           }
           this.peers.send(socket, {
             type: 'joined',
@@ -621,6 +620,7 @@ export class RoomDurableObject {
             resumeToken: message.resumeToken,
             snapshot: roomSnapshot(state),
           });
+          if (expiryRefreshed) await this.alarms.schedule(state);
           return;
         }
       }
@@ -917,37 +917,63 @@ export class RoomDurableObject {
     if (effect.type !== 'started') refreshRoomExpiry(state, now);
     this.writeState(state);
     for (const request of failed) this.failSyncRequest(request, 'round_not_running');
+    // Keep schedule acknowledgement behind the durable alarm. A cancellation
+    // or replacement can commit while the alarm is pending. Do not announce
+    // the older world (or overwrite a newer playback sequence) in that case.
     await this.alarms.schedule(state);
+    if (!this.storage.isCurrentRevision(state)) {
+      const latest = this.storage.read();
+      const current = latest?.scheduledRound;
+      if (
+        !latest ||
+        !current ||
+        current.roundId !== state.scheduledRound?.roundId ||
+        current.status !== state.scheduledRound.status
+      )
+        return;
+      if (effect.type === 'playback' && current.playbackSequence !== effect.round.playbackSequence) return;
+      state = latest;
+    }
+    this.publishRound(state, effect);
+  }
 
+  private publishRound(state: PersistedRoomState, effect: RoundChange): void {
     switch (effect.type) {
       case 'finished':
-        return this.peers.broadcast({
+        this.peers.broadcast({
           type: 'round.result',
           result: cloneResult(effect.result),
           snapshot: roomSnapshot(state),
         });
+        return;
       case 'cancelled':
-        return this.peers.broadcast({
+        this.peers.broadcast({
           type: 'round.cancelled',
           roundId: effect.roundId,
           reason: effect.reason,
           snapshot: roomSnapshot(state),
         });
+        return;
       case 'playback': {
         const { roundId, playbackSequence, playbackEffectiveAt, playback } = effect.round;
-        return this.peers.broadcast({
+        this.peers.broadcast({
           type: 'round.playback-control',
           roundId,
           controlSequence: playbackSequence,
           effectiveAt: playbackEffectiveAt,
           playback,
         });
+        return;
       }
       case 'scheduled':
-        this.peers.broadcast({ type: 'round.scheduled', requestId: effect.requestId, round: cloneRound(effect.round) });
+        this.peers.broadcast({
+          type: 'round.scheduled',
+          requestId: effect.requestId,
+          round: cloneRound(state.scheduledRound ?? effect.round),
+        });
         break;
       case 'started':
-        this.peers.broadcast({ type: 'round.started', round: cloneRound(effect.round) });
+        this.peers.broadcast({ type: 'round.started', round: cloneRound(state.scheduledRound ?? effect.round) });
         break;
     }
     this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
@@ -969,8 +995,8 @@ export class RoomDurableObject {
     }
 
     this.closeRoomState(state, 'closed');
-    await this.alarms.schedule(state);
     this.notifyClosed(state, 'host_closed');
+    await this.alarms.schedule(state);
   }
 
   private closeRoomState(state: PersistedRoomState, status: 'closed' | 'expired'): void {
@@ -1020,10 +1046,10 @@ export class RoomDurableObject {
     const failed = this.takePendingSyncRequests(state, (pending) => pending.participantId === attachment.participantId);
     this.saveRevision(state, Date.now(), { type: 'remove', order: removed.order });
     for (const request of failed) this.failSyncRequest(request, 'round_not_running');
-    await this.alarms.schedule(state);
     this.peers.setAttachment(socket, { role: 'guest', authenticated: false });
     this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
     this.peers.safeClose(socket, 1000, 'left');
+    await this.alarms.schedule(state);
   }
 
   private async expireRoom(state: PersistedRoomState): Promise<void> {
