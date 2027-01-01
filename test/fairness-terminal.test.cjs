@@ -233,3 +233,55 @@ for (const strict of [true, false]) {
     validateFairnessExport(history);
   });
 }
+
+for (const mode of ['ordinary', 'event-only', 'claimed']) {
+  test(`A draw (${mode}) keeps its profile even when a profile switch, import or clear is requested`, async (t) => {
+    const store = new InMemoryFairnessStore();
+    if (mode === 'event-only') store.reserve = undefined;
+    const owner = new FairnessCoordinator({ store });
+    t.after(() => owner.dispose());
+    owner.setCurrentParticipantInputs(request.participantInputs);
+    await owner.setEnabled(true);
+    const target = await owner.createProfile('Later');
+    const previous = await owner.exportData();
+    const draw =
+      mode === 'ordinary'
+        ? await owner.prepareUnconstrainedDraw(request)
+        : await owner.prepareDraw(request, owner.beginStart());
+    await assert.rejects(owner.selectProfile(target.id), { name: 'FairnessStateBusyError' });
+    await assert.rejects(owner.importData(previous), { name: 'FairnessStateBusyError' });
+    await assert.rejects(owner.clearData(), { name: 'FairnessStateBusyError' });
+    assert.equal((await store.loadProfiles()).length, 2);
+    assert.equal(owner.getActiveProfileId(), 'default');
+    assert.equal(
+      (await owner.confirmDraw(draw.drawId, [0], mode === 'ordinary' ? null : draw.operationToken)).confirmed,
+      true
+    );
+    await owner.selectProfile(target.id);
+    assert.equal((await store.load('default')).at(-1).type, 'drawConfirmed');
+    assert.deepEqual(await store.load(target.id), []);
+  });
+}
+
+test('rejected local policy changes during a claimed draw cannot cancel the valid result', async (t) => {
+  const store = new InMemoryFairnessStore();
+  const owner = new FairnessCoordinator({ store });
+  t.after(() => owner.dispose());
+  owner.setCurrentParticipantInputs(request.participantInputs);
+  await owner.setEnabled(true);
+  const draw = await owner.prepareDraw(request, owner.beginStart());
+  const id = draw.event.entries[0].memberIds[0];
+  for (const edit of [
+    () => owner.setParticipantExcluded(id, true),
+    () => owner.renameParticipant(id, 'Charlie'),
+    () => owner.addParticipant('Dave'),
+    () => owner.setParticipantActive(id, false),
+    () => owner.startNewEpoch(),
+    () => owner.voidDraw(draw.drawId),
+  ]) {
+    await assert.rejects(edit(), { name: 'FairnessStateBusyError' });
+    assert.equal(owner.isStartCurrent(draw.operationToken), true);
+  }
+  assert.equal((await owner.confirmDraw(draw.drawId, [0], draw.operationToken)).confirmed, true);
+  validateFairnessExport(await owner.exportData());
+});

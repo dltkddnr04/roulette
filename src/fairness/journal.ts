@@ -70,6 +70,11 @@ export class FairnessJournal {
     this.pending.set(drawId, marbleId ?? 'unconstrained');
   }
 
+  get hasLocalPreparation(): boolean {
+    for (const state of this.pending.values()) if (state !== 'replaced') return true;
+    return false;
+  }
+
   ownsPreparation(drawId: string): boolean {
     const local = this.pending.get(drawId);
     return local !== undefined && local !== 'replaced';

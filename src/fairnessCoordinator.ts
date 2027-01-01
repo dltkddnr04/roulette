@@ -367,11 +367,18 @@ export class FairnessCoordinator {
     this.session.notify();
   }
 
+  private invalidateForEdit(): void {
+    // A rejected edit must not revoke the callback already attached to a
+    // live race. Event-only stores revalidate policy again at settlement.
+    if (this.session.hasLocalDraw) this.invalidatePrecompute();
+    else this.invalidateStart();
+  }
+
   async addParticipant(displayName: string): Promise<string> {
     const name = displayName.trim();
     if (!name || name.length > 512) throw new Error('Fairness participant name is invalid');
     await this.session.ensureLoaded();
-    this.invalidateStart();
+    this.invalidateForEdit();
     let participantId = '';
     await this.session.mutate('participant-add', async () => {
       await this.ensureOperational();
@@ -401,7 +408,7 @@ export class FairnessCoordinator {
 
   async setParticipantActive(participantId: string, active: boolean): Promise<void> {
     await this.session.ensureLoaded();
-    this.invalidateStart();
+    this.invalidateForEdit();
     await this.session.mutate('participant-active', async () => {
       await this.ensureOperational();
       const participant = this.session.history.projection.participants.find(
@@ -462,7 +469,7 @@ export class FairnessCoordinator {
   }
 
   async setParticipantExcluded(participantId: string, excluded: boolean): Promise<void> {
-    this.invalidateStart();
+    this.invalidateForEdit();
     await this.session.mutate('participant-exclusion', async () => {
       let participant = this.session.history.projection.participants.find(
         (candidate) => candidate.id === participantId
@@ -481,7 +488,7 @@ export class FairnessCoordinator {
   async renameParticipant(participantId: string, displayName: string): Promise<void> {
     const trimmedName = displayName.trim();
     if (!trimmedName || trimmedName.length > 512) throw new Error('Fairness participant name is invalid');
-    this.invalidateStart();
+    this.invalidateForEdit();
     await this.session.mutate('participant-rename', async () => {
       let participant = this.session.history.projection.participants.find(
         (candidate) => candidate.id === participantId
@@ -515,7 +522,7 @@ export class FairnessCoordinator {
   }
 
   async startNewEpoch(): Promise<void> {
-    this.invalidateStart();
+    this.invalidateForEdit();
     await this.session.mutate('epoch-start', async () => {
       await this.ensureOperational();
       await this.syncCurrentParticipants(
@@ -533,7 +540,7 @@ export class FairnessCoordinator {
 
   async voidDraw(drawId: string): Promise<void> {
     await this.session.ensureLoaded();
-    this.invalidateStart();
+    this.invalidateForEdit();
     await this.session.mutate('draw-void', async () => {
       await this.ensureOperational();
       const current = this.session.history.draw(drawId);
@@ -556,12 +563,13 @@ export class FairnessCoordinator {
   }
 
   async importData(value: unknown): Promise<void> {
-    this.invalidateStart();
+    this.invalidateForEdit();
     const data = validateFairnessExport(typeof value === 'string' ? this.parseJson(value) : value);
     await this.session.ensureLoaded();
     if (!this.session.available) throw new Error(this.session.error ?? this.inputError ?? DEFAULT_RECENT_ERROR);
 
     const profile = await this.session.mutate('fairness-import', async () => {
+      this.session.assertProfileReplaceable();
       const importedProfile = await this.session.directory.importData(data);
       this.session.changed();
       this.mode = data.mode;
@@ -573,7 +581,7 @@ export class FairnessCoordinator {
 
   async clearData(): Promise<void> {
     this.inputs.cancel();
-    this.invalidateStart();
+    this.invalidateForEdit();
     await this.session.clear();
   }
 
@@ -636,8 +644,12 @@ export class FairnessCoordinator {
       if (reservation) return this.claimCachedPreparedDraw({ context, reservation }, token, includeEvent);
       const event = this.createPreparedEventFromDraft(getDrawId(), candidate.draft);
       preparedEvent = event;
-      await this.appendPreparedEventIfCurrent(context, token, event);
-      this.session.history.bindWinner(event.drawId, candidate.winnerMarbleIds[context.request.winnerRange.end]);
+      await this.appendPreparedEventIfCurrent(
+        context,
+        token,
+        event,
+        candidate.winnerMarbleIds[context.request.winnerRange.end]
+      );
       return preparedResult(
         event,
         {
@@ -1316,7 +1328,8 @@ export class FairnessCoordinator {
   private async appendPreparedEventIfCurrent(
     context: FairnessSearchContext,
     token: number,
-    event: FairnessDrawPreparedEvent
+    event: FairnessDrawPreparedEvent,
+    verifiedMarble: number | undefined
   ): Promise<void> {
     // Search runs outside the origin lock. Re-check both the durable history
     // and the search generation after acquiring it, immediately before the
@@ -1326,6 +1339,7 @@ export class FairnessCoordinator {
       this.search.assertContext(context);
       this.assertCurrent(token);
       await this.session.append(event);
+      this.session.history.bindWinner(event.drawId, verifiedMarble);
     });
   }
 }

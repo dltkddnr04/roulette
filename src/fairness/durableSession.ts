@@ -303,6 +303,14 @@ export class DurableFairnessSession {
     if (!this.closing) await this.directory.refresh();
   }
 
+  get hasLocalDraw(): boolean {
+    return this.reservations.ownsDraw || this.history.hasLocalPreparation;
+  }
+
+  assertProfileReplaceable(): void {
+    if (this.hasLocalDraw) throw new FairnessStateBusyError();
+  }
+
   selectProfile(profileId: string): Promise<void> {
     if (this.closing) return Promise.reject(new FairnessCancelledError());
     // A profile switch changes the target of every subsequent local write.
@@ -314,7 +322,9 @@ export class DurableFairnessSession {
     await this.ensureLoaded();
     await this.directory.refresh();
     if (profileId === this.directory.activeId) return;
-    if (this.reservations.ownsDraw) throw new FairnessStateBusyError();
+    // An event-only draw can have been settled by a peer since the last read.
+    if (this.history.hasLocalPreparation) await this.refreshHistory();
+    this.assertProfileReplaceable();
     this.directory.select(profileId);
     this.hooks.invalidate('profile');
     this.reservations.clear();
@@ -329,6 +339,7 @@ export class DurableFairnessSession {
     await this.ensureLoaded();
     if (!this.available) throw new Error(this.error ?? DEFAULT_RECENT_ERROR);
     await this.mutate('fairness-clear', async () => {
+      this.assertProfileReplaceable();
       try {
         await this.store.clear(this.directory.activeId);
       } catch (error) {
