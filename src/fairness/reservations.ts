@@ -1,0 +1,291 @@
+import {
+  FAIRNESS_DATA_VERSION,
+  FAIRNESS_SIMULATION_RULESET_VERSION,
+  type FairnessDrawPreparedEvent,
+  type FairnessProjection,
+  validateFairnessEvent,
+} from '../fairness';
+import type { Seed } from '../utils/random';
+import { type FairnessSearchContext, matchesSearchKey } from './context';
+import type { PreparedDrawDraft } from './draw';
+import type { FairnessJournal } from './journal';
+import type { SearchDiagnostic } from './orderedSearch';
+import type { FairnessDrawOwnership } from './ownership';
+import { reservationMatchesDraw } from './reservationValidation';
+import { profileMatches, sameReservationIdentity } from './storage/records';
+import type { FairnessEventStore, FairnessReservationIdentity, FairnessReservationRecord } from './storage/types';
+
+export type DurableFairnessReservation = FairnessReservationRecord &
+  Readonly<{
+    draft: PreparedDrawDraft;
+  }>;
+
+export type ClaimedFairnessReservation = {
+  reservationId: string;
+  identity: FairnessReservationIdentity;
+  event: FairnessDrawPreparedEvent;
+  persisted: boolean;
+  verifiedMarble?: number;
+  ownership?: FairnessDrawOwnership;
+};
+
+export function getReservationIdentity(reservation: FairnessReservationRecord): FairnessReservationIdentity {
+  return {
+    profileId: reservation.profileId,
+    reservationId: reservation.reservationId,
+    drawId: reservation.drawId,
+    key: reservation.key,
+    seed: reservation.seed,
+    rulesetVersion: reservation.rulesetVersion,
+  };
+}
+
+function normalizeReservation(record: FairnessReservationRecord): FairnessReservationRecord {
+  return { ...record, state: record.state ?? 'ready', rulesetVersion: record.rulesetVersion ?? 0 };
+}
+
+function hasValidDraft(reservation: FairnessReservationRecord): reservation is DurableFairnessReservation {
+  const value = reservation.draft;
+  if (!value || typeof value !== 'object') return false;
+  try {
+    const event = validateFairnessEvent({
+      ...(value as Record<string, unknown>),
+      version: FAIRNESS_DATA_VERSION,
+      eventId: 'reservation-validation',
+      timestamp: 0,
+      type: 'drawPrepared',
+      drawId: 'reservation-validation',
+    });
+    return event.type === 'drawPrepared' && event.seed === reservation.seed;
+  } catch {
+    return false;
+  }
+}
+
+/** A cancelled recovery becomes part of the exportable log. It must
+ * satisfy the same references as a normally prepared draw. */
+function canRecover(record: FairnessReservationRecord, journal: FairnessJournal): record is DurableFairnessReservation {
+  if (!hasValidDraft(record)) return false;
+  const prepared = journal.prepared(record.drawId);
+  if (prepared) return prepared.seed === record.seed;
+  const { epochs, participants } = journal.projection;
+  if (!epochs.some((epoch) => epoch.id === record.draft.epochId)) return false;
+  const known = new Set(participants.map((participant) => participant.id));
+  return record.draft.members.every((member) => known.has(member.participantId));
+}
+
+export type ReservationSnapshot = { records: readonly FairnessReservationRecord[]; quarantined: boolean };
+export type ReservationReview = {
+  ready: Map<string, DurableFairnessReservation>;
+  interrupted: DurableFairnessReservation[];
+  blocked: boolean;
+  outdated: FairnessReservationRecord[];
+  terminal: FairnessReservationRecord[];
+};
+
+/**
+ * Apply one precedence order at startup, on peer updates and under the
+ * recovery lock. No reads, writes or changes to the journal during review.
+ * Old rulesets can be cancelled, but can never supply a new physical draw.
+ */
+export function reviewReservations(snapshot: ReservationSnapshot, journal: FairnessJournal): ReservationReview {
+  const ready = new Map<string, DurableFairnessReservation>();
+  const interrupted: DurableFairnessReservation[] = [];
+  const outdated: FairnessReservationRecord[] = [];
+  const terminal: FairnessReservationRecord[] = [];
+  const taken = new Set<string>();
+  let blocked = snapshot.quarantined;
+  for (const raw of snapshot.records) {
+    const reservation = normalizeReservation(raw);
+    if (journal.hasTerminal(reservation.drawId)) {
+      terminal.push(reservation);
+      continue;
+    }
+    const prepared = journal.prepared(reservation.drawId);
+    if (reservation.state === 'claimed' || prepared) {
+      taken.add(reservation.key);
+      blocked = true;
+      if (canRecover(reservation, journal)) interrupted.push(reservation);
+      continue;
+    }
+    if (
+      reservation.state !== 'ready' ||
+      reservation.rulesetVersion !== FAIRNESS_SIMULATION_RULESET_VERSION ||
+      !hasValidDraft(reservation)
+    ) {
+      outdated.push(reservation);
+      continue;
+    }
+    const existing = ready.get(reservation.key);
+    if (!existing || existing.reservationId.localeCompare(reservation.reservationId) > 0) {
+      ready.set(reservation.key, reservation);
+      if (existing) outdated.push(existing);
+    } else outdated.push(reservation);
+  }
+  for (const key of taken) {
+    const duplicate = ready.get(key);
+    if (duplicate) {
+      outdated.push(duplicate);
+      ready.delete(key);
+    }
+  }
+  return { ready, interrupted, blocked, outdated, terminal };
+}
+
+/** Ready reservations are replaceable. A live claim belongs exclusively to
+ * its draw owner until it is durably finalized or recovered. */
+export class ReservationCatalog {
+  private readonly ready = new Map<string, DurableFairnessReservation>();
+  private readonly verified = new WeakSet<DurableFairnessReservation>();
+  private version = 0;
+  readonly claimed = new Map<string, ClaimedFairnessReservation>();
+
+  constructor(
+    private readonly store: FairnessEventStore,
+    private readonly publish: () => void,
+    private readonly diagnostic: SearchDiagnostic
+  ) {}
+
+  get revision(): number {
+    return this.version;
+  }
+
+  get ownsDraw(): boolean {
+    for (const claim of this.claimed.values()) if (claim.ownership?.isActive()) return true;
+    return false;
+  }
+
+  async read(profile: string): Promise<ReservationSnapshot> {
+    const records = (await this.store.loadReservations?.(profile)) ?? [];
+    const quarantined = (await this.store.hasQuarantinedClaimedReservations?.(profile)) ?? false;
+    return { records: records.filter((record) => profileMatches(record, profile)), quarantined };
+  }
+
+  private reusable(
+    context: FairnessSearchContext,
+    reservation: DurableFairnessReservation,
+    projection: FairnessProjection
+  ): boolean {
+    if (this.verified.has(reservation)) return true;
+    if (!reservationMatchesDraw(context, reservation, projection)) return false;
+    this.verified.add(reservation);
+    return true;
+  }
+
+  find(
+    context: FairnessSearchContext,
+    projection: FairnessProjection,
+    requestedSeed: Seed,
+    allowPersistedSeed = false
+  ): DurableFairnessReservation | null {
+    let fallback: DurableFairnessReservation | null = null;
+    for (const reservation of this.ready.values()) {
+      if (!matchesSearchKey(context, reservation.key) || !this.reusable(context, reservation, projection)) continue;
+      if (context.mustSearch || reservation.seed === requestedSeed) return reservation;
+      if (allowPersistedSeed) fallback ??= reservation;
+    }
+    return fallback;
+  }
+
+  /** Select a canonical record from the read taken while holding the write lock.
+   * A changed physical seed invalidates only a strict fast-path reservation. */
+  selectForWrite(
+    records: readonly FairnessReservationRecord[],
+    context: FairnessSearchContext,
+    projection: FairnessProjection,
+    seed: Seed
+  ): DurableFairnessReservation | null {
+    let selected: DurableFairnessReservation | null = null;
+    for (const raw of records) {
+      if (!matchesSearchKey(context, raw.key)) continue;
+      const record = normalizeReservation(raw);
+      if (record.state !== 'ready') continue;
+      if (
+        record.rulesetVersion !== FAIRNESS_SIMULATION_RULESET_VERSION ||
+        (!context.mustSearch && record.seed !== seed) ||
+        !hasValidDraft(record) ||
+        !this.reusable(context, record, projection)
+      ) {
+        this.discard(record);
+        continue;
+      }
+      if (selected && selected.reservationId.localeCompare(record.reservationId) <= 0) this.discard(record);
+      else {
+        if (selected) this.discard(selected);
+        selected = record;
+      }
+    }
+    if (selected) this.remember(selected);
+    return selected;
+  }
+
+  remember(reservation: DurableFairnessReservation) {
+    this.verified.add(reservation);
+    this.ready.set(reservation.reservationId, reservation);
+    this.version++;
+  }
+
+  remove(id: string) {
+    if (this.ready.delete(id)) this.version++;
+  }
+
+  clear(discard = false): void {
+    if (discard) for (const reservation of this.ready.values()) this.discard(reservation);
+    this.ready.clear();
+    this.version++;
+  }
+
+  discardOtherSeeds(context: FairnessSearchContext, seed: Seed) {
+    for (const item of this.ready.values()) {
+      if (matchesSearchKey(context, item.key) && item.seed !== seed) {
+        this.remove(item.reservationId);
+        this.discard(item);
+      }
+    }
+  }
+
+  discard(record: FairnessReservationRecord): void {
+    void this.store
+      .discardReadyReservation?.(record.reservationId, getReservationIdentity(record))
+      .then((status) => {
+        if (status === 'discarded') this.publish();
+      })
+      .catch(() => undefined);
+  }
+
+  removeTerminal(record: FairnessReservationRecord): void {
+    void this.store.removeReservation?.(record.reservationId, getReservationIdentity(record)).catch(() => undefined);
+  }
+
+  reconcile(review: ReservationReview): boolean {
+    for (const record of review.terminal) this.removeTerminal(record);
+    for (const record of review.outdated) {
+      this.discard(record);
+      const kept = review.ready.get(record.key);
+      if (kept)
+        this.diagnostic('reservation.duplicate-discard', {
+          key: record.key,
+          keptReservationId: kept.reservationId,
+          discardedReservationId: record.reservationId,
+        });
+      else if (record.rulesetVersion !== FAIRNESS_SIMULATION_RULESET_VERSION)
+        this.diagnostic('reservation.ruleset-stale', {
+          reservationId: record.reservationId,
+          key: record.key,
+          rulesetVersion: record.rulesetVersion,
+          expectedRulesetVersion: FAIRNESS_SIMULATION_RULESET_VERSION,
+        });
+    }
+    const changed =
+      review.ready.size !== this.ready.size ||
+      Array.from(this.ready.values()).some((old) => {
+        const next = review.ready.get(old.key);
+        return !next || !sameReservationIdentity(old, next);
+      });
+    if (changed) {
+      this.clear();
+      for (const record of review.ready.values()) this.ready.set(record.reservationId, record);
+    }
+    return changed;
+  }
+}

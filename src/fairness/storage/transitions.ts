@@ -86,3 +86,11 @@ export function recovery(
     return { reservation, events: prepared ? [prepared, terminal] : [terminal] };
   };
 }
+
+/** A delayed terminal cleanup must not delete a different reservation that
+ * has since reused this ID, even if it belongs to the same profile. */
+export function removeMatching(raw: unknown, expected?: FairnessReservationIdentity): Decision<void> {
+  if (raw && (!expected || sameReservationIdentity(validateReservation(raw), expected)))
+    return { result: undefined, remove: true };
+  return { result: undefined };
+}

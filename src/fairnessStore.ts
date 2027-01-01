@@ -36,7 +36,14 @@ import {
 } from './fairness/storage/records';
 import type { TransactionScope } from './fairness/storage/transaction';
 import { runTransaction } from './fairness/storage/transaction';
-import { claim, discardInvalid, discardReady, finalization, recovery } from './fairness/storage/transitions';
+import {
+  claim,
+  discardInvalid,
+  discardReady,
+  finalization,
+  recovery,
+  removeMatching,
+} from './fairness/storage/transitions';
 
 export type {
   FairnessEventStore,
@@ -355,8 +362,12 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
     });
   }
 
-  async removeReservation(reservationId: string): Promise<void> {
-    await this.request<undefined>('readwrite', (store) => store.delete(reservationId), RESERVATION_STORE_NAME);
+  async removeReservation(reservationId: string, expected?: FairnessReservationIdentity): Promise<void> {
+    if (!expected) {
+      await this.request<undefined>('readwrite', (store) => store.delete(reservationId), RESERVATION_STORE_NAME);
+      return;
+    }
+    await this.transitionReservation(reservationId, (raw) => removeMatching(raw, expected));
   }
 
   discardInvalidReadyReservation(reservationId: string): Promise<FairnessInvalidReservationDiscardResult> {
@@ -559,8 +570,8 @@ export class InMemoryFairnessStore implements FairnessEventStore {
     }
   }
 
-  async removeReservation(reservationId: string): Promise<void> {
-    this.reservations.delete(reservationId);
+  async removeReservation(reservationId: string, expected?: FairnessReservationIdentity): Promise<void> {
+    this.transitionReservation(reservationId, (raw) => removeMatching(raw, expected));
   }
 
   private transitionReservation<T>(

@@ -74,7 +74,7 @@ export interface FairnessEventStore {
   loadReservations?(profileId?: string): Promise<FairnessReservationRecord[]>;
   hasQuarantinedClaimedReservations?(profileId?: string): Promise<boolean>;
   reserve?(reservation: FairnessReservationRecord): Promise<void>;
-  removeReservation?(reservationId: string): Promise<void>;
+  removeReservation?(reservationId: string, expected?: FairnessReservationIdentity): Promise<void>;
   claimReservation?(
     reservationId: string,
     expected: FairnessReservationIdentity
