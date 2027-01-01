@@ -10,14 +10,15 @@ const participants = [
   { name: 'B', count: 6, weight: 1.1 },
 ];
 
-async function finishes(stage, ruleset) {
-  const simulation = new RaceSimulation(undefined, seed);
+async function finishes(stage, ruleset, rows = participants, key = seed, limit = Infinity) {
+  const count = rows.reduce((sum, row) => sum + row.count, 0);
+  const simulation = new RaceSimulation(undefined, key);
   const finish = [];
   try {
     await simulation.init();
     simulation.loadStage(stage);
     simulation.setSkillsEnabled(true);
-    simulation.replaceMarbles(participants, 12, getMarbleSpawnLayout(12, stage.spawn).positions);
+    simulation.replaceMarbles(rows, count, getMarbleSpawnLayout(count, stage.spawn).positions);
     simulation.start(ruleset);
     const callbacks = {
       onImpact() {},
@@ -29,11 +30,11 @@ async function finishes(stage, ruleset) {
       },
       onStepComplete() {},
     };
-    for (let frame = 0; frame < 4200 && simulation.getCount() > 0; frame++) {
+    for (let frame = 0; frame < 4200 && simulation.getCount() > 0 && finish.length < limit; frame++) {
       if (frame % 3 === 0) simulation.prepareNextStep();
       simulation.advance(80, 1, 1, callbacks);
     }
-    return finish;
+    return finish.slice(0, limit);
   } finally {
     simulation.dispose();
   }
@@ -127,7 +128,7 @@ const baseline = [
   },
 ];
 
-test('all maps keep their baseline finish order, identities and ticks under both rulesets', async (t) => {
+function useLocalWasm(t) {
   const fetch = globalThis.fetch;
   const log = console.log;
   globalThis.fetch = undefined;
@@ -136,10 +137,42 @@ test('all maps keep their baseline finish order, identities and ticks under both
     globalThis.fetch = fetch;
     console.log = log;
   });
+}
+
+test('all maps keep their baseline finish order, identities and ticks under both rulesets', async (t) => {
+  useLocalWasm(t);
   for (const [index, { title, v1, v2 }] of baseline.entries()) {
     const stage = stages[index];
     assert.equal(stage.title, title);
     assert.deepEqual(await finishes(stage, 1), v1, `${title} original contacts`);
     assert.deepEqual(await finishes(stage, 2), v2 ?? v1, `${title} current contacts`);
+  }
+});
+
+// A disabled body definition changes the broad-phase tree even though all
+// bodies have identical positions when enabled. The 12-marble sample above
+// does not detect it. These first eight finishers were recorded on d614887.
+test('dense spawns preserve the fixture registration order before activation', async (t) => {
+  useLocalWasm(t);
+  const rows = [
+    { name: 'A', count: 41, weight: 0.35 },
+    { name: 'B', count: 42, weight: 1.1 },
+  ];
+  const prefix = [
+    [908, 20],
+    [1002, 16],
+    [1141, 11],
+    [1150, 9],
+    [1173, 13],
+    [1469, 29],
+    [1491, 51],
+    [1665, 7],
+  ];
+  for (const ruleset of [1, 2]) {
+    const finish = await finishes(stages[0], ruleset, rows, 'varied-spawn-83', prefix.length);
+    assert.deepEqual(
+      finish.map(([tick, id]) => [tick, id]),
+      prefix
+    );
   }
 });

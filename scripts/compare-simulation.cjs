@@ -33,6 +33,9 @@ async function main() {
   const baseline = path.resolve(root);
   const candidate = path.resolve(argument('--candidate') ?? path.join(__dirname, '..'));
   const seed = argument('--seed') ?? 'cross-baseline-173';
+  const count = Number(argument('--count') ?? 12);
+  if (!Number.isSafeInteger(count) || count < 2 || count > 1000) throw new Error('--count must be 2 to 1000');
+  const first = Math.floor(count / 2);
   const frameLimit = Number(argument('--frames') ?? 4200);
   if (!Number.isSafeInteger(frameLimit) || frameLimit < 1) throw new Error('--frames must be a positive integer');
   const moduleAt = (root, name) => load(path.join(root, 'src', name));
@@ -58,7 +61,7 @@ async function main() {
         try {
           await a.init();
           await b.init();
-          const spawn = getMarbleSpawnLayout(12, stage.spawn).positions;
+          const spawn = getMarbleSpawnLayout(count, stage.spawn).positions;
           for (const [simulation, map] of [
             [a, oldStages[index]],
             [b, stage],
@@ -66,10 +69,10 @@ async function main() {
             simulation.loadStage(map);
             simulation.replaceMarbles(
               [
-                { name: 'A', count: 6, weight: 0.35 },
-                { name: 'B', count: 6, weight: 1.1 },
+                { name: 'A', count: first, weight: 0.35 },
+                { name: 'B', count: count - first, weight: 1.1 },
               ],
-              12,
+              count,
               spawn
             );
             simulation.start(ruleset);
@@ -107,7 +110,7 @@ async function main() {
     console.log = originalLog;
   }
   console.log(
-    `Matched ${races} races and ${comparisons} render/event checkpoints against ${baseline} (${boundedRaces} reached the frame limit)`
+    `Matched ${races} races (${count} marbles) and ${comparisons} render/event checkpoints against ${baseline} (${boundedRaces} reached the frame limit)`
   );
 }
 
