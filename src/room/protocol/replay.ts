@@ -1,4 +1,4 @@
-import type { ReplayDescriptor } from '../../sharedRoomProtocol';
+import { isReplaySeed, isReplayWinnerRange, type ReplayDescriptor } from '../../replayDescriptor';
 import { isSimulationRuleset } from '../../simulationRules';
 import { parseName } from '../../utils/utils';
 import {
@@ -14,15 +14,7 @@ export function validateRoomReplay(value: unknown): ReplayDescriptor | null {
   if (value.rulesetVersion !== undefined && !isSimulationRuleset(value.rulesetVersion)) return null;
 
   const seed = value.seed;
-  if (
-    !(
-      (typeof seed === 'number' && Number.isFinite(seed)) ||
-      (typeof seed === 'string' && isBoundedString(seed, 256, true))
-    )
-  ) {
-    return null;
-  }
-
+  if (!isReplaySeed(seed) || (typeof seed === 'string' && !isBoundedString(seed, 256, true))) return null;
   if (!isSafeInteger(value.mapIndex) || value.mapIndex < 0) return null;
   if (!Array.isArray(value.participants) || value.participants.length === 0) return null;
   if (value.participants.length > SHARED_ROOM_MAX_PARTICIPANTS) return null;
@@ -40,8 +32,8 @@ export function validateRoomReplay(value: unknown): ReplayDescriptor | null {
   if (totalCount <= 0) return null;
 
   if (!isRecord(value.winnerRange)) return null;
-  const { start, end } = value.winnerRange;
-  if (!isSafeInteger(start) || !isSafeInteger(end) || start < 0 || end < start || end >= SHARED_ROOM_MAX_PARTICIPANTS) {
+  const range = { start: value.winnerRange.start, end: value.winnerRange.end };
+  if (!isReplayWinnerRange(range) || range.end >= SHARED_ROOM_MAX_PARTICIPANTS) {
     return null;
   }
   if (typeof value.skillsEnabled !== 'boolean') return null;
@@ -52,7 +44,7 @@ export function validateRoomReplay(value: unknown): ReplayDescriptor | null {
     seed,
     mapIndex: value.mapIndex,
     participants,
-    winnerRange: { start, end },
+    winnerRange: range,
     skillsEnabled: value.skillsEnabled,
   };
 }

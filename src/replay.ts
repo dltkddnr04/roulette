@@ -1,21 +1,13 @@
 import type { RenderScale, WinnerRange } from './options';
-import { MAX_MARBLES, type RoundState } from './roundSession';
-import { isSimulationRuleset, type SimulationRuleset } from './simulationRules';
+import { isReplaySeed, isReplayWinnerRange, type ReplayDescriptor } from './replayDescriptor';
+import type { RoundState } from './roundSession';
+import { isSimulationRuleset } from './simulationRules';
+import { MAX_MARBLES } from './utils/participants';
 import type { Seed } from './utils/random';
 import { parseName } from './utils/utils';
 
-export type ReplayDescriptorV1 = Readonly<{
-  version: 1;
-  /** Absent on replays recorded with the original physics. */
-  rulesetVersion?: SimulationRuleset;
-  seed: Seed;
-  mapIndex: number;
-  participants: readonly string[];
-  winnerRange: Readonly<WinnerRange>;
-  skillsEnabled: boolean;
-}>;
-
-export type ReplayDescriptor = ReplayDescriptorV1;
+export type { ReplayDescriptor } from './replayDescriptor';
+export type ReplayDescriptorV1 = ReplayDescriptor;
 
 export type ThemeName = 'dark' | 'light';
 
@@ -46,12 +38,7 @@ export function validateReplayDescriptor(value: unknown, mapCount: number): Repl
   if (descriptor.rulesetVersion !== undefined && !isSimulationRuleset(descriptor.rulesetVersion)) {
     invalid('unsupported ruleset version');
   }
-  if (
-    (typeof descriptor.seed !== 'string' && typeof descriptor.seed !== 'number') ||
-    (typeof descriptor.seed === 'number' && !Number.isFinite(descriptor.seed))
-  ) {
-    invalid('seed must be a finite number or string');
-  }
+  if (!isReplaySeed(descriptor.seed)) invalid('seed must be a finite number or string');
   const mapIndex = descriptor.mapIndex;
   if (typeof mapIndex !== 'number' || !Number.isSafeInteger(mapIndex) || mapIndex < 0 || mapIndex >= mapCount) {
     invalid('mapIndex is out of range');
@@ -72,15 +59,7 @@ export function validateReplayDescriptor(value: unknown, mapCount: number): Repl
   }
 
   const range = descriptor.winnerRange;
-  if (
-    !range ||
-    !Number.isSafeInteger(range.start) ||
-    !Number.isSafeInteger(range.end) ||
-    range.start < 0 ||
-    range.end < range.start
-  ) {
-    invalid('winnerRange must contain a valid non-negative range');
-  }
+  if (!range || !isReplayWinnerRange(range)) invalid('winnerRange must contain a valid non-negative range');
   if (typeof descriptor.skillsEnabled !== 'boolean') invalid('skillsEnabled must be boolean');
 
   return {

@@ -3,6 +3,7 @@
  * Decoders live in room/protocol and have no simulation dependencies.
  */
 import type { StreamControl, StreamNotice } from './broadcast/control';
+import type { ReplayDescriptor } from './replayDescriptor';
 import type {
   SHARED_ROOM_PROTOCOL_VERSION,
   SHARED_ROOM_REPLAY_VERSION,
@@ -10,7 +11,8 @@ import type {
 } from './room/protocol/constants';
 import { type RosterSource, roomMarbles } from './room/protocol/values';
 import type { RoomAvatar } from './roomAvatar';
-import type { SimulationRuleset } from './simulationRules';
+
+export type { ReplayDescriptor } from './replayDescriptor';
 
 export { parseRoomClientMessage } from './room/protocol/clientMessages';
 export {
@@ -55,19 +57,6 @@ export type SharedPlaybackState = Readonly<{
 }>;
 
 export type SharedPlaybackPatch = Readonly<Partial<SharedPlaybackState>>;
-
-export type ReplayDescriptor = Readonly<{
-  version: SharedRoomReplayVersion;
-  rulesetVersion?: SimulationRuleset;
-  seed: number | string;
-  mapIndex: number;
-  participants: readonly string[];
-  winnerRange: Readonly<{
-    start: number;
-    end: number;
-  }>;
-  skillsEnabled: boolean;
-}>;
 
 export type RoomStatus = 'open' | 'closed' | 'expired';
 export type RoomRoundStatus = 'scheduled' | 'running' | 'finished' | 'cancelled';
