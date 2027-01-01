@@ -9,7 +9,6 @@ import type { RandomSource } from './utils/random';
 
 type MarbleBody = {
   body: Box2D.b2Body;
-  fixture: Box2D.b2Fixture;
   position: Box2D.b2Vec2;
 };
 
@@ -94,7 +93,6 @@ export class Box2dPhysics implements IPhysics {
     // separately cached by Emscripten and must be removed before pointers
     // can be reused by another world.
     this.Box2D.LeakMitigator.freeFromCache(marble.position);
-    this.Box2D.LeakMitigator.freeFromCache(marble.fixture);
     this.Box2D.LeakMitigator.freeFromCache(marble.body);
   }
 
@@ -301,13 +299,17 @@ export class Box2dPhysics implements IPhysics {
 
     const body = this.world.CreateBody(bodyDef);
     const fixture = body.CreateFixture(circleShape, 1 + this.randomSource.next());
+    // The body owns the native fixture. Nothing reads its JS handle. Retire
+    // just the wrapper now, preserving registration in the broad-phase tree.
+    this.Box2D.LeakMitigator.freeFromCache(fixture);
+    // Creating a disabled body here changes contact order in dense replays.
     body.SetAwake(false);
     body.SetEnabled(false);
     // GetPosition returns a reference to the body's transform, valid for
     // the life of the body. Avoid wrapping the same pointer on every read.
     // An interrupted batch may have already visited this ID.
     if (id < this.marbleCleanupIndex) this.marbleCleanupIndex = id;
-    this.marbleMap[id] = { body, fixture, position: body.GetPosition() };
+    this.marbleMap[id] = { body, position: body.GetPosition() };
   }
 
   shakeMarble(id: number): void {

@@ -28,6 +28,10 @@ test('reusing a world releases retired marble wrappers without invalidating stag
     const stageCounts = ['b2Body', 'b2Fixture', 'b2Vec2'].map(count);
     for (let round = 0; round < 3; round++) {
       for (let id = 0; id < 100; id++) physics.createMarble(id, id * 0.1, 1);
+      // Native fixtures must stay in the world, but no separate JS handle
+      // is needed for a marble fixture, even while its body is still live.
+      assert.equal(count('b2Fixture'), stageCounts[1]);
+      assert.equal(physics.world.GetBodyCount(), 101);
       physics.start();
       while (!physics.clearMarblesBatch(13)) {}
       assert.deepEqual(['b2Body', 'b2Fixture', 'b2Vec2'].map(count), stageCounts);
