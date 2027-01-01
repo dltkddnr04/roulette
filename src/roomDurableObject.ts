@@ -6,6 +6,9 @@ import type { BroadcastEntry, EntryAward, EntryTarget } from './broadcast/server
 import { reply } from './broadcast/server/http';
 import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
+import { isBoundedString, isFiniteNumber, isRecord, isSafeInteger } from './room/protocol/guards';
+import type { PersistedRoomState, PersistedScheduledRound, PersistedSyncRequest } from './room/server/stateCodec';
+import { type RoomSqlStorage, RoomStorage } from './room/server/storage';
 import { AVATAR_PAGE_SIZE, type RoomAvatar } from './roomAvatar';
 import {
   entriesPaused,
@@ -23,7 +26,6 @@ import {
   type RoomRoundResult,
   type RoomServerMessage,
   type RoomSnapshot,
-  type RoundEntryPolicy,
   roomMarbles,
   roomRoster,
   type ScheduledRound,
@@ -32,20 +34,16 @@ import {
   SHARED_ROOM_MAX_PARTICIPANT_STRING_LENGTH,
   SHARED_ROOM_MAX_PARTICIPANTS,
   SHARED_ROOM_MAX_REQUEST_ID_LENGTH,
-  SHARED_ROOM_MAX_ROUND_ID_LENGTH,
   SHARED_ROOM_MAX_TOKEN_LENGTH,
   SHARED_ROOM_PROTOCOL_VERSION,
   SHARED_ROOM_START_LEAD_MS,
   SHARED_ROOM_SYNC_FAILURE_REASONS,
   SHARED_ROOM_TTL_MS,
-  type SharedPlaybackState,
   type SharedRoomSyncFailureReason,
   validateRoomReplay,
   validateSharedPlaybackState,
 } from './sharedRoomProtocol';
 
-const ROOM_STATE_TABLE = 'room_state';
-const ROOM_STATE_ID = 1;
 const ROOM_TAG = 'room';
 const HOST_DISCONNECT_GRACE_MS = 2500;
 const PREPARATION_TIMEOUT_MS = 120_000;
@@ -67,61 +65,8 @@ type SocketAttachment = Readonly<{
   supportsPhysicsTickCatchUp?: true;
 }>;
 
-type PersistedScheduledRound = {
-  roundId: string;
-  sequence: number;
-  replay: ReplayDescriptor;
-  startAt: number;
-  status: ScheduledRound['status'];
-  playback: SharedPlaybackState;
-  playbackEffectiveAt: number;
-  playbackSequence: number;
-};
-
-type PersistedSyncRequest = {
-  requestId: string;
-  participantId: string;
-  roundId: string;
-  createdAt: number;
-  expiresAt: number;
-};
-
-type PersistedRoomState = {
-  protocolVersion: typeof SHARED_ROOM_PROTOCOL_VERSION;
-  roomCode: string;
-  revision: number;
-  createdAt: number;
-  updatedAt: number;
-  expiresAt: number;
-  status: 'open' | 'closed' | 'expired';
-  mode: RoomMode;
-  joinsOpen: boolean;
-  qrPaused: boolean;
-  roundEntryPolicy: RoundEntryPolicy;
-  preparation?: { id: string; expiresAt: number; roster: string[] };
-  participants: StoredMember[];
-  donationIds: string[];
-  chatIds: string[];
-  pendingSyncRequests: PersistedSyncRequest[];
-  hostTokenHash: string;
-  nextParticipantOrder: number;
-  nextSequence: number;
-  scheduledRound?: PersistedScheduledRound;
-  lastResult?: RoomRoundResult;
-  hostDisconnectCheckAt?: number;
-};
-
-interface SqlCursorLike {
-  toArray?: () => unknown[];
-  [Symbol.iterator]?: () => Iterator<unknown>;
-}
-
-interface SqlStorageLike {
-  exec(query: string, ...bindings: unknown[]): unknown;
-}
-
 interface DurableObjectStorageLike {
-  sql: SqlStorageLike;
+  sql: RoomSqlStorage;
   setAlarm(timestamp: number): Promise<void> | void;
   deleteAlarm?: () => Promise<void> | void;
 }
@@ -143,35 +88,6 @@ function publicMember({ participantId, displayName, joinedAt, order, source, mar
   const member = { participantId, displayName, joinedAt, order };
   if (!source) return member;
   return { ...member, source: isPlatform(source) ? source : 'legacy', marbles };
-}
-
-function isRecord(value: unknown): value is JsonRecord {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function isFiniteNumber(value: unknown): value is number {
-  return typeof value === 'number' && Number.isFinite(value);
-}
-
-function isSafeInteger(value: unknown): value is number {
-  return typeof value === 'number' && Number.isSafeInteger(value);
-}
-
-function hasControlCharacter(value: string): boolean {
-  for (const character of value) {
-    const codePoint = character.codePointAt(0) ?? 0;
-    if ((codePoint >= 0 && codePoint <= 0x1f) || (codePoint >= 0x7f && codePoint <= 0x9f)) return true;
-  }
-  return false;
-}
-
-function isBoundedString(value: unknown, maximum: number, allowEmpty = false): value is string {
-  return (
-    typeof value === 'string' &&
-    (allowEmpty || value.length > 0) &&
-    value.length <= maximum &&
-    !hasControlCharacter(value)
-  );
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -234,20 +150,6 @@ function equalSecrets(left: string, right: string): boolean {
   return difference === 0;
 }
 
-function rowsFromSqlResult(result: unknown): unknown[] {
-  if (Array.isArray(result)) return result;
-  if (!result || typeof result !== 'object') return [];
-
-  const cursor = result as SqlCursorLike;
-  if (typeof cursor.toArray === 'function') return cursor.toArray();
-  if (typeof cursor[Symbol.iterator] === 'function') return Array.from(cursor as Iterable<unknown>);
-  return [];
-}
-
-function isValidHash(value: unknown): value is string {
-  return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
-}
-
 function refreshRoomExpiry(state: PersistedRoomState, now: number): boolean {
   const nextExpiry = Math.max(state.expiresAt, now + SHARED_ROOM_TTL_MS);
   if (nextExpiry === state.expiresAt) return false;
@@ -282,210 +184,6 @@ function cloneResult(result: RoomRoundResult): RoomRoundResult {
     winners: result.winners.slice(),
     reportedAt: result.reportedAt,
   };
-}
-
-function parsePersistedRound(value: unknown): PersistedScheduledRound | undefined {
-  if (!isRecord(value)) return undefined;
-  const replay = validateRoomReplay(value.replay);
-  const playback =
-    value.playback === undefined ? { speed: 1, fastForward: false } : validateSharedPlaybackState(value.playback);
-  const playbackEffectiveAt = value.playbackEffectiveAt === undefined ? value.startAt : value.playbackEffectiveAt;
-  const playbackSequence = value.playbackSequence === undefined ? 0 : value.playbackSequence;
-  if (
-    !isBoundedString(value.roundId, SHARED_ROOM_MAX_ROUND_ID_LENGTH) ||
-    !isSafeInteger(value.sequence) ||
-    value.sequence <= 0 ||
-    !replay ||
-    !isFiniteNumber(value.startAt) ||
-    !playback ||
-    !isFiniteNumber(playbackEffectiveAt) ||
-    !isSafeInteger(playbackSequence) ||
-    playbackSequence < 0 ||
-    (value.status !== 'scheduled' &&
-      value.status !== 'running' &&
-      value.status !== 'finished' &&
-      value.status !== 'cancelled')
-  ) {
-    return undefined;
-  }
-  return {
-    roundId: value.roundId,
-    sequence: value.sequence,
-    replay,
-    startAt: value.startAt,
-    status: value.status,
-    playback,
-    playbackEffectiveAt,
-    playbackSequence,
-  };
-}
-
-function parsePersistedResult(value: unknown): RoomRoundResult | undefined {
-  if (!isRecord(value) || !isBoundedString(value.roundId, SHARED_ROOM_MAX_ROUND_ID_LENGTH)) return undefined;
-  if (!Array.isArray(value.winners) || value.winners.length > SHARED_ROOM_MAX_PARTICIPANTS) return undefined;
-  if (!isFiniteNumber(value.reportedAt)) return undefined;
-  const winners: string[] = [];
-  for (const winner of value.winners) {
-    if (!isBoundedString(winner, SHARED_ROOM_MAX_PARTICIPANT_STRING_LENGTH)) return undefined;
-    winners.push(winner);
-  }
-  return { roundId: value.roundId, winners, reportedAt: value.reportedAt };
-}
-
-function parsePersistedState(value: unknown): PersistedRoomState | null {
-  if (!isRecord(value)) return null;
-  // Pre-v6 rooms offered both sources with a separate QR admission switch.
-  const mode = value.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION && value.mode === undefined ? 'both' : value.mode;
-  if (
-    // Old room records and unversioned replays remain readable after an upgrade.
-    (value.protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION &&
-      value.protocolVersion !== 5 &&
-      value.protocolVersion !== 4 &&
-      value.protocolVersion !== 3 &&
-      value.protocolVersion !== 2 &&
-      value.protocolVersion !== 1) ||
-    !isValidRoomCode(value.roomCode) ||
-    !isSafeInteger(value.revision) ||
-    value.revision < 0 ||
-    !isFiniteNumber(value.createdAt) ||
-    !isFiniteNumber(value.updatedAt) ||
-    !isFiniteNumber(value.expiresAt) ||
-    (value.status !== 'open' && value.status !== 'closed' && value.status !== 'expired') ||
-    typeof value.joinsOpen !== 'boolean' ||
-    (value.qrPaused !== undefined && typeof value.qrPaused !== 'boolean') ||
-    !isRoomMode(mode) ||
-    (!hasRoomSource(mode, 'sharing') && value.joinsOpen) ||
-    (value.roundEntryPolicy !== undefined && value.roundEntryPolicy !== 'next' && value.roundEntryPolicy !== 'pause') ||
-    !Array.isArray(value.participants) ||
-    value.participants.length > SHARED_ROOM_MAX_PARTICIPANTS ||
-    !isValidHash(value.hostTokenHash) ||
-    !isSafeInteger(value.nextParticipantOrder) ||
-    value.nextParticipantOrder < 0 ||
-    !isSafeInteger(value.nextSequence) ||
-    value.nextSequence < 0
-  ) {
-    return null;
-  }
-
-  const donationIds = value.donationIds === undefined ? [] : value.donationIds;
-  const chatIds = value.chatIds === undefined ? [] : value.chatIds;
-  const validReceipts = (ids: unknown): ids is string[] =>
-    Array.isArray(ids) && ids.length <= SHARED_ROOM_MAX_PARTICIPANTS * 2 && ids.every(isValidHash);
-  if (!validReceipts(donationIds) || !validReceipts(chatIds)) return null;
-  const participants: StoredMember[] = [];
-  for (const participant of value.participants) {
-    if (!isRecord(participant)) return null;
-    if (
-      !isBoundedString(participant.participantId, SHARED_ROOM_MAX_TOKEN_LENGTH) ||
-      !isValidRoomDisplayName(participant.displayName) ||
-      !isFiniteNumber(participant.joinedAt) ||
-      !isSafeInteger(participant.order) ||
-      participant.order < 0
-    ) {
-      return null;
-    }
-    const base = {
-      participantId: participant.participantId,
-      displayName: normalizeRoomDisplayName(participant.displayName),
-      joinedAt: participant.joinedAt,
-      order: participant.order,
-    };
-    if (participant.source === undefined && isValidHash(participant.resumeTokenHash)) {
-      participants.push({ ...base, resumeTokenHash: participant.resumeTokenHash });
-    } else if (
-      (participant.source === 'soop' || isPlatform(participant.source)) &&
-      isValidHash(participant.identity) &&
-      isSafeInteger(participant.marbles) &&
-      participant.marbles > 0 &&
-      typeof participant.chatJoined === 'boolean' &&
-      (participant.donationCredit === undefined ||
-        (isSafeInteger(participant.donationCredit) &&
-          participant.donationCredit >= 0 &&
-          participant.donationCredit <= SHARED_ROOM_MAX_PARTICIPANTS))
-    ) {
-      participants.push({
-        ...base,
-        source: participant.source,
-        identity: participant.identity,
-        marbles: participant.marbles,
-        chatJoined: participant.chatJoined,
-        ...(participant.donationCredit !== undefined && { donationCredit: participant.donationCredit }),
-      });
-    } else return null;
-  }
-  if (roomMarbles(participants) > SHARED_ROOM_MAX_PARTICIPANTS) return null;
-
-  const scheduledRound = value.scheduledRound === undefined ? undefined : parsePersistedRound(value.scheduledRound);
-  if (value.scheduledRound !== undefined && !scheduledRound) return null;
-  const lastResult = value.lastResult === undefined ? undefined : parsePersistedResult(value.lastResult);
-  if (value.lastResult !== undefined && !lastResult) return null;
-  const rawPendingSyncRequests = value.pendingSyncRequests === undefined ? [] : value.pendingSyncRequests;
-  if (!Array.isArray(rawPendingSyncRequests) || rawPendingSyncRequests.length > SHARED_ROOM_MAX_PARTICIPANTS)
-    return null;
-  const pendingSyncRequests: PersistedSyncRequest[] = [];
-  const pendingRequestIds = new Set<string>();
-  for (const pending of rawPendingSyncRequests) {
-    if (
-      !isRecord(pending) ||
-      !isBoundedString(pending.requestId, SHARED_ROOM_MAX_REQUEST_ID_LENGTH) ||
-      !isBoundedString(pending.participantId, SHARED_ROOM_MAX_TOKEN_LENGTH) ||
-      !isBoundedString(pending.roundId, SHARED_ROOM_MAX_ROUND_ID_LENGTH) ||
-      !isFiniteNumber(pending.createdAt) ||
-      !isFiniteNumber(pending.expiresAt) ||
-      pending.expiresAt <= pending.createdAt ||
-      pendingRequestIds.has(pending.requestId)
-    ) {
-      return null;
-    }
-    pendingRequestIds.add(pending.requestId);
-    pendingSyncRequests.push({
-      requestId: pending.requestId,
-      participantId: pending.participantId,
-      roundId: pending.roundId,
-      createdAt: pending.createdAt,
-      expiresAt: pending.expiresAt,
-    });
-  }
-
-  if (value.hostDisconnectCheckAt !== undefined && !isFiniteNumber(value.hostDisconnectCheckAt)) return null;
-
-  const state: PersistedRoomState = {
-    protocolVersion: SHARED_ROOM_PROTOCOL_VERSION,
-    roomCode: value.roomCode,
-    revision: value.revision,
-    createdAt: value.createdAt,
-    updatedAt: value.updatedAt,
-    expiresAt: value.expiresAt,
-    status: value.status,
-    mode,
-    joinsOpen: value.joinsOpen,
-    qrPaused: hasRoomSource(mode, 'sharing') ? !value.joinsOpen : value.qrPaused === true,
-    roundEntryPolicy: value.roundEntryPolicy ?? 'next',
-    donationIds,
-    chatIds,
-    participants,
-    pendingSyncRequests,
-    hostTokenHash: value.hostTokenHash,
-    nextParticipantOrder: value.nextParticipantOrder,
-    nextSequence: value.nextSequence,
-  };
-  if (scheduledRound) state.scheduledRound = scheduledRound;
-  if (value.preparation !== undefined) {
-    const item = value.preparation;
-    if (
-      !isRecord(item) ||
-      !isBoundedString(item.id, SHARED_ROOM_MAX_REQUEST_ID_LENGTH) ||
-      !isFiniteNumber(item.expiresAt) ||
-      !Array.isArray(item.roster) ||
-      item.roster.length > SHARED_ROOM_MAX_PARTICIPANTS ||
-      !item.roster.every((name) => isBoundedString(name, SHARED_ROOM_MAX_PARTICIPANT_STRING_LENGTH))
-    )
-      return null;
-    state.preparation = { id: item.id, expiresAt: item.expiresAt, roster: item.roster };
-  }
-  if (lastResult) state.lastResult = lastResult;
-  if (value.hostDisconnectCheckAt !== undefined) state.hostDisconnectCheckAt = value.hostDisconnectCheckAt;
-  return state;
 }
 
 function attachmentRole(value: unknown): SocketAttachment {
@@ -525,6 +223,7 @@ function messageByteLength(value: string): number {
 }
 
 export class RoomDurableObject {
+  private readonly storage: RoomStorage;
   private readonly attachments = new WeakMap<object, SocketAttachment>();
 
   private streams?: RoomStreams;
@@ -535,12 +234,7 @@ export class RoomDurableObject {
     private readonly state: DurableObjectStateLike,
     private readonly env: BroadcastBindings = {}
   ) {
-    this.ensureTable();
-    // Keeping photos outside room_state makes all non-photo snapshots, hot
-    // roster updates, replay descriptors and alarm writes independent of size.
-    this.state.storage.sql.exec(`CREATE TABLE IF NOT EXISTS room_avatars (
-      seq INTEGER PRIMARY KEY, participantId TEXT NOT NULL, image TEXT NOT NULL, broadcast INTEGER NOT NULL
-    )`);
+    this.storage = new RoomStorage(state.storage.sql);
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -690,29 +384,8 @@ export class RoomDurableObject {
     await this.webSocketClose(webSocket);
   }
 
-  private ensureTable(): void {
-    this.state.storage.sql.exec(
-      `CREATE TABLE IF NOT EXISTS ${ROOM_STATE_TABLE} (
-        id INTEGER PRIMARY KEY CHECK(id = 1),
-        value TEXT NOT NULL
-      )`
-    );
-  }
-
   private readState(): PersistedRoomState | null {
-    this.ensureTable();
-    const result = this.state.storage.sql.exec(`SELECT value FROM ${ROOM_STATE_TABLE} WHERE id = ?`, ROOM_STATE_ID);
-    const rows = rowsFromSqlResult(result);
-    if (rows.length === 0) return null;
-
-    const row = rows[0];
-    const serialized = typeof row === 'string' ? row : isRecord(row) ? row.value : undefined;
-    if (typeof serialized !== 'string') return null;
-    try {
-      return parsePersistedState(JSON.parse(serialized) as unknown);
-    } catch {
-      return null;
-    }
+    return this.storage.read();
   }
 
   private updateAdmission(state: PersistedRoomState) {
@@ -733,20 +406,12 @@ export class RoomDurableObject {
   }
 
   private writeState(state: PersistedRoomState): void {
-    this.ensureTable();
-    this.state.storage.sql.exec(
-      `INSERT INTO ${ROOM_STATE_TABLE} (id, value) VALUES (?, ?)
-       ON CONFLICT(id) DO UPDATE SET value = excluded.value`,
-      ROOM_STATE_ID,
-      JSON.stringify(state)
-    );
+    this.storage.write(state);
     if (this.streams) this.updateAdmission(state);
   }
 
   private deleteState(): void {
-    this.ensureTable();
-    this.state.storage.sql.exec('DELETE FROM room_avatars');
-    this.state.storage.sql.exec(`DELETE FROM ${ROOM_STATE_TABLE} WHERE id = ?`, ROOM_STATE_ID);
+    this.storage.delete();
   }
 
   private async handleCreate(request: Request): Promise<Response> {
@@ -789,7 +454,7 @@ export class RoomDurableObject {
       nextParticipantOrder: 0,
       nextSequence: 0,
     };
-    this.state.storage.sql.exec('DELETE FROM room_avatars');
+    this.storage.clearAvatars();
     this.writeState(state);
     await this.scheduleAlarm(state);
     return jsonResponse({
@@ -1295,13 +960,7 @@ export class RoomDurableObject {
 
   private storeAvatar(member: StoredMember, image: string): void {
     const { participantId, order } = member;
-    this.state.storage.sql.exec(
-      'INSERT OR REPLACE INTO room_avatars (seq, participantId, image, broadcast) VALUES (?, ?, ?, ?)',
-      order,
-      participantId,
-      image,
-      member.source ? 1 : 0
-    );
+    this.storage.storeAvatar(order, participantId, image, !!member.source);
     this.broadcast({ type: 'room.avatars', images: [{ participantId, image }] });
   }
 
@@ -1317,25 +976,12 @@ export class RoomDurableObject {
         !room.participants.some((member) => member.participantId === attachment.participantId))
     )
       return;
-    const rows = rowsFromSqlResult(
-      this.state.storage.sql.exec(
-        'SELECT seq, participantId, image FROM room_avatars WHERE seq > ? ORDER BY seq LIMIT ?',
-        attachment.avatarCursor ?? -1,
-        AVATAR_PAGE_SIZE + 1
-      )
-    );
+    const rows = this.storage.readAvatars(attachment.avatarCursor ?? -1, AVATAR_PAGE_SIZE + 1);
     const images: RoomAvatar[] = [];
     let bytes = 0;
     let cursor = -1;
     let more = false;
     for (const row of rows) {
-      if (
-        !isRecord(row) ||
-        !isSafeInteger(row.seq) ||
-        typeof row.participantId !== 'string' ||
-        typeof row.image !== 'string'
-      )
-        continue;
       // Base64 data and our generated IDs are ASCII. Leave ample JSON overhead.
       if (images.length === AVATAR_PAGE_SIZE || bytes + row.image.length > SHARED_ROOM_MAX_MESSAGE_BYTES - 16384) {
         more = true;
@@ -1564,7 +1210,7 @@ export class RoomDurableObject {
           if (!marbles) {
             this.streams?.removeProfile(member.participantId);
             state.participants.splice(index, 1);
-            this.state.storage.sql.exec('DELETE FROM room_avatars WHERE seq = ?', member.order);
+            this.storage.deleteAvatar(member.order);
           } else {
             state.participants[index] = {
               ...member,
@@ -1589,10 +1235,10 @@ export class RoomDurableObject {
           if (message.action === 'clear-all') {
             this.revokeGuests('roster_cleared');
             state.participants = [];
-            this.state.storage.sql.exec('DELETE FROM room_avatars');
+            this.storage.clearAvatars();
           } else {
             state.participants = state.participants.filter((member) => !member.source);
-            this.state.storage.sql.exec('DELETE FROM room_avatars WHERE broadcast = 1');
+            this.storage.clearAvatars(true);
           }
         }
       } else if (message.action === 'next' || message.action === 'pause') {
@@ -1845,7 +1491,7 @@ export class RoomDurableObject {
 
     const now = Date.now();
     this.disposeStreams();
-    this.state.storage.sql.exec('DELETE FROM room_avatars');
+    this.storage.clearAvatars();
     state.status = 'closed';
     state.preparation = undefined;
     state.joinsOpen = false;
@@ -1881,7 +1527,7 @@ export class RoomDurableObject {
       return;
     }
 
-    this.state.storage.sql.exec('DELETE FROM room_avatars WHERE seq = ?', state.participants[participantIndex].order);
+    this.storage.deleteAvatar(state.participants[participantIndex].order);
     state.participants.splice(participantIndex, 1);
     this.failPendingSyncRequests(
       state,
