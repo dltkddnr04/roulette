@@ -1373,6 +1373,8 @@ export class FairnessCoordinator {
       });
     } catch (error) {
       // Leave the durable claim for the next owner's interrupted-draw recovery.
+      const claim = this.reservations.claimed.get(drawId);
+      if (claim) this.history.abandonClaim(claim.event);
       this.markUnavailable(error);
     } finally {
       this.reservations.claimed.delete(drawId);
@@ -1591,6 +1593,7 @@ export class FairnessCoordinator {
       this.recordDiagnostic('draw.finalize.ready', details);
       return true;
     } catch (error) {
+      this.history.abandonClaim(claim.event);
       this.markUnavailable(error);
       throw error;
     } finally {

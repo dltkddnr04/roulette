@@ -136,6 +136,17 @@ export class FairnessJournal {
     this.apply([event], 0);
   }
 
+  /**
+   * A rejected settlement is ambiguous. A legacy store can commit a prefix
+   * and an adapter can reject after committing both records. Remove only the
+   * exact local preview and force a durable read before the next recovery,
+   * even if the transaction aborted without changing the history stamp.
+   */
+  abandonClaim(event: FairnessDrawPreparedEvent): void {
+    if (!this.prepared(event.drawId) || !this.log.includes(event)) return;
+    this.install({ events: this.log.filter((entry) => entry !== event), historyStamp: null });
+  }
+
   persisted(events: readonly FairnessEvent[], revisionIncrement = 1): boolean {
     const newEvents = events.filter((event) => !this.eventIds.has(event.eventId));
     if (!newEvents.length) return false;
