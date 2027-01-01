@@ -43,7 +43,7 @@ jobs:
       - name: Record complexity and workload measurements
         if: matrix.node == '26.x'
         run: |
-          pnpm run complexity
+          pnpm run complexity --max 30
           pnpm run benchmark:fairness
           pnpm run benchmark:room
       - name: Install browser engines

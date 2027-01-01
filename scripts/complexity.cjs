@@ -10,8 +10,14 @@ const { values } = parseArgs({
     root: { type: 'string', default: '.' },
     json: { type: 'boolean' },
     limit: { type: 'string', default: '20' },
+    max: { type: 'string' },
   },
 });
+
+const maximum = values.max === undefined ? undefined : Number(values.max);
+if (maximum !== undefined && (!Number.isSafeInteger(maximum) || maximum < 1)) {
+  throw new Error('--max must be a positive integer');
+}
 
 const branches = new Set([
   ts.SyntaxKind.IfStatement,
@@ -77,7 +83,7 @@ const summary = {
   modules: modules.length,
   lines: modules.reduce((sum, mod) => sum + mod.lines, 0),
   functions: methods.length,
-  max: methods[0].complexity,
+  max: methods[0]?.complexity ?? 0,
   over30: methods.filter((m) => m.complexity > 30).length,
   over50: methods.filter((m) => m.complexity > 50).length,
   branches: methods.reduce((sum, m) => sum + m.complexity - 1, 0),
@@ -86,4 +92,14 @@ if (values.json) console.log(JSON.stringify({ summary, modules, methods }, null,
 else {
   console.table([summary]);
   console.table(methods.slice(0, Number(values.limit)));
+}
+
+if (maximum !== undefined && summary.max > maximum) {
+  for (const method of methods) {
+    if (method.complexity <= maximum) break;
+    console.error(
+      `${method.file}:${method.line} ${method.name} has complexity ${method.complexity} (limit ${maximum})`
+    );
+  }
+  process.exitCode = 1;
 }
