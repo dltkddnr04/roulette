@@ -1,3 +1,6 @@
+import { IndexedDatabase } from './utils/indexedDatabase';
+import { readLocalStorage, writeLocalStorage } from './utils/storage';
+
 export type SponsorAsset = {
   id: string;
   name: string;
@@ -19,53 +22,27 @@ export type SponsorState = SponsorSettings & {
   assets: SponsorAssetInfo[];
 };
 
-import { readLocalStorage, writeLocalStorage } from './utils/storage';
-
 const DATABASE_NAME = 'marble-roulette-sponsors';
 const DATABASE_VERSION = 1;
 const ASSET_STORE_NAME = 'assets';
 const SETTINGS_STORAGE_KEY = 'mbr_sponsor_settings';
 
 class SponsorStorage {
-  private databasePromise: Promise<IDBDatabase> | null = null;
+  private readonly database = new IndexedDatabase(DATABASE_NAME, DATABASE_VERSION, 'Sponsor', (database) => {
+    if (!database.objectStoreNames.contains(ASSET_STORE_NAME)) {
+      database.createObjectStore(ASSET_STORE_NAME, { keyPath: 'id' });
+    }
+  });
+  private closed = false;
 
-  private open(): Promise<IDBDatabase> {
-    if (this.databasePromise) return this.databasePromise;
-
-    const databasePromise = new Promise<IDBDatabase>((resolve, reject) => {
-      if (typeof indexedDB === 'undefined') {
-        reject(new Error('IndexedDB is not supported'));
-        return;
-      }
-
-      const request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
-      request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains(ASSET_STORE_NAME)) {
-          request.result.createObjectStore(ASSET_STORE_NAME, { keyPath: 'id' });
-        }
-      };
-      request.onsuccess = () => {
-        const database = request.result;
-        const reset = () => {
-          database.close();
-          if (this.databasePromise === databasePromise) this.databasePromise = null;
-        };
-        database.onversionchange = reset;
-        database.onclose = reset;
-        resolve(database);
-      };
-      request.onerror = () => reject(request.error ?? new Error('Failed to open sponsor storage'));
-    }).catch((error) => {
-      this.databasePromise = null;
-      throw error;
-    });
-
-    this.databasePromise = databasePromise;
-    return databasePromise;
+  close(): void {
+    this.closed = true;
+    this.database.close();
   }
 
   private async request<T>(mode: IDBTransactionMode, operation: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
-    const database = await this.open();
+    if (this.closed) throw new Error('Sponsor storage is closed');
+    const database = await this.database.open();
 
     return new Promise((resolve, reject) => {
       try {
@@ -128,10 +105,21 @@ export class SponsorManager {
   private image: HTMLImageElement | null = null;
   private imageObjectUrl: string | null = null;
   private imageLoadVersion = 0;
+  private disposed = false;
+  private readonly pendingImages = new Set<() => void>();
 
   constructor() {
     this.settings = this.loadSettings();
     this.readyPromise = this.loadSelectedImage();
+  }
+
+  /** Release image URLs and storage without changing the saved selection. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.imageLoadVersion++;
+    this.clearImage();
+    this.storage.close();
   }
 
   get renderImage(): HTMLImageElement | null {
@@ -157,6 +145,7 @@ export class SponsorManager {
       createdAt: Date.now(),
     };
     await this.storage.putAsset(asset);
+    if (this.disposed) throw new Error('Sponsor manager is disposed');
     this.assets.push({ id: asset.id, name: asset.name, createdAt: asset.createdAt });
     this.sortAssets();
 
@@ -184,6 +173,7 @@ export class SponsorManager {
     if (!asset) return;
 
     await this.storage.deleteAsset(assetId);
+    if (this.disposed) return;
     this.assets = this.assets.filter((candidate) => candidate.id !== assetId);
     if (this.settings.selectedAssetId === assetId) {
       this.settings.selectedAssetId = null;
@@ -194,6 +184,7 @@ export class SponsorManager {
 
   async setEnabled(enabled: boolean): Promise<void> {
     await this.readyPromise;
+    if (this.disposed) return;
     if (this.settings.enabled === enabled && (!enabled || this.image)) return;
     this.settings.enabled = enabled === true;
     this.saveSettings();
@@ -202,15 +193,19 @@ export class SponsorManager {
 
   private async ensureAssets(): Promise<void> {
     await this.readyPromise;
+    if (this.disposed) throw new Error('Sponsor manager is disposed');
     this.assetListPromise ??= this.loadAssets();
     return this.assetListPromise;
   }
 
   private async loadAssets(): Promise<void> {
     try {
-      this.assets = await this.storage.listAssets();
+      const assets = await this.storage.listAssets();
+      if (this.disposed) return;
+      this.assets = assets;
       this.sortAssets();
     } catch (error) {
+      if (this.disposed) return;
       console.warn('Sponsor storage unavailable', error);
       this.assetListPromise = null;
       // A temporary storage failure must not erase the saved selection.
@@ -225,6 +220,7 @@ export class SponsorManager {
   }
 
   private async loadSelectedImage(uploaded?: SponsorAsset): Promise<void> {
+    if (this.disposed) return;
     const loadVersion = ++this.imageLoadVersion;
     this.clearImage();
     const { enabled, selectedAssetId } = this.settings;
@@ -232,7 +228,7 @@ export class SponsorManager {
 
     try {
       const asset = uploaded ?? (await this.storage.getAsset(selectedAssetId));
-      if (loadVersion !== this.imageLoadVersion) return;
+      if (this.disposed || loadVersion !== this.imageLoadVersion) return;
       if (!asset) {
         this.assets = this.assets.filter((item) => item.id !== selectedAssetId);
         this.settings.selectedAssetId = null;
@@ -253,13 +249,34 @@ export class SponsorManager {
   private loadImage(objectUrl: string): Promise<HTMLImageElement> {
     return new Promise((resolve, reject) => {
       const image = new Image();
-      image.addEventListener('load', () => resolve(image));
-      image.addEventListener('error', () => reject(new Error('Failed to load sponsor image')));
+      const cleanup = () => {
+        image.removeEventListener('load', onLoad);
+        image.removeEventListener('error', onError);
+        this.pendingImages.delete(cancel);
+      };
+      const onLoad = () => {
+        cleanup();
+        resolve(image);
+      };
+      const onError = () => {
+        cleanup();
+        reject(new Error('Failed to load sponsor image'));
+      };
+      const cancel = () => {
+        cleanup();
+        image.removeAttribute('src');
+        reject(new Error('Sponsor image load was cancelled'));
+      };
+      this.pendingImages.add(cancel);
+      image.addEventListener('load', onLoad);
+      image.addEventListener('error', onError);
       image.src = objectUrl;
     });
   }
 
   private clearImage(): void {
+    for (const cancel of this.pendingImages) cancel();
+    this.pendingImages.clear();
     if (this.imageObjectUrl) URL.revokeObjectURL(this.imageObjectUrl);
     this.imageObjectUrl = null;
     this.image = null;

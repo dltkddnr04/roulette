@@ -31,7 +31,6 @@ import {
   profileMatches,
   profileOrder,
   readProfiles,
-  storageUnavailable,
   validateProfile,
   validateReservation,
 } from './fairness/storage/records';
@@ -45,6 +44,7 @@ import {
   recovery,
   removeMatching,
 } from './fairness/storage/transitions';
+import { IndexedDatabase } from './utils/indexedDatabase';
 
 export type {
   FairnessEventStore,
@@ -72,74 +72,27 @@ import type {
 export { DEFAULT_FAIRNESS_PROFILE_ID, DEFAULT_FAIRNESS_PROFILE_NAME } from './fairness/storage/constants';
 
 export class IndexedDbFairnessStore implements FairnessEventStore {
-  private databasePromise: Promise<IDBDatabase> | null = null;
+  private readonly database = new IndexedDatabase(DATABASE_NAME, DATABASE_VERSION, 'Fairness', (database) => {
+    if (!database.objectStoreNames.contains(EVENT_STORE_NAME)) {
+      database.createObjectStore(EVENT_STORE_NAME, { keyPath: 'sequence', autoIncrement: true });
+    }
+    if (!database.objectStoreNames.contains(RESERVATION_STORE_NAME)) {
+      database.createObjectStore(RESERVATION_STORE_NAME, { keyPath: 'reservationId' });
+    }
+    if (!database.objectStoreNames.contains(PROFILE_STORE_NAME)) {
+      database.createObjectStore(PROFILE_STORE_NAME, { keyPath: 'id' });
+    }
+  });
   private quarantine = { unknown: false, profiles: new Set<string>() };
   private quarantineRead = 0;
   private quarantinePublished = 0;
 
   close(): void {
-    const pending = this.databasePromise;
-    this.databasePromise = null;
-    void pending?.then(
-      (database) => database.close(),
-      () => undefined
-    );
+    this.database.close();
   }
 
   private open(): Promise<IDBDatabase> {
-    if (this.databasePromise) return this.databasePromise;
-
-    const databasePromise = new Promise<IDBDatabase>((resolve, reject) => {
-      if (typeof indexedDB === 'undefined') {
-        reject(storageUnavailable());
-        return;
-      }
-
-      let request: IDBOpenDBRequest;
-      try {
-        request = indexedDB.open(DATABASE_NAME, DATABASE_VERSION);
-      } catch (error) {
-        reject(error);
-        return;
-      }
-      request.onupgradeneeded = () => {
-        if (!request.result.objectStoreNames.contains(EVENT_STORE_NAME)) {
-          request.result.createObjectStore(EVENT_STORE_NAME, { keyPath: 'sequence', autoIncrement: true });
-        }
-        if (!request.result.objectStoreNames.contains(RESERVATION_STORE_NAME)) {
-          request.result.createObjectStore(RESERVATION_STORE_NAME, { keyPath: 'reservationId' });
-        }
-        if (!request.result.objectStoreNames.contains(PROFILE_STORE_NAME)) {
-          request.result.createObjectStore(PROFILE_STORE_NAME, { keyPath: 'id' });
-        }
-      };
-      let blocked = false;
-      request.onsuccess = () => {
-        const database = request.result;
-        // onblocked does not cancel the browser request. A successful late
-        // open no longer has an owner and would block future upgrades.
-        if (blocked) {
-          database.close();
-          return;
-        }
-        database.onversionchange = () => {
-          database.close();
-          if (this.databasePromise === databasePromise) this.databasePromise = null;
-        };
-        resolve(database);
-      };
-      request.onerror = () => reject(request.error ?? storageUnavailable());
-      request.onblocked = () => {
-        blocked = true;
-        reject(new Error('Fairness storage is blocked'));
-      };
-    }).catch((error) => {
-      if (this.databasePromise === databasePromise) this.databasePromise = null;
-      throw error;
-    });
-
-    this.databasePromise = databasePromise;
-    return databasePromise;
+    return this.database.open();
   }
 
   private async request<T>(

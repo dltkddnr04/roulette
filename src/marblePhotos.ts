@@ -13,11 +13,14 @@ export class MarblePhotos {
   private active = 0;
   private readyForMore?: () => void;
   private enabled = true;
+  private disposed = false;
+  private readonly decoding = new Set<HTMLImageElement>();
 
   private readonly listeners = new Set<() => void>();
   constructor(private readonly redraw: () => void) {}
 
   readonly subscribe = (notify: () => void) => {
+    if (this.disposed) return () => {};
     this.listeners.add(notify);
     return () => {
       this.listeners.delete(notify);
@@ -38,13 +41,13 @@ export class MarblePhotos {
   }
 
   show(enabled: boolean) {
-    if (enabled === this.enabled) return;
+    if (this.disposed || enabled === this.enabled) return;
     this.enabled = enabled;
     this.invalidate();
   }
 
   retain(participants: readonly RoomParticipant[]) {
-    if (!this.members.size) return;
+    if (this.disposed || !this.members.size) return;
     const present = new Map(participants.map((member) => [member.participantId, member.displayName]));
     let dirty = false;
     for (const [id, slot] of this.members) {
@@ -62,6 +65,7 @@ export class MarblePhotos {
   }
 
   accept(participants: readonly RoomParticipant[], photos: readonly RoomAvatar[], nextPage?: () => void) {
+    if (this.disposed) return;
     if (nextPage) this.readyForMore = nextPage;
     for (const { participantId, image } of photos) {
       if (this.members.has(participantId)) continue;
@@ -74,7 +78,28 @@ export class MarblePhotos {
     this.pump();
   }
 
+  /** Release decoded canvases and stop pending image loads and page requests. */
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.readyForMore = undefined;
+    this.pending = [];
+    for (const image of this.decoding) {
+      image.onload = image.onerror = null;
+      image.removeAttribute('src');
+    }
+    this.decoding.clear();
+    this.active = 0;
+    for (const slot of this.members.values()) {
+      if (slot.canvas) slot.canvas.width = slot.canvas.height = 0;
+    }
+    this.members.clear();
+    this.images.clear();
+    this.listeners.clear();
+  }
+
   private pump() {
+    if (this.disposed) return;
     // Backpressure for initial sync: a reconnect with many participants
     // must not buffer every encoded photo while the browser decodes three.
     if (!this.pending.length && this.active === 0 && this.readyForMore) {
@@ -88,7 +113,9 @@ export class MarblePhotos {
       this.active++;
       const image = new Image();
       image.decoding = 'async';
+      this.decoding.add(image);
       const done = () => {
+        if (!this.decoding.delete(image)) return;
         image.onload = image.onerror = null;
         this.active--;
         this.pump();
@@ -97,7 +124,7 @@ export class MarblePhotos {
       image.onload = () => {
         try {
           const { participantId, slot } = job;
-          if (this.members.get(participantId) !== slot) return;
+          if (this.disposed || this.members.get(participantId) !== slot) return;
           const edge = Math.min(image.naturalWidth, image.naturalHeight);
           if (edge <= 0) return;
           const canvas = document.createElement('canvas');

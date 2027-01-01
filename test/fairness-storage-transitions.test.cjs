@@ -184,3 +184,39 @@ test('a previously blocked IndexedDB open closes its late connection without aff
   await Promise.resolve();
   assert.equal(pending[1].result.close.mock.callCount(), 1);
 });
+
+test('closing a store during database open rejects the old request and releases later versions independently', async (t) => {
+  const pending = [];
+  const original = globalThis.indexedDB;
+  t.after(() => {
+    globalThis.indexedDB = original;
+  });
+  globalThis.indexedDB = {
+    open() {
+      const request = { result: { close: t.mock.fn() } };
+      pending.push(request);
+      return request;
+    },
+  };
+  const store = new IndexedDbFairnessStore();
+  const first = store.open();
+  assert.equal(store.open(), first);
+  store.close();
+  const replacement = store.open();
+  pending[1].onsuccess();
+  pending[0].onsuccess();
+  await assert.rejects(first, /unavailable/);
+  assert.equal(await replacement, pending[1].result);
+  assert.equal(pending[0].result.close.mock.callCount(), 1);
+  pending[1].result.onversionchange();
+  const newest = store.open();
+  pending[2].onsuccess();
+  pending[1].result.onclose();
+  assert.equal(await newest, pending[2].result);
+  assert.equal(await store.open(), pending[2].result);
+  store.close();
+  assert.deepEqual(
+    pending.map((r) => r.result.close.mock.callCount()),
+    [1, 1, 1]
+  );
+});
