@@ -12,6 +12,7 @@ const { values } = parseArgs({
     count: { type: 'string', default: '10,100,500,1000' },
     runs: { type: 'string', default: '3' },
     advances: { type: 'string', default: '80' },
+    'check-reference': { type: 'boolean', default: false },
   },
 });
 
@@ -79,9 +80,25 @@ async function benchmark(directory) {
   });
 }
 
+// Full public preview of serial-fair-1 on d614887, recorded with both browser
+// engines. A repeatable step-limit or the same wrong winner is still a failure.
+const reference = new Map([
+  [10, { steps: 1576, id: 9 }],
+  [100, { steps: 1200, id: 1 }],
+  [256, { steps: 1200, id: 4 }],
+  [500, { steps: 1224, id: 6 }],
+  [1000, { steps: 1184, id: 93 }],
+]);
+
 async function main() {
   const baseline = values.baseline ? await benchmark(values.baseline) : undefined;
   const current = await benchmark(values['dist-dir']);
+  if (values['check-reference']) {
+    for (const { count, outcome } of current) {
+      assert.ok(reference.has(count), `No reference draw for ${count} marbles`);
+      assert.deepEqual(outcome, reference.get(count), `Unexpected outcome for ${count} marbles`);
+    }
+  }
   if (baseline)
     assert.deepEqual(
       current.map((row) => row.outcome),

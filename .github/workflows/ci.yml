@@ -62,7 +62,8 @@ jobs:
         run: |
           pnpm run benchmark:history --max-rows 128
           pnpm run benchmark:history --profile mobile --max-rows 128
-          pnpm run benchmark:headless --count 10,100,1000 --runs 2 --advances 30000
+          pnpm run benchmark:headless --count 10,100,256,500,1000 --runs 2 --advances 30000 --check-reference
+          pnpm run benchmark:headless --profile mobile --count 10,100,256,500,1000 --runs 2 --advances 30000 --check-reference
       - name: Save browser failure evidence
         if: failure() && matrix.node == '26.x'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
