@@ -320,3 +320,36 @@ test('clearing a roster retires queued entries and an unconfirmed batch without 
     assert.deepEqual(reports, []);
   }
 });
+
+test('a nickname burst fills holes in order across QR names, platform suffixes and removals', () => {
+  const state = {
+    participants: ['같은이름', '같은이름 (Twitch 2)', '같은이름 (tWiTcH 4)'].map((displayName) => ({ displayName })),
+    nextParticipantOrder: 3,
+    donationIds: [],
+    chatIds: [],
+  };
+  let index = 0;
+  const chat = (source, displayName = '같은이름') => ({
+    kind: 'chat',
+    source,
+    identity: String(++index),
+    eventId: String(index),
+    displayName,
+    count: 1,
+    cap: 1,
+  });
+  const admit = (...events) => admitEntries(state, events, 1, () => String(state.nextParticipantOrder));
+  admit(chat('twitch'), chat('twitch'), chat('chzzk'), chat('twitch'), chat('chzzk'));
+  assert.deepEqual(
+    state.participants.slice(3).map((p) => p.displayName),
+    ['같은이름 (Twitch)', '같은이름 (Twitch 3)', '같은이름 (CHZZK)', '같은이름 (Twitch 5)', '같은이름 (CHZZK 2)']
+  );
+  state.participants.splice(1, 1);
+  admit(chat('twitch'));
+  assert.equal(state.participants.at(-1).displayName, '같은이름 (Twitch 2)');
+  const long = '🎲'.repeat(64);
+  admit(...Array.from({ length: 64 }, () => chat('twitch', long)));
+  const names = state.participants.slice(-64).map((p) => p.displayName);
+  assert.equal(new Set(names).size, 64);
+  assert.ok(names.every((name) => name.length <= 128 && name.isWellFormed()));
+});

@@ -23,17 +23,35 @@ type Enrollment = {
   chatIds: string[];
 };
 
-function distinctName(entry: BroadcastEntry, taken: Set<string>): string {
+// A batch only adds viewers. Once a suffix is used its lower numbers are
+// all occupied for this batch. Forget the cursor between batches so a
+// manual removal immediately frees its name.
+function distinctName(entry: BroadcastEntry, taken: Set<string>, cursors: Map<string, number>): string {
   const name = entry.displayName;
   if (!taken.has(name.toLowerCase())) return name;
   // A QR guest or another account with the same nickname must not acquire
   // somebody else's marbles, even when the original account later renames.
-  for (let index = 1; ; index++) {
+  const key = `${entry.source}:${name}`;
+  for (let index = cursors.get(key) ?? 1; ; index++) {
     const suffix = ` (${platforms[entry.source].label}${index > 1 ? ` ${index}` : ''})`;
     const prefix = name.slice(0, SHARED_ROOM_MAX_DISPLAY_NAME_LENGTH - suffix.length).replace(/[\ud800-\udbff]$/u, '');
     const candidate = prefix.replace(/\s+$/u, '') + suffix;
-    if (!taken.has(candidate.toLowerCase())) return candidate;
+    if (!taken.has(candidate.toLowerCase())) {
+      cursors.set(key, index + 1);
+      return candidate;
+    }
   }
+}
+
+// Manual adjustments do not consume or replenish the automatic donation
+// allowance. Older stored rows implicitly count everything except a chat join.
+function donationCredit(member: StoredMember | undefined): number {
+  return member?.source ? (member.donationCredit ?? member.marbles - Number(member.chatJoined)) : 0;
+}
+
+function recent(ids: string[]): string[] {
+  const limit = SHARED_ROOM_MAX_PARTICIPANTS * 2;
+  return ids.length > limit ? ids.slice(-limit) : ids;
 }
 
 /** Mutates only the current roster. A scheduled replay owns an independent copy. */
@@ -46,8 +64,9 @@ export function admitEntries(
 ) {
   const byAccount = new Map<string, number>();
   const taken = new Set<string>();
-  const receipts = new Set(state.donationIds);
-  const chats = new Set(state.chatIds);
+  const cursors = new Map<string, number>();
+  const ids = { chat: state.chatIds, donation: state.donationIds };
+  const seen: Partial<Record<BroadcastEntry['kind'], Set<string>>> = {};
   state.participants.forEach((member, index) => {
     if (member.source) byAccount.set(`${member.source}:${member.identity}`, index);
     taken.add(member.displayName.toLowerCase());
@@ -66,23 +85,21 @@ export function admitEntries(
     const existing = index === undefined ? undefined : state.participants[index];
     const viewer = existing?.source ? existing : undefined;
     const chat = entry.kind === 'chat';
-    if (chat ? viewer?.chatJoined || chats.has(entry.eventId) : receipts.has(entry.eventId)) {
+    const receipts = (seen[entry.kind] ??= new Set(ids[entry.kind]));
+    if ((chat && viewer?.chatJoined) || receipts.has(entry.eventId)) {
       skipped++;
       continue;
     }
-    // Manual adjustments change the visible count without consuming or
-    // replenishing the viewer's automatic donation allowance.
-    const earned = viewer?.donationCredit ?? (viewer?.marbles ?? 0) - (viewer?.chatJoined ? 1 : 0);
+    const earned = donationCredit(viewer);
     const grant = Math.min(available, chat ? 1 : Math.max(0, Math.min(entry.count, entry.cap - earned)));
     if (grant < entry.count) limited++;
     // Remember a valid donation even when the allocation rounds down to zero
     // or a cap is full. A duplicate must not trigger another notice or payout.
-    if (!chat) {
-      receipts.add(entry.eventId);
-      state.donationIds.push(entry.eventId);
-    }
+    if (chat && !grant) continue;
+    receipts.add(entry.eventId);
+    ids[entry.kind].push(entry.eventId);
     if (grant === 0) {
-      if (!chat) awarded?.(entryIndex, viewer?.displayName ?? entry.displayName, 0);
+      awarded?.(entryIndex, viewer?.displayName ?? entry.displayName, 0);
       continue;
     }
     if (viewer && index !== undefined) {
@@ -93,7 +110,7 @@ export function admitEntries(
         ...(viewer.donationCredit !== undefined && !chat && { donationCredit: earned + grant }),
       };
     } else {
-      const displayName = distinctName(entry, taken);
+      const displayName = distinctName(entry, taken, cursors);
       taken.add(displayName.toLowerCase());
       byAccount.set(account, state.participants.length);
       state.participants.push({
@@ -107,10 +124,6 @@ export function admitEntries(
         chatJoined: chat,
       });
     }
-    if (chat) {
-      chats.add(entry.eventId);
-      state.chatIds.push(entry.eventId);
-    }
     // Each accepted gift produces one card, even if it also created the viewer.
     if (!chat || !viewer) {
       const name = viewer?.displayName ?? state.participants[state.participants.length - 1].displayName;
@@ -121,11 +134,7 @@ export function admitEntries(
   }
   // Keep a bounded history across manual edits, removals and resets so a
   // delayed duplicate delivery cannot immediately refill the roster.
-  if (state.donationIds.length > SHARED_ROOM_MAX_PARTICIPANTS * 2) {
-    state.donationIds = state.donationIds.slice(-SHARED_ROOM_MAX_PARTICIPANTS * 2);
-  }
-  if (state.chatIds.length > SHARED_ROOM_MAX_PARTICIPANTS * 2) {
-    state.chatIds = state.chatIds.slice(-SHARED_ROOM_MAX_PARTICIPANTS * 2);
-  }
+  state.donationIds = recent(ids.donation);
+  state.chatIds = recent(ids.chat);
   return { added, skipped, limited };
 }

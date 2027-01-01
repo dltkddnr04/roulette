@@ -11,6 +11,9 @@ const { loadTypeScriptModule: load } = require(path.resolve('test/load-typescrip
 const { RoomDurableObject } = load('src/roomDurableObject.ts');
 const { SHARED_ROOM_PROTOCOL_VERSION: protocolVersion } = load('src/sharedRoomProtocol.ts');
 
+const { admitEntries } = load('src/broadcast/server/enrollment.ts');
+const { MAX_ENTRY_BATCH } = load('src/broadcast/platforms.ts');
+
 const guestCount = 200;
 const pings = 1000;
 const rounds = 7;
@@ -100,6 +103,33 @@ async function workload() {
   }
 }
 
+// Use real batch boundaries and a fresh roster. The collision run exercises
+// the maximum legal number of accounts requesting one visible nickname.
+function enrollment(sharedName) {
+  const entries = Array.from({ length: 1000 }, (_, i) => ({
+    source: 'twitch',
+    identity: String(i).padStart(64, '0'),
+    eventId: String(i).padStart(64, '0'),
+    kind: 'chat',
+    count: 1,
+    cap: 1,
+    displayName: sharedName ? 'Viewer' : `Viewer ${i}`,
+  }));
+  const samples = [];
+  for (let round = 0; round <= rounds; round++) {
+    const state = { participants: [], chatIds: [], donationIds: [], nextParticipantOrder: 1 };
+    const start = performance.now();
+    for (let i = 0; i < entries.length; i += MAX_ENTRY_BATCH) {
+      admitEntries(state, entries.slice(i, i + MAX_ENTRY_BATCH), now, () => String(state.nextParticipantOrder));
+    }
+    if (round) samples.push(performance.now() - start);
+    assert.equal(state.participants.length, 1000);
+    assert.equal(new Set(state.participants.map((p) => p.displayName)).size, 1000);
+    if (sharedName) assert.equal(state.participants.at(-1).displayName, 'Viewer (Twitch 999)');
+  }
+  return Number(samples.sort((a, b) => a - b)[Math.floor(rounds / 2)].toFixed(3));
+}
+
 async function main() {
   await workload();
   const samples = [];
@@ -123,6 +153,8 @@ async function main() {
         joinsMs: median('joinsMs'),
         pingsMs: median('pingsMs'),
         editsMs: median('editsMs'),
+        uniqueNicknamesMs: enrollment(false),
+        sameNicknameMs: enrollment(true),
         calls,
       },
       null,
