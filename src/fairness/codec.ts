@@ -1,3 +1,4 @@
+import { MAX_MARBLES } from '../utils/participants';
 import type { Seed } from '../utils/random';
 import {
   FAIRNESS_DATA_VERSION,
@@ -118,7 +119,7 @@ function validateMemberSnapshot(candidate: unknown): FairnessMemberSnapshot {
   };
 }
 
-function validateEntrySnapshot(candidate: unknown, memberIds: Set<string>): FairnessDrawEntrySnapshot {
+function validateEntrySnapshot(candidate: unknown, owners: Map<string, string | null>): FairnessDrawEntrySnapshot {
   if (!isRecord(candidate)) invalid('draw entry snapshot is invalid');
   if (
     !isSafeString(candidate.entryId, 256) ||
@@ -127,112 +128,132 @@ function validateEntrySnapshot(candidate: unknown, memberIds: Set<string>): Fair
     candidate.rawInput.length > FAIRNESS_MAX_INPUT_LENGTH ||
     !Array.isArray(candidate.memberIds) ||
     candidate.memberIds.length === 0 ||
-    !candidate.memberIds.every((id) => isSafeString(id, 256)) ||
-    new Set(candidate.memberIds).size !== candidate.memberIds.length ||
-    !candidate.memberIds.every((id) => memberIds.has(id)) ||
     !isFiniteNumber(candidate.weight) ||
     candidate.weight <= 0 ||
     !isSafeInteger(candidate.count) ||
     candidate.count <= 0 ||
     !Array.isArray(candidate.marbleIds) ||
-    candidate.marbleIds.length !== candidate.count ||
-    !candidate.marbleIds.every((id) => isSafeInteger(id) && id >= 0)
+    candidate.marbleIds.length !== candidate.count
   ) {
     invalid('draw entry snapshot is invalid');
+  }
+  // Member keys were validated once on admission. The same map checks
+  // foreign IDs, duplicates inside a team and duplicates across entries.
+  for (const id of candidate.memberIds) {
+    const owner = owners.get(id);
+    if (owner === undefined || owner === candidate.entryId) invalid('draw entry snapshot is invalid');
+    if (owner !== null) invalid('draw member appears in multiple entries');
+    owners.set(id, candidate.entryId);
   }
   return {
     entryId: candidate.entryId,
     displayName: candidate.displayName,
     rawInput: candidate.rawInput,
-    memberIds: [...candidate.memberIds],
+    memberIds: candidate.memberIds.slice(),
     weight: candidate.weight,
     count: candidate.count,
-    marbleIds: [...candidate.marbleIds],
+    marbleIds: candidate.marbleIds.slice(),
   };
 }
 
-function validateCommonDrawFields(value: Record<string, unknown>): void {
-  if (
-    !isSafeString(value.drawId, 256) ||
-    !isSafeString(value.epochId, 256) ||
-    !isSeed(value.seed) ||
-    !isSafeInteger(value.mapIndex) ||
-    value.mapIndex < 0 ||
-    !isSafeString(value.mapTitle) ||
-    !Array.isArray(value.rawParticipantInputs) ||
-    !value.rawParticipantInputs.every(
-      (input) => typeof input === 'string' && input.length <= FAIRNESS_MAX_INPUT_LENGTH
-    ) ||
-    !isRecord(value.winnerRange) ||
-    !isSafeInteger(value.winnerRange.start) ||
-    !isSafeInteger(value.winnerRange.end) ||
-    value.winnerRange.start < 0 ||
-    value.winnerRange.end < value.winnerRange.start ||
-    typeof value.skillsEnabled !== 'boolean' ||
-    typeof value.fairnessEnabledAtDraw !== 'boolean' ||
-    !isRecord(value.policy) ||
-    value.policy.id !== STRICT_BALANCE_POLICY_ID ||
-    value.policy.version !== STRICT_BALANCE_POLICY_VERSION
-  ) {
-    invalid('draw preparation is invalid');
-  }
-}
-
-function validateMarbleMapping(entries: readonly FairnessDrawEntrySnapshot[], end: number): void {
-  const totalCount = entries.reduce((total, entry) => total + entry.count, 0);
-  if (!Number.isSafeInteger(totalCount) || end >= totalCount) invalid('draw marble mapping is invalid');
-  // Each ID has already been validated as a non-negative integer, and
-  // each array length equals count. Unique IDs in range form a permutation.
-  const seen = new Set<number>();
-  for (const entry of entries) {
-    for (const id of entry.marbleIds) {
-      if (id >= totalCount) invalid('draw marble mapping is invalid');
-      if (seen.has(id)) invalid('draw marble mapping is not unique');
-      seen.add(id);
-    }
-  }
-}
-
-function decodePreparation(value: Record<string, unknown>, base: EventHeader): FairnessDrawPreparedEvent {
-  validateCommonDrawFields(value);
-  const roster = value.version === LEGACY_FAIRNESS_DATA_VERSION ? legacyRoster(value) : value;
-  if (!Array.isArray(roster.members) || roster.members.length === 0 || !Array.isArray(roster.entries))
-    invalid('draw preparation is invalid');
-  const members = roster.members.map(validateMemberSnapshot);
-  const memberIds = new Set(members.map((member) => member.participantId));
-  if (memberIds.size !== members.length) invalid('draw member snapshot must be unique');
-  const entries = roster.entries.map((entry) => validateEntrySnapshot(entry, memberIds));
-  if (entries.length === 0 || new Set(entries.map((entry) => entry.entryId)).size !== entries.length)
-    invalid('draw entry snapshot must be unique');
-  const seenMemberIds = new Set<string>();
-  entries.forEach((entry) =>
-    entry.memberIds.forEach((memberId) => {
-      if (seenMemberIds.has(memberId)) invalid('draw member appears in multiple entries');
-      seenMemberIds.add(memberId);
-    })
-  );
-
-  validateMarbleMapping(entries, (value.winnerRange as { end: number }).end);
-  const drawId = value.drawId as string;
-  const epochId = value.epochId as string;
-  const seed = value.seed as Seed;
-  const mapIndex = value.mapIndex as number;
-  const mapTitle = value.mapTitle as string;
-  const rawParticipantInputs = value.rawParticipantInputs as string[];
-  const winnerRange = value.winnerRange as { start: number; end: number };
-  return {
-    ...base,
-    type: 'drawPrepared',
+function decodeDrawFields(value: Record<string, unknown>) {
+  const {
     drawId,
     epochId,
     seed,
     mapIndex,
     mapTitle,
-    rawParticipantInputs: [...rawParticipantInputs],
+    rawParticipantInputs,
+    winnerRange,
+    skillsEnabled,
+    fairnessEnabledAtDraw,
+    policy,
+  } = value;
+  if (
+    !isSafeString(drawId, 256) ||
+    !isSafeString(epochId, 256) ||
+    !isSeed(seed) ||
+    !isSafeInteger(mapIndex) ||
+    mapIndex < 0 ||
+    !isSafeString(mapTitle) ||
+    !Array.isArray(rawParticipantInputs) ||
+    !isRecord(winnerRange) ||
+    !isSafeInteger(winnerRange.start) ||
+    !isSafeInteger(winnerRange.end) ||
+    winnerRange.start < 0 ||
+    winnerRange.end < winnerRange.start ||
+    typeof skillsEnabled !== 'boolean' ||
+    typeof fairnessEnabledAtDraw !== 'boolean' ||
+    !isRecord(policy) ||
+    policy.id !== STRICT_BALANCE_POLICY_ID ||
+    policy.version !== STRICT_BALANCE_POLICY_VERSION
+  )
+    invalid('draw preparation is invalid');
+  for (const input of rawParticipantInputs) {
+    if (typeof input !== 'string' || input.length > FAIRNESS_MAX_INPUT_LENGTH) invalid('draw preparation is invalid');
+  }
+  return {
+    drawId,
+    epochId,
+    seed,
+    mapIndex,
+    mapTitle,
+    rawParticipantInputs: rawParticipantInputs.slice(),
     winnerRange: { start: winnerRange.start, end: winnerRange.end },
-    skillsEnabled: value.skillsEnabled as boolean,
-    fairnessEnabledAtDraw: value.fairnessEnabledAtDraw as boolean,
+    skillsEnabled,
+    fairnessEnabledAtDraw,
     policy: getPolicyDescriptor(),
+  };
+}
+
+function validateMarbleMapping(entries: readonly FairnessDrawEntrySnapshot[], end: number): void {
+  const totalCount = entries.reduce((total, entry) => total + entry.count, 0);
+  if (!Number.isSafeInteger(totalCount) || end >= totalCount) invalid('draw marble mapping is invalid');
+  // IDs in [0, totalCount) must form a permutation. Bound the fast
+  // path even when an import predates the current per-round limit.
+  const seen = totalCount <= MAX_MARBLES ? new Uint8Array(totalCount) : new Set<number>();
+  for (const entry of entries) {
+    for (const id of entry.marbleIds) {
+      if (!isSafeInteger(id) || id < 0) invalid('draw entry snapshot is invalid');
+      if (id >= totalCount) invalid('draw marble mapping is invalid');
+      if (seen instanceof Set) {
+        if (seen.has(id)) invalid('draw marble mapping is not unique');
+        seen.add(id);
+      } else {
+        if (seen[id]) invalid('draw marble mapping is not unique');
+        seen[id] = 1;
+      }
+    }
+  }
+}
+
+function decodePreparation(value: Record<string, unknown>, base: EventHeader): FairnessDrawPreparedEvent {
+  const fields = decodeDrawFields(value);
+  const roster = value.version === LEGACY_FAIRNESS_DATA_VERSION ? legacyRoster(value) : value;
+  if (!Array.isArray(roster.members) || roster.members.length === 0 || !Array.isArray(roster.entries))
+    invalid('draw preparation is invalid');
+  const members: FairnessMemberSnapshot[] = [];
+  const owners = new Map<string, string | null>();
+  for (const candidate of roster.members) {
+    const member = validateMemberSnapshot(candidate);
+    if (owners.has(member.participantId)) invalid('draw member snapshot must be unique');
+    members.push(member);
+    owners.set(member.participantId, null);
+  }
+  const entries: FairnessDrawEntrySnapshot[] = [];
+  const seen = new Set<string>();
+  for (const candidate of roster.entries) {
+    const entry = validateEntrySnapshot(candidate, owners);
+    if (seen.has(entry.entryId)) invalid('draw entry snapshot must be unique');
+    entries.push(entry);
+    seen.add(entry.entryId);
+  }
+  if (!entries.length) invalid('draw entry snapshot must be unique');
+  validateMarbleMapping(entries, fields.winnerRange.end);
+  return {
+    ...base,
+    type: 'drawPrepared',
+    ...fields,
     members,
     entries,
   };
@@ -242,19 +263,19 @@ function decodeConfirmation(value: Record<string, unknown>, base: EventHeader): 
   if (!isSafeString(value.drawId, 256) || !Array.isArray(value.winners) || value.winners.length === 0)
     invalid('draw confirmation is invalid');
 
-  const rawWinners = value.version === LEGACY_FAIRNESS_DATA_VERSION ? value.winners.map(legacyWinner) : value.winners;
-  const winners = rawWinners.map((candidate) => {
+  const winners = Array.from(value.winners, (raw) => {
+    const candidate = value.version === LEGACY_FAIRNESS_DATA_VERSION ? legacyWinner(raw) : raw;
     if (!isRecord(candidate) || !isSafeString(candidate.entryId, 256) || !isSafeString(candidate.entryDisplayName))
       invalid('draw winner is invalid');
     if (candidate.marbleId !== undefined && (!isSafeInteger(candidate.marbleId) || candidate.marbleId < 0))
       invalid('draw winner marble is invalid');
     if (!Array.isArray(candidate.members) || candidate.members.length === 0) invalid('draw winner members are invalid');
-    const members = candidate.members.map((member) => {
+    const members = Array.from(candidate.members, (member) => {
       if (!isRecord(member) || !isSafeString(member.participantId, 256) || !isSafeString(member.displayName))
         invalid('draw winner member is invalid');
       return { participantId: member.participantId, displayName: member.displayName };
     });
-    if (new Set(members.map((member) => member.participantId)).size !== members.length)
+    if (members.length > 1 && new Set(members.map((member) => member.participantId)).size !== members.length)
       invalid('draw winner members must be unique');
     return {
       entryId: candidate.entryId,
@@ -368,7 +389,8 @@ export function validateFairnessExport(value: unknown): FairnessExport {
     };
   }
   if (!Array.isArray(value.events)) invalid('events must be an array');
-  const events = value.events.map((event) => validateFairnessEvent(event));
+  const events: FairnessEvent[] = [];
+  for (const event of value.events) events.push(validateFairnessEvent(event));
   validateFairnessEventSequence(events);
   return { version: FAIRNESS_DATA_VERSION, mode, ...(profile ? { profile } : {}), events };
 }

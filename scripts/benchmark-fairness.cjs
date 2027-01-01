@@ -6,7 +6,7 @@ const rootIndex = process.argv.indexOf('--root');
 if (rootIndex >= 0) process.chdir(path.resolve(process.argv[rootIndex + 1]));
 const { loadTypeScriptModule: load } = require(path.resolve('test/load-typescript.cjs'));
 const { stages } = load('src/data/maps.ts');
-const { evaluateStrictBalanceEntries, projectFairnessEvents } = load('src/fairness.ts');
+const { evaluateStrictBalanceEntries, projectFairnessEvents, validateFairnessEvent } = load('src/fairness.ts');
 const { FairnessCoordinator, mapMarbleIdsToEntries } = load('src/fairnessCoordinator.ts');
 const { IDBFactory } = require('fake-indexeddb');
 const { InMemoryFairnessStore, IndexedDbFairnessStore } = load('src/fairnessStore.ts');
@@ -143,6 +143,18 @@ async function lifecycle(indexed) {
   );
 }
 
+async function decodeRoster() {
+  const { session, request } = await createSession();
+  try {
+    const draw = await session.prepareUnconstrainedDraw(request);
+    const event = draw.event;
+    assert.equal(event.entries.length, size);
+    return await measure(() => batch(30, () => validateFairnessEvent(event).entries.length));
+  } finally {
+    await session.dispose?.();
+  }
+}
+
 async function benchmark() {
   const measurements = {
     node: process.version,
@@ -160,6 +172,7 @@ async function benchmark() {
     retainedBytesPerPreparedSession: await retained(),
     memory: await lifecycle(false),
     fakeIndexedDB: await lifecycle(true),
+    decodePreparedEventMs: await decodeRoster(),
   };
   console.log(JSON.stringify(measurements, null, 2));
 }
