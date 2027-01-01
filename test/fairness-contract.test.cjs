@@ -164,3 +164,12 @@ test('serial, reversed completion and failed worker plans produce one identical 
   assert.deepEqual(drafts[0], drafts[1]);
   assert.deepEqual(drafts[0], drafts[2]);
 });
+
+test('strict balance distinguishes unequal team averages past the safe sum limit', () => {
+  const top = Number.MAX_SAFE_INTEGER;
+  const rows = [[top, top - 1], [top - 1, top - 1], [top - 1]].map((values, index) => ({
+    id: String(index),
+    members: values.map((effectiveBalance, j) => ({ id: String(j), effectiveBalance, active: true, excluded: false })),
+  }));
+  assert.deepEqual(evaluateStrictBalanceEntries(rows), referenceEligibility(rows));
+});
