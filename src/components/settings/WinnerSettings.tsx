@@ -37,7 +37,7 @@ export function WinnerSettings({
         htmlFor="in_winningRank"
         icon={Trophy}
       >
-        <SegmentedControl className="settings-winner-control">
+        <SegmentedControl className="settings-winner-control" label={translate('The winner is')}>
           <button
             type="button"
             className={`btn-winner btn-first-winner${winnerType === 'first' ? ' active' : ''}`}
@@ -83,7 +83,7 @@ export function WinnerSettings({
         label={<span className="sr-only">{translate('Range')}</span>}
         htmlFor="in_rangeStart"
       >
-        <SegmentedControl className="settings-range-control">
+        <SegmentedControl className="settings-range-control" label={translate('Range')}>
           <input
             type="number"
             id="in_rangeStart"

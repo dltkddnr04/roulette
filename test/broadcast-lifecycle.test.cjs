@@ -77,6 +77,28 @@ test('the client reconciles acknowledged links on clock sync without replaying o
   assert.equal(status(), 'network');
 });
 
+test('pausing entries does not change the subscription or lose the preferred rules on resume', (t) => {
+  const { frames, host, emit, change, status } = client(t);
+  host.connect('toonation', overlay);
+  const { id } = frames[0];
+  const live = () => emit({ type: 'broadcast.status', id, source: 'toonation', status: 'live' });
+  live();
+  host.configure('toonation', { donation: false });
+  const off = frames.at(-1);
+  assert.equal(off.action, 'configure');
+  assert.equal(off.id, id);
+  assert.equal(off.settings.donation, true);
+  assert.deepEqual(off.settings.participation, { chat: false, donation: false });
+  change('reconnecting');
+  change('connected');
+  assert.deepEqual(frames.at(-1), { ...off, action: 'resume' });
+  live();
+  host.configure('toonation', { donation: true });
+  assert.deepEqual(frames.at(-1).settings, frames[0].settings);
+  assert.equal(status(), 'live');
+  assert.equal(frames.filter((message) => message.overlay).length, 1);
+});
+
 test('unacknowledged starts and stops during a reconnect cannot leave hidden streams', (t) => {
   const { clock, frames, host, change, status } = client(t);
   host.connect('toonation', overlay);
@@ -107,7 +129,13 @@ test('host controls are bounded and strip unused fields, and status sync contain
     parseRoomClientMessage({ ...start, accessToken: 'untrusted', settings: { ...start.settings, amount: 100 } }),
     start
   );
+  const paused = { ...start, settings: { ...start.settings, participation: { chat: false, donation: false } } };
+  assert.deepEqual(parseRoomClientMessage(paused), paused);
   for (const patch of [
+    { participation: { chat: true, donation: true } },
+    { participation: { chat: false } },
+    { participation: { chat: false, donation: 'true' } },
+    { participation: null },
     { step: 0 },
     { cap: 1001 },
     { step: 1.1 },

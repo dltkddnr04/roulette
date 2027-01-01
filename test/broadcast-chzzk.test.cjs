@@ -201,16 +201,24 @@ test('revoked subscriptions fail and close the socket', async (t) => {
 });
 
 test('sends Engine.IO 3 pings and reports missing pongs', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const h = setup(t);
   await flush();
   const socket = h.sockets[0];
   socket.frame('0{"sid":"engine-id","pingInterval":100,"pingTimeout":100}');
-  await new Promise((resolve) => setTimeout(resolve, 130));
+  t.mock.timers.tick(99);
+  assert.deepEqual(socket.sent, []);
+  t.mock.timers.tick(1);
   assert.deepEqual(socket.sent, ['2']);
+  t.mock.timers.tick(30);
   socket.frame('3');
-  await new Promise((resolve) => setTimeout(resolve, 230));
+  t.mock.timers.tick(100);
   assert.deepEqual(socket.sent, ['2', '2']);
+  t.mock.timers.tick(99);
+  assert.deepEqual(h.errors, []);
+  t.mock.timers.tick(1);
   assert.deepEqual(h.errors, ['network']);
+  assert.equal(socket.closed, true);
 });
 
 test('aborting an outstanding session prevents opening the socket', async (t) => {

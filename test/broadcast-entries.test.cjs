@@ -17,14 +17,17 @@ test('join commands are exact, case insensitive, configurable and disabled for o
   assert.deepEqual(parseCommands(' !Join, ,!승차, ,  /PLAY , '), ['!join', '!승차', '/play']);
   const map = (text, overrides = {}, platform = 'twitch') =>
     normalizeEntry('ABC', platform, { ...chat, text }, { ...rules, ...overrides }, commands);
-  for (const message of ['!참가', ' !JOIN \n', '/Join']) {
+  assert.deepEqual(commands, ['!참가', '!참여', '!join']);
+  for (const message of ['!참가', ' !참여 ', ' !JOIN \n']) {
     const entry = await map(message);
     assert.equal(entry.count, 1);
     assert.equal(entry.cap, 1);
     assert.equal(entry.kind, 'chat');
   }
-  for (const message of ['!join guest', 'hello!join', '', '!참가!', '!승차', '/join*5'])
+  for (const message of ['!join guest', 'hello!join', '', '!참가!', '!승차', '/join', '/Join', '/join*5'])
     assert.equal(map(message), null);
+  const custom = await normalizeEntry('ABC', 'chzzk', { ...chat, text: '/Join' }, rules, parseCommands('/join'));
+  assert.equal(custom.count, 1);
   assert.equal(map('!참가', { chat: false }), null);
   assert.equal(map('!참가', {}, 'toonation'), null);
   assert.equal(normalizeEntry('ABC', 'chzzk', chat, rules, []), null);

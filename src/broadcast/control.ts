@@ -5,7 +5,12 @@ export type BroadcastError = 'auth' | 'network' | 'permission' | 'unavailable' |
 
 // The sole host wire protocol for live streams. Clients can select rules and
 // initiate a server session, but never submit a provider event or a payout.
-export type StreamSettings = EntryRules & { commands: string };
+// chat and donation are the subscriptions authorized at login. The host may
+// pause either entry source without changing those grants or opening a socket.
+export type StreamSettings = EntryRules & {
+  commands: string;
+  participation?: Pick<EntryRules, 'chat' | 'donation'>;
+};
 type Link = { source: Platform; id: string };
 export type StreamControl = Link & {
   type: 'host.broadcast';
@@ -39,11 +44,12 @@ const statuses: readonly StreamStatus[] = [
 
 function parseSettings(source: Platform, input: unknown): StreamSettings | null {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
-  const { chat, donation, multiply, step, cap, commands } = input as Fields;
+  const { chat, donation, multiply, step, cap, commands, participation } = input as Fields;
   if (
     typeof chat !== 'boolean' ||
     (chat && !platforms[source].chat) ||
     typeof donation !== 'boolean' ||
+    (donation && !platforms[source].donation) ||
     !(chat || donation) ||
     typeof multiply !== 'boolean' ||
     typeof step !== 'number' ||
@@ -59,7 +65,18 @@ function parseSettings(source: Platform, input: unknown): StreamSettings | null 
     /\p{Cc}/u.test(commands)
   )
     return null;
-  return { chat, donation, multiply, step, cap, commands };
+  const settings = { chat, donation, multiply, step, cap, commands };
+  if (participation === undefined) return settings;
+  if (!participation || typeof participation !== 'object' || Array.isArray(participation)) return null;
+  const { chat: useChat, donation: useDonation } = participation as Fields;
+  if (
+    typeof useChat !== 'boolean' ||
+    typeof useDonation !== 'boolean' ||
+    (useChat && !chat) ||
+    (useDonation && !donation)
+  )
+    return null;
+  return { ...settings, participation: { chat: useChat, donation: useDonation } };
 }
 
 export function parseControl(value: Fields): StreamControl | null {

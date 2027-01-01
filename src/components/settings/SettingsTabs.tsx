@@ -3,18 +3,28 @@ import { translate } from '../../localization';
 
 export type SettingsTabDefinition = {
   id: string;
-  label: string;
+  label: ReactNode;
   content: ReactNode;
+  data?: Record<`data-${string}`, string>;
 };
 
 export type SettingsTabsProps = {
   tabs: readonly SettingsTabDefinition[];
   id?: string;
   defaultTabId?: string;
+  label?: string;
+  listClassName?: string;
   onTabChange?: (id: string) => void;
 };
 
-export function SettingsTabs({ tabs, id = 'settings-tabs', defaultTabId, onTabChange }: SettingsTabsProps) {
+export function SettingsTabs({
+  tabs,
+  id = 'settings-tabs',
+  defaultTabId,
+  label = 'Settings sections',
+  listClassName,
+  onTabChange,
+}: SettingsTabsProps) {
   const firstTabId = tabs[0]?.id ?? '';
   const [activeTabId, setActiveTabId] = useState(defaultTabId ?? firstTabId);
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
@@ -69,12 +79,17 @@ export function SettingsTabs({ tabs, id = 'settings-tabs', defaultTabId, onTabCh
 
   return (
     <div className="settings-tabs" id={id}>
-      <div className="settings-tab-list" role="tablist" aria-label={translate('Settings sections')}>
+      <div
+        className={['settings-tab-list', listClassName].filter(Boolean).join(' ')}
+        role="tablist"
+        aria-label={translate(label)}
+      >
         {tabs.map((tab) => {
           const selected = tab.id === activeTab.id;
           return (
             <button
               key={tab.id}
+              {...tab.data}
               id={`${id}-tab-${tab.id}`}
               type="button"
               className={`settings-tab${selected ? ' active' : ''}`}
@@ -85,12 +100,18 @@ export function SettingsTabs({ tabs, id = 'settings-tabs', defaultTabId, onTabCh
               onClick={() => setActiveTabId(tab.id)}
               onKeyDown={handleKeyDown}
             >
-              <span>{translate(tab.label)}</span>
+              <span>{typeof tab.label === 'string' ? translate(tab.label) : tab.label}</span>
             </button>
           );
         })}
       </div>
-      <div className="settings-tab-panel" id={panelId} role="tabpanel" aria-labelledby={`${id}-tab-${activeTab.id}`}>
+      <div
+        key={activeTab.id}
+        className="settings-tab-panel"
+        id={panelId}
+        role="tabpanel"
+        aria-labelledby={`${id}-tab-${activeTab.id}`}
+      >
         {activeTab.content}
       </div>
     </div>

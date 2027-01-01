@@ -80,10 +80,10 @@ async function provider(page, source, frames) {
 async function link(page, provider) {
   const dialog = page.locator('dialog.broadcast');
   await dialog.locator(`[data-provider=${provider}]`).click();
-  await dialog.locator('.broadcast-gifts input[type=checkbox]').check();
   if (provider === 'toonation') await dialog.locator('input[type=password]').fill(events.overlay);
   await dialog.locator('.broadcast-connect').click();
   await expect(dialog.locator('output')).toHaveText('연결됨');
+  await dialog.getByRole('button', { name: '금액당', exact: true }).click();
 }
 
 async function gift(page, id, name, amount) {
@@ -234,10 +234,160 @@ test('settings tabs and the three platforms fit on narrow screens in every langu
       })
     );
     for (const geometry of layout) expect(geometry, lang).toEqual({ top: layout[0].top, fits: true, singleLine: true });
+    for (const width of [320, 421, 481, 751]) {
+      await page.setViewportSize({ width, height: 740 });
+      const overflow = await page
+        .locator('dialog.broadcast .broadcast-basis button')
+        .evaluateAll((buttons) => Math.max(...buttons.map((button) => button.scrollWidth - button.clientWidth)));
+      expect(overflow, `${lang} ${width}`).toBeLessThanOrEqual(1);
+    }
     await page.locator('.broadcast-x').click();
+    await page.setViewportSize({ width: 320, height: 740 });
   }
   await setBroadcast(page, false);
   await setSharing(page, false);
+});
+
+test('opening the QR invitation leaves settings and roster actions accessible on short screens', async ({ page }) => {
+  await openSettings(page);
+  await setSharing(page, true);
+  await page.locator('.shared-room-code').waitFor();
+  await page.locator('#settings-tabs-tab-broadcast').click();
+  const toggle = page.locator('.shared-room-qr-toggle');
+  for (const [width, height] of [
+    [320, 568],
+    [360, 640],
+    [568, 320],
+    [740, 420],
+    [751, 420],
+  ]) {
+    await page.setViewportSize({ width, height });
+    await expandSettings(page);
+    if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+    await expect(page.locator('.shared-room-qr-wrap img')).toBeVisible();
+    const layout = await page.evaluate(() => {
+      const bounds = (selector) => document.querySelector(selector).getBoundingClientRect();
+      const panel = bounds('#settings');
+      const invite = bounds('.shared-room-host');
+      const start = bounds('#btnStart');
+      const tabs = bounds('.settings-tab-panel');
+      return {
+        separate: panel.right <= invite.left || panel.top >= invite.bottom,
+        fits: start.bottom <= panel.bottom && start.right <= panel.right && panel.top >= 0,
+        usable: tabs.height >= 40 && bounds('.roster-list').height >= 40,
+      };
+    });
+    expect(layout, `${width}×${height}`).toEqual({ separate: true, fits: true, usable: true });
+  }
+});
+
+test('each provider keeps both entry sections visible and unlocks only its connected features', async ({ page }) => {
+  await openSettings(page);
+  await setBroadcast(page, true);
+  const dialog = page.locator('dialog.broadcast');
+  const chat = dialog.locator('#broadcast-chat');
+  const donation = dialog.locator('#broadcast-donation');
+  const commands = dialog.locator('#broadcast-commands');
+  const perGift = dialog.getByRole('button', { name: '후원당', exact: true });
+  const byAmount = dialog.getByRole('button', { name: '금액당', exact: true });
+  const step = dialog.locator('#broadcast-step');
+  const cap = dialog.locator('#broadcast-cap');
+  const overlay = dialog.locator('input[type=password]');
+  for (const id of ['twitch', 'chzzk', 'toonation']) {
+    const tab = dialog.locator(`[data-provider=${id}]`);
+    await expect(tab).toHaveAttribute('aria-selected', 'true');
+    for (const field of [chat, donation, commands, perGift, byAmount, step, cap]) {
+      await expect(field).toBeVisible();
+      await expect(field).toBeDisabled();
+    }
+    await expect(chat).not.toBeChecked();
+    await expect(donation).not.toBeChecked();
+    await expect(commands).toHaveValue('!참가, !참여, !join');
+    if (id !== 'toonation') await tab.press('ArrowRight');
+  }
+
+  await expect(overlay).toBeEnabled();
+  await overlay.fill(events.overlay);
+  await dialog.locator('.broadcast-connect').click();
+  await expect(dialog.locator('output')).toHaveText('연결됨');
+  await expect(overlay).toHaveCount(0);
+  await expect(chat).toBeVisible();
+  await expect(chat).toBeDisabled();
+  await expect(commands).toBeDisabled();
+  await expect(donation).toBeChecked();
+  await expect(perGift).toHaveAttribute('aria-pressed', 'true');
+  await expect(step).toBeDisabled();
+  await expect(cap).toBeEnabled();
+  await gift(page, 'single-1', 'Guest', 4500);
+  await expectRoster(page, 'Guest');
+
+  await byAmount.click();
+  await step.fill('2000');
+  await step.press('Enter');
+  await donation.uncheck();
+  for (const field of [perGift, byAmount, step, cap]) {
+    await expect(field).toBeVisible();
+    await expect(field).toBeDisabled();
+  }
+  await expect(dialog.locator('output')).toHaveText('연결됨');
+  await gift(page, 'muted-1', 'Ignored', 4500);
+  await dialog.locator('[data-provider=twitch]').click();
+  await expect(donation).toBeDisabled();
+  await dialog.locator('[data-provider=toonation]').click();
+  await expect(donation).not.toBeChecked();
+  await donation.check();
+  await expect(byAmount).toHaveAttribute('aria-pressed', 'true');
+  await expect(step).toHaveValue('2000');
+  await gift(page, 'amount-1', 'Guest', 4500);
+  await expectRoster(page, 'Guest*3');
+  await dialog.locator('.broadcast-stop').click();
+  await expect(overlay).toHaveValue('');
+  await expect(donation).toBeDisabled();
+  await expect(donation).not.toBeChecked();
+});
+
+test('changing live chat and donation switches filters independent events without another login', async ({
+  context,
+  page,
+  baseURL,
+}) => {
+  await fakeLogins(context, baseURL);
+  await openSettings(page);
+  await setBroadcast(page, true);
+  await link(page, 'twitch');
+  const linked = await provider(page);
+  const dialog = page.locator('dialog.broadcast');
+  const chat = dialog.locator('#broadcast-chat');
+  const donation = dialog.locator('#broadcast-donation');
+  const commands = dialog.locator('#broadcast-commands');
+  await expect(chat).toBeChecked();
+  await expect(donation).toBeChecked();
+  await commands.fill('');
+  await expect(commands).toHaveAttribute('aria-invalid', 'true');
+  await commands.fill('!join');
+  await chat.uncheck();
+  await expect(commands).toBeDisabled();
+  await expect(dialog.locator('#broadcast-step')).toBeEnabled();
+  await provider(page, 'twitch', [events.twitch[0].replace('!참가', '!join'), events.twitch[2]]);
+  await expectRoster(page, 'June*3');
+
+  await donation.uncheck();
+  await expect(dialog.locator('output')).toHaveText('연결됨');
+  await chat.check();
+  await expect(commands).toHaveValue('!join');
+  await expect(dialog.locator('#broadcast-step')).toBeDisabled();
+  await provider(page, 'twitch', [
+    events.twitch[0].replace('!참가', '!JOIN').replace('private-t-chat', 'new-chat').replace('"m1"', '"m3"'),
+    events.twitch[2].replace('private-t-gift', 'new-gift'),
+  ]);
+  await expectRoster(page, 'June*4');
+  await expect(dialog.locator('output')).toHaveText('연결됨');
+  const current = await provider(page);
+  expect(current.exchanges).toBe(linked.exchanges);
+  expect(current.active).toEqual(['twitch']);
+  await dialog.locator('.broadcast-stop').click();
+  await expect(chat).toBeDisabled();
+  await expect(donation).toBeDisabled();
 });
 
 test('account logins and an alert URL feed one multiplayer roster without leaking credentials', async ({
@@ -296,10 +446,12 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   expect(controls.filter((m) => m.ticket?.length === 43)).toHaveLength(2);
   expect(sent.join('')).not.toMatch(/host\.entries|test-access|test-refresh|private-|"amount"|MockSecret|[a-z]+-code"/);
   expect(received.join('')).not.toMatch(
-    /test-access|test-refresh|fixture-key|private-|!참가|"amount"|Bearer|MockSecret|"ticket"/
+    /test-access|test-refresh|fixture-key|private-|!참가|!참여|!join|"amount"|Bearer|MockSecret|"ticket"/
   );
   const saved = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
-  expect(saved).not.toMatch(/test-access|test-refresh|fixture-key|private-|!참가|"amount"|Bearer|MockSecret|"ticket"/);
+  expect(saved).not.toMatch(
+    /test-access|test-refresh|fixture-key|private-|!참가|!참여|!join|"amount"|Bearer|MockSecret|"ticket"/
+  );
   await page.locator('#settings-tabs-tab-broadcast').click();
   const labels = page.locator('.broadcast-open .broadcast-platform');
   await expect(labels).toHaveText(['Twitch', '치지직', '투네이션']);

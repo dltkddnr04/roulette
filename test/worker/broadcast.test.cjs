@@ -7,7 +7,7 @@ const { runtime, site } = require('./runtime.cjs');
 
 const linkId = () => randomUUID().replaceAll('-', '');
 const providerSecret =
-  /private-|test-access|test-refresh|MockSecret|accessToken|refreshToken|fixture-key|"(?:amount|identity|ticket|chatJoined|eventId)"|[a-z]+-code"|!참가/;
+  /private-|test-access|test-refresh|MockSecret|accessToken|refreshToken|fixture-key|"(?:amount|identity|ticket|chatJoined|eventId)"|[a-z]+-code"|!참가|!참여|!join/;
 async function until(read, description) {
   const end = Date.now() + 5000;
   do {
@@ -112,7 +112,7 @@ function start(source, id, credential) {
     settings: {
       chat: source !== 'toonation',
       donation: true,
-      commands: '!참가, !join, /join',
+      commands: '!참가, !참여, !join',
       multiply: true,
       step: source === 'twitch' ? 100 : 1000,
       cap: 100,

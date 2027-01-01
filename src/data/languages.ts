@@ -112,8 +112,12 @@ export const Translations = {
     'Chat entries': '채팅 참여',
     'Donation entries': '후원 참여',
     'Join commands for all channels': '공통 채팅 참여 명령어',
+    'This platform only supports donation entries.': '이 플랫폼에서는 후원으로만 참여할 수 있습니다.',
+    'Enter at least one command of up to 40 characters.': '40자 이내의 명령어를 하나 이상 입력하세요.',
     'Separate commands with commas. One chat entry per account.': '쉼표로 구분하세요. 채팅 참여는 계정당 한 번입니다.',
-    'Scale marbles by amount': '후원 금액에 따라 구슬 추가',
+    'Marble allocation': '구슬 지급 기준',
+    'Per donation': '후원당',
+    'By amount': '금액당',
     'Per marble': '구슬 1개당',
     'Donation marbles per account': '계정별 후원 구슬 상한',
     'Every {step} {unit} adds one marble. Remainders are discarded per donation.':
@@ -421,9 +425,13 @@ export const Translations = {
     'Chat entries': 'チャット参加',
     'Donation entries': '応援で参加',
     'Join commands for all channels': '全チャンネル共通の参加コマンド',
+    'This platform only supports donation entries.': 'このプラットフォームでは応援でのみ参加できます。',
+    'Enter at least one command of up to 40 characters.': '40文字以内のコマンドを1つ以上入力してください。',
     'Separate commands with commas. One chat entry per account.':
       'カンマで区切ります。チャット参加は1アカウント1回です。',
-    'Scale marbles by amount': '応援額に応じてビー玉を追加',
+    'Marble allocation': 'ビー玉の付与基準',
+    'Per donation': '応援ごと',
+    'By amount': '金額ごと',
     'Per marble': 'ビー玉1個あたり',
     'Donation marbles per account': 'アカウントごとの応援上限（個）',
     'Every {step} {unit} adds one marble. Remainders are discarded per donation.':

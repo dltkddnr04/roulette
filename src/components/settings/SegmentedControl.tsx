@@ -10,17 +10,27 @@ export type SegmentedControlOption = {
 
 export type SegmentedControlProps = {
   options?: readonly SegmentedControlOption[];
+  label?: string;
+  disabled?: boolean;
   value?: string;
   onChange?: (value: string) => void;
   children?: ReactNode;
   className?: string;
 };
 
-export function SegmentedControl({ options, value, onChange, children, className }: SegmentedControlProps) {
+export function SegmentedControl({
+  options,
+  value,
+  onChange,
+  label,
+  disabled,
+  children,
+  className,
+}: SegmentedControlProps) {
   const controlClassName = ['settings-segmented-control', 'btn-group', className].filter(Boolean).join(' ');
 
   return (
-    <div className={controlClassName}>
+    <fieldset className={controlClassName} aria-label={label} disabled={disabled}>
       {options
         ? options.map((option) => (
             <button
@@ -29,6 +39,7 @@ export function SegmentedControl({ options, value, onChange, children, className
               className={[option.className, value === option.value || option.active ? 'active' : null]
                 .filter(Boolean)
                 .join(' ')}
+              aria-pressed={value === option.value || !!option.active}
               disabled={option.disabled}
               onClick={() => onChange?.(option.value)}
             >
@@ -36,6 +47,6 @@ export function SegmentedControl({ options, value, onChange, children, className
             </button>
           ))
         : children}
-    </div>
+    </fieldset>
   );
 }

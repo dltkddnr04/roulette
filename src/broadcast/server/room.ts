@@ -181,7 +181,8 @@ export class RoomStreams {
         notify(status);
       },
       receive: (event) => {
-        if (this.paused || this.links.get(source) !== link) return;
+        if (this.paused || this.links.get(source) !== link || link.settings.participation?.[event.type] === false)
+          return;
         const { userId } = event;
         this.queue.receive(
           source,

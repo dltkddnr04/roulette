@@ -1,4 +1,4 @@
-import { Check, ChevronLeft, ChevronRight, Minus, Plus, Search, Trash2, UserRound, Users, X } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Minus, Plus, Search, Trash2, UserRound, X } from 'lucide-react';
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { platforms } from '../../broadcast/platforms';
 import { translate } from '../../localization';
@@ -9,6 +9,7 @@ import {
   roomMarbles,
   SHARED_ROOM_MAX_PARTICIPANTS,
 } from '../../sharedRoomProtocol';
+import { SegmentedControl } from './SegmentedControl';
 
 const PAGE_SIZE = 30;
 
@@ -88,40 +89,35 @@ function ViewerControls({
     );
   return (
     <form className="roster-tools" onSubmit={apply}>
-      <button
-        type="button"
-        disabled={locked || changed || count <= 1}
-        aria-label={translate('Decrease marbles for {name}', { name })}
-        onClick={() => edit(count - 1)}
-      >
-        <Minus size={15} aria-hidden="true" />
-      </button>
-      <input
-        type="number"
-        min={1}
-        max={maximum}
-        step={1}
-        inputMode="numeric"
-        value={draft}
-        disabled={locked}
-        aria-invalid={!valid}
-        aria-label={translate('Marbles for {name}', { name })}
-        onKeyDown={(event) => {
-          if (event.key === 'Escape') setDraft(String(count));
-        }}
-        onChange={(event) => setDraft(event.currentTarget.value)}
-      />
-      {changed ? (
-        <>
+      <SegmentedControl className="roster-stepper" label={translate('Marbles for {name}', { name })}>
+        <button
+          type="button"
+          disabled={locked || changed || count <= 1}
+          aria-label={translate('Decrease marbles for {name}', { name })}
+          onClick={() => edit(count - 1)}
+        >
+          <Minus size={15} aria-hidden="true" />
+        </button>
+        <input
+          type="number"
+          min={1}
+          max={maximum}
+          step={1}
+          inputMode="numeric"
+          value={draft}
+          disabled={locked}
+          aria-invalid={!valid}
+          aria-label={translate('Marbles for {name}', { name })}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') setDraft(String(count));
+          }}
+          onChange={(event) => setDraft(event.currentTarget.value)}
+        />
+        {changed ? (
           <button type="submit" className="roster-apply" disabled={locked || !valid} aria-label={translate('Apply')}>
             <Check size={16} aria-hidden="true" />
           </button>
-          <button type="button" onClick={() => setDraft(String(count))} aria-label={translate('Cancel')}>
-            <X size={15} aria-hidden="true" />
-          </button>
-        </>
-      ) : (
-        <>
+        ) : (
           <button
             type="button"
             disabled={locked || count >= maximum}
@@ -130,16 +126,22 @@ function ViewerControls({
           >
             <Plus size={15} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            className="roster-delete"
-            disabled={locked}
-            aria-label={translate('Remove {name}', { name })}
-            onClick={() => setConfirm(true)}
-          >
-            <Trash2 size={15} aria-hidden="true" />
-          </button>
-        </>
+        )}
+      </SegmentedControl>
+      {changed ? (
+        <button type="button" onClick={() => setDraft(String(count))} aria-label={translate('Cancel')}>
+          <X size={15} aria-hidden="true" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="roster-delete"
+          disabled={locked}
+          aria-label={translate('Remove {name}', { name })}
+          onClick={() => setConfirm(true)}
+        >
+          <Trash2 size={15} aria-hidden="true" />
+        </button>
       )}
     </form>
   );
@@ -182,7 +184,6 @@ export function ParticipantRoster({ participants, photos, locked, onEdit }: Prop
     <section className="participant-roster" aria-labelledby="roster-title">
       <div className="roster-heading">
         <h3 id="roster-title" className={searching ? 'sr-only' : undefined}>
-          <Users size={16} aria-hidden="true" />
           {translate('Participant list')}
         </h3>
         {searching ? (

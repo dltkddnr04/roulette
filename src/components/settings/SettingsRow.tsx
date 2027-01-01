@@ -12,14 +12,15 @@ export type SettingsRowProps = {
 export function SettingsRow({ label, htmlFor, icon, className, children }: SettingsRowProps) {
   const rowClassName = ['settings-row', className].filter(Boolean).join(' ');
   const Icon = icon;
+  const Label = htmlFor ? 'label' : 'span';
 
   return (
     <div className={rowClassName}>
       {label !== undefined ? (
-        <label className="settings-row-label" htmlFor={htmlFor}>
+        <Label className="settings-row-label" htmlFor={htmlFor}>
           {Icon ? <Icon className="settings-icon" aria-hidden="true" /> : null}
           {label}
-        </label>
+        </Label>
       ) : null}
       <div className="settings-row-control">{children}</div>
     </div>

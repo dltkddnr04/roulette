@@ -1,4 +1,4 @@
-import { ImagePlus, Trash2 } from 'lucide-react';
+import { ImagePlus, Trash2, UserRound } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { translate } from '../localization';
 import { isSupportedParticipantPhoto, prepareParticipantPhoto } from '../prepareAvatar';
@@ -62,10 +62,10 @@ export function ParticipantPhoto({ disabled, onChange }: Props) {
       <span className="participant-photo-title">{translate('Participant photo (optional)')}</span>
       <div className="participant-photo-controls">
         <div className="participant-photo-preview" aria-hidden="true">
-          {avatar ? <img src={avatar} alt="" /> : <ImagePlus size={22} />}
+          {avatar ? <img src={avatar} alt="" /> : <UserRound size={22} />}
         </div>
         <div className="participant-photo-actions">
-          <label className="participant-photo-picker" htmlFor="participant-photo">
+          <label className="btn participant-photo-picker" htmlFor="participant-photo">
             <ImagePlus size={16} aria-hidden="true" />
             {translate(avatar || preparing ? 'Change photo' : 'Choose photo')}
             <input

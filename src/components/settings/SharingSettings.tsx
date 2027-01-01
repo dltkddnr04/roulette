@@ -1,4 +1,4 @@
-import { Radio, Share2 } from 'lucide-react';
+import { Clock3, Image as ImageIcon, QrCode, Radio, Share2 } from 'lucide-react';
 import { type FormEvent, useState, useSyncExternalStore } from 'react';
 import type { BroadcastHost } from '../../broadcast/host';
 import { translate } from '../../localization';
@@ -152,19 +152,21 @@ export function SharingSettings({
             </p>
           ) : null}
           {sharing ? (
-            <label className="sharing-qr-option">
-              <input
-                type="checkbox"
-                id="qr-entries"
-                checked={snapshot.joinsOpen}
-                disabled={locked}
-                onChange={(e) => onRosterAction(e.currentTarget.checked ? 'open-qr' : 'close-qr')}
-              />
-              {translate('QR and code entries')}
-            </label>
+            <SettingsToggle
+              id="qr-entries"
+              icon={QrCode}
+              label={translate('QR and code entries')}
+              checked={snapshot.joinsOpen}
+              disabled={locked}
+              onChange={(enabled) => onRosterAction(enabled ? 'open-qr' : 'close-qr')}
+            />
           ) : null}
-          <label className="sharing-policy">
-            {translate('During a round')}
+          <SettingsRow
+            className="sharing-policy"
+            icon={Clock3}
+            htmlFor="round-entry-policy"
+            label={translate('During a round')}
+          >
             <select
               id="round-entry-policy"
               aria-describedby="round-entry-help"
@@ -175,7 +177,7 @@ export function SharingSettings({
               <option value="next">{translate('Enter the next round')}</option>
               <option value="pause">{translate('Pause entries')}</option>
             </select>
-          </label>
+          </SettingsRow>
           <p id="round-entry-help" className="settings-sharing-help">
             {translate(
               snapshot.mode === 'sharing'
@@ -187,18 +189,16 @@ export function SharingSettings({
                   : 'New entries and bonus marbles apply from the next round.'
             )}
           </p>
-          <label className="sharing-qr-option">
-            <input
-              type="checkbox"
-              id="show-member-photos"
-              checked={showPhotos}
-              onChange={(event) => onShowPhotos(event.currentTarget.checked)}
-            />
-            {translate('Show participant photos on this screen')}
-          </label>
+          <SettingsToggle
+            id="show-member-photos"
+            icon={ImageIcon}
+            label={translate('Show participant photos on this screen')}
+            checked={showPhotos}
+            onChange={onShowPhotos}
+          />
           {shareUrl ? (
             <div className="settings-sharing-actions">
-              <a href={shareUrl} target="_blank" rel="noopener noreferrer">
+              <a className="btn" href={shareUrl} target="_blank" rel="noopener noreferrer">
                 {translate('Open participant page')}
               </a>
               <button type="button" onClick={() => void handleCopyShareLink()}>

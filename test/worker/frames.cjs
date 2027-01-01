@@ -35,7 +35,7 @@ const chzzk = [
     channelId: 'owner',
     senderChannelId: 'private-c-id',
     profile: { nickname: 'June' },
-    content: '/join',
+    content: '!참여',
   }),
   packet('DONATION', {
     channelId: 'owner',

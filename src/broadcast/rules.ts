@@ -6,7 +6,7 @@ export type EntryRules = Readonly<{
   cap: number;
 }>;
 
-export const DEFAULT_COMMANDS = '!참가, !join, /join';
+export const DEFAULT_COMMANDS = '!참가, !참여, !join';
 
 export function parseCommands(input: string): string[] {
   return input

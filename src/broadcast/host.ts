@@ -18,8 +18,8 @@ interface HostState {
 function initial(): HostState {
   const connections = {} as HostState['connections'];
   for (const id of platformIds) {
-    const { chat, step } = platforms[id];
-    connections[id] = { status: 'idle', rules: { chat, donation: true, multiply: false, step, cap: 100 } };
+    const { chat, donation, step } = platforms[id];
+    connections[id] = { status: 'idle', rules: { chat, donation, multiply: false, step, cap: 100 } };
   }
   return { available: null, connections, commands: DEFAULT_COMMANDS, limited: 0, failed: false };
 }
@@ -116,7 +116,15 @@ export class BroadcastHost {
   }
 
   private settings(source: Platform): StreamSettings {
-    return { ...this.state.connections[source].rules, commands: this.state.commands };
+    const { chat, donation } = platforms[source];
+    const rules = this.state.connections[source].rules;
+    return {
+      ...rules,
+      chat,
+      donation,
+      commands: this.state.commands,
+      participation: { chat: chat && rules.chat, donation: donation && rules.donation },
+    };
   }
   private sync(source: Platform, link: Link, action: 'configure' | 'resume') {
     if (this.state.connections[source].status === 'authorizing' || this.room.status !== 'connected') return;
@@ -136,7 +144,7 @@ export class BroadcastHost {
     if (this.lifetime.signal.aborted || this.room.status !== 'connected') return;
     this.room.addEventListener('room', this.onRoom);
     this.disconnect(source);
-    const { chat, donation } = this.state.connections[source].rules;
+    const { chat, donation } = platforms[source];
     if (!chat && !donation) return;
     const id = crypto.randomUUID().replace(/-/g, '');
     const controller = new AbortController();
