@@ -71,6 +71,7 @@ export interface FairnessEventStore {
   appendMany?(events: readonly FairnessEvent[], profileId?: string): Promise<void>;
   replace(events: readonly FairnessEvent[], profileId?: string): Promise<void>;
   clear(profileId?: string): Promise<void>;
+  /** Return detached rows, including drafts and winners. */
   loadReservations?(profileId?: string): Promise<FairnessReservationRecord[]>;
   hasQuarantinedClaimedReservations?(profileId?: string): Promise<boolean>;
   reserve?(reservation: FairnessReservationRecord): Promise<void>;

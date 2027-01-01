@@ -220,3 +220,43 @@ test('closing a store during database open rejects the old request and releases 
     [1, 1, 1]
   );
 });
+
+for (const backend of ['memory', 'indexeddb']) {
+  test(`${backend}: reservations detach public input and output including nested draft arrays`, async () => {
+    const store = fresh(backend);
+    await store.appendMany(
+      [
+        { ...base('epochStarted', 'init'), epochId: 'epoch' },
+        {
+          ...base('participantDiscovered', 'member'),
+          participantId: 'A',
+          displayName: 'A',
+          active: true,
+          excluded: false,
+        },
+      ],
+      'one'
+    );
+    const input = reservation({ draft: prepared() });
+    const storing = store.reserve(input);
+    input.draft.entries[0].marbleIds[0] = 7;
+    input.winnerEntryIds[0] = 'changed';
+    await storing;
+    const [first] = await store.loadReservations('one');
+    assert.equal(first.winnerEntryIds[0], 'entry');
+    assert.deepEqual(first.draft.entries[0].marbleIds, [0]);
+    first.draft.members[0].displayName = 'modified';
+    first.winnerMarbleIds.length = 0;
+    assert.equal(await store.claimReservation('reservation', identity(input)), 'claimed');
+    const [claimed] = await store.loadReservations('one');
+    assert.equal(claimed.draft.members[0].displayName, 'A');
+    assert.deepEqual(claimed.winnerMarbleIds, [0]);
+    assert.equal(claimed.state, 'claimed');
+    const event = prepared();
+    const ending = store.finalizeReservation('reservation', event, cancelled(), identity(input));
+    event.entries[0].memberIds.length = 0;
+    await ending;
+    assert.deepEqual((await store.load('one')).at(-2).entries[0].memberIds, ['A']);
+    store.close?.();
+  });
+}

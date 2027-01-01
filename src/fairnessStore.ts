@@ -26,13 +26,14 @@ import {
 } from './fairness/storage/history';
 import {
   clone,
+  copyReservation,
   isReservationRetry,
   profileIdOrDefault,
   profileMatches,
   profileOrder,
   readProfiles,
+  readStoredReservation,
   validateProfile,
-  validateReservation,
 } from './fairness/storage/records';
 import type { TransactionScope } from './fairness/storage/transaction';
 import { runTransaction } from './fairness/storage/transaction';
@@ -199,7 +200,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
       // erase another profile's quarantine. Unattributable claims block all profiles.
       if (!inScope && object?.state !== 'claimed') continue;
       try {
-        const reservation = validateReservation(record);
+        const reservation = readStoredReservation(record);
         if (inScope) reservations.push(reservation);
       } catch {
         if (object?.state === 'claimed') {
@@ -314,7 +315,7 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
   }
 
   async reserve(reservation: FairnessReservationRecord): Promise<void> {
-    const checked = validateReservation(reservation);
+    const checked = copyReservation(readStoredReservation(reservation));
     await this.reservationTransaction<void>(checked.reservationId, RESERVATION_STORE_NAME, (raw, _scope, store) => {
       if (!isReservationRetry(raw, checked)) store.add(checked);
     });
@@ -491,7 +492,9 @@ export class InMemoryFairnessStore implements FairnessEventStore {
 
   async loadReservations(profileId = DEFAULT_FAIRNESS_PROFILE_ID): Promise<FairnessReservationRecord[]> {
     const scopedProfileId = profileIdOrDefault(profileId);
-    return clone([...this.reservations.values()].filter((reservation) => reservation.profileId === scopedProfileId));
+    return [...this.reservations.values()]
+      .filter((reservation) => reservation.profileId === scopedProfileId)
+      .map(copyReservation);
   }
 
   async hasQuarantinedClaimedReservations(_profileId?: string): Promise<boolean> {
@@ -522,7 +525,7 @@ export class InMemoryFairnessStore implements FairnessEventStore {
   }
 
   async reserve(reservation: FairnessReservationRecord): Promise<void> {
-    const checked = validateReservation(reservation);
+    const checked = copyReservation(readStoredReservation(reservation));
     if (!isReservationRetry(this.reservations.get(checked.reservationId), checked)) {
       this.reservations.set(checked.reservationId, checked);
     }

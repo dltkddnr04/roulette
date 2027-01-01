@@ -51,7 +51,21 @@ export function validateReservationEvents(
   return { preparedEvent: prepared, terminalEvent: terminal };
 }
 
-export function validateReservation(value: unknown): FairnessReservationRecord {
+function validMarbles(value: unknown): value is readonly number[] {
+  if (!Array.isArray(value)) return false;
+  for (const id of value) if (!Number.isSafeInteger(id) || id < 0) return false;
+  return true;
+}
+
+function validEntries(value: unknown): value is readonly string[] {
+  if (!Array.isArray(value)) return false;
+  for (const id of value) if (typeof id !== 'string') return false;
+  return true;
+}
+
+/** The transaction owns these values. IndexedDB has already detached them
+ * from the stored row. Never serialize the whole draft to inspect a claim. */
+export function readStoredReservation(value: unknown): FairnessReservationRecord {
   if (!value || typeof value !== 'object') throw new Error('Fairness reservation is corrupt');
   const candidate = value as Partial<FairnessReservationRecord>;
   const rawProfileId = (value as { profileId?: unknown }).profileId;
@@ -66,10 +80,8 @@ export function validateReservation(value: unknown): FairnessReservationRecord {
     typeof candidate.drawId !== 'string' ||
     typeof candidate.key !== 'string' ||
     (typeof candidate.seed !== 'string' && (typeof candidate.seed !== 'number' || !Number.isFinite(candidate.seed))) ||
-    !Array.isArray(candidate.winnerMarbleIds) ||
-    !candidate.winnerMarbleIds.every((id) => Number.isSafeInteger(id) && id >= 0) ||
-    !Array.isArray(candidate.winnerEntryIds) ||
-    !candidate.winnerEntryIds.every((id) => typeof id === 'string') ||
+    !validMarbles(candidate.winnerMarbleIds) ||
+    !validEntries(candidate.winnerEntryIds) ||
     candidate.draft === undefined
   ) {
     throw new Error('Fairness reservation is corrupt');
@@ -92,12 +104,23 @@ export function validateReservation(value: unknown): FairnessReservationRecord {
     drawId: candidate.drawId,
     key: candidate.key,
     seed: candidate.seed,
-    winnerMarbleIds: [...candidate.winnerMarbleIds],
-    winnerEntryIds: [...candidate.winnerEntryIds],
+    winnerMarbleIds: candidate.winnerMarbleIds,
+    winnerEntryIds: candidate.winnerEntryIds,
     rulesetVersion,
     state,
     ...(claimedAt === undefined ? {} : { claimedAt }),
-    draft: clone(candidate.draft),
+    draft: candidate.draft,
+  };
+}
+
+/** Detach only mutable fields at the public input or in-memory read boundary.
+ * The large serialized policy key is an immutable string. */
+export function copyReservation(record: FairnessReservationRecord): FairnessReservationRecord {
+  return {
+    ...record,
+    winnerMarbleIds: record.winnerMarbleIds.slice(),
+    winnerEntryIds: record.winnerEntryIds.slice(),
+    draft: clone(record.draft),
   };
 }
 
@@ -145,7 +168,7 @@ export function profileOrder(left: FairnessProfile, right: FairnessProfile): num
 /** A retry may observe a claim made after the original reserve. Never replace it. */
 export function isReservationRetry(existing: unknown, incoming: FairnessReservationRecord): boolean {
   if (existing === undefined) return false;
-  const stored = validateReservation(existing);
+  const stored = readStoredReservation(existing);
   if (!sameReservationIdentity(stored, incoming)) throw new Error('Fairness reservation already exists');
   const comparable =
     incoming.state === 'ready' && stored.state === 'claimed'
