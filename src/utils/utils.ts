@@ -31,7 +31,21 @@ export function pad(v: number) {
 }
 
 export function shuffle<T>(originalArray: T[], randomSource: RandomSource): T[] {
-  const array = originalArray.slice();
+  return shuffleInPlace(originalArray.slice(), randomSource);
+}
+
+/**
+ * The preview, physical race and Fair verification consume this same
+ * permutation from the end. The last (one-element) draw still consumes a
+ * random value, which keeps every subsequent physics value reproducible.
+ */
+export function createMarbleOrder(totalCount: number, randomSource: RandomSource, scratch: number[] = []): number[] {
+  scratch.length = totalCount;
+  for (let i = 0; i < totalCount; i++) scratch[i] = i;
+  return shuffleInPlace(scratch, randomSource);
+}
+
+function shuffleInPlace<T>(array: T[], randomSource: RandomSource): T[] {
   let currentIndex = array.length;
   let randomIndex;
 

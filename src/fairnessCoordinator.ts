@@ -45,7 +45,7 @@ import {
   HeadlessSimulationCancelledError,
   type HeadlessSimulationOptions,
   type HeadlessSimulationRequest,
-  mapMarbleIdsToLabels,
+  mapAssignedMarbles,
   simulateHeadlessRace,
 } from './headlessSimulation';
 import type { MarbleParticipant } from './raceSimulation';
@@ -649,20 +649,14 @@ export function mapMarbleIdsToParticipants(
   seed: Seed,
   participants: readonly Readonly<{ participantId: string; count: number }>[]
 ): Map<number, string> {
-  return mapMarbleIdsToLabels(
-    seed,
-    participants.map((participant) => ({ label: participant.participantId, count: participant.count }))
-  );
+  return mapAssignedMarbles(seed, participants, (row) => row.participantId);
 }
 
 export function mapMarbleIdsToEntries(
   seed: Seed,
   entries: readonly Readonly<{ entryId: string; count: number }>[]
 ): Map<number, string> {
-  return mapMarbleIdsToParticipants(
-    seed,
-    entries.map((entry) => ({ participantId: entry.entryId, count: entry.count }))
-  );
+  return mapAssignedMarbles(seed, entries, (row) => row.entryId);
 }
 
 export async function runHeadlessRace(

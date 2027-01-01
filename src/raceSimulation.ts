@@ -10,7 +10,7 @@ import type { MarblePresentationState, MarbleRenderState } from './types/MarbleR
 import type { VectorLike } from './types/VectorLike';
 import type { Transform } from './utils/interpolation';
 import { createRandomSeed, createSeededRandom, type Seed, type SeededRandomSource } from './utils/random';
-import { shuffle } from './utils/utils';
+import { createMarbleOrder } from './utils/utils';
 
 export const FIXED_PHYSICS_INTERVAL = 10;
 export const MAX_PHYSICS_STEPS_PER_FRAME = 8;
@@ -62,10 +62,7 @@ export function createMarblePreviewStates(
   seed: Seed
 ): MarbleRenderState[] {
   const randomSource = createSeededRandom(seed);
-  const orders = shuffle(
-    Array.from({ length: totalCount }, (_, index) => index),
-    randomSource
-  );
+  const orders = createMarbleOrder(totalCount, randomSource);
   const states: MarbleRenderState[] = [];
 
   participants.forEach((participant) => {
@@ -600,12 +597,7 @@ export class RaceSimulation {
   }
 
   private createMarbleOrders(totalCount: number): number[] {
-    return shuffle(
-      Array(totalCount)
-        .fill(0)
-        .map((_, i) => i),
-      this.randomSource
-    );
+    return createMarbleOrder(totalCount, this.randomSource);
   }
 
   private createMarble(

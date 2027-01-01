@@ -4,7 +4,7 @@ import type { SimulationRuleset } from './simulationRules';
 import type { VectorLike } from './types/VectorLike';
 import type { Seed } from './utils/random';
 import { createSeededRandom } from './utils/random';
-import { shuffle } from './utils/utils';
+import { createMarbleOrder } from './utils/utils';
 
 export const DEFAULT_HEADLESS_STEP_LIMIT = 30000;
 
@@ -111,19 +111,23 @@ export function mapMarbleIdsToLabels(
   seed: Seed,
   participants: readonly Readonly<{ label: string; count: number }>[]
 ): Map<number, string> {
-  const totalCount = participants.reduce((total, participant) => total + participant.count, 0);
-  const orders = shuffle(
-    Array.from({ length: totalCount }, (_, index) => index),
-    createSeededRandom(seed)
-  );
-  const mapping = new Map<number, string>();
-  participants.forEach((participant) => {
-    for (let index = 0; index < participant.count; index++) {
-      const order = orders.pop();
-      if (order !== undefined) mapping.set(order, participant.label);
-    }
-  });
-  return mapping;
+  return mapAssignedMarbles(seed, participants, (row) => row.label);
+}
+
+export function mapAssignedMarbles<T extends { count: number }>(
+  seed: Seed,
+  rows: readonly T[],
+  labelFor: (row: T) => string
+): Map<number, string> {
+  const totalCount = rows.reduce((total, row) => total + row.count, 0);
+  const orders = createMarbleOrder(totalCount, createSeededRandom(seed));
+  const labels = new Map<number, string>();
+  let remaining = totalCount;
+  for (const row of rows) {
+    const label = labelFor(row);
+    for (let i = 0; i < row.count; i++) labels.set(orders[--remaining], label);
+  }
+  return labels;
 }
 
 let hostYieldChannel: MessageChannel | null = null;
