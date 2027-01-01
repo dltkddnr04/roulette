@@ -214,3 +214,24 @@ for (const backend of ['memory', 'indexeddb']) {
     });
   }
 }
+
+for (const backend of ['memory', 'indexeddb']) {
+  test(`${backend} a ready row must have an exportable draw ID before it can be reused`, async (t) => {
+    const { store, reservation: r } = await prepare(backend);
+    await store.removeReservation(r.reservationId);
+    await store.reserve({ ...r, drawId: '   ' });
+    const reload = new FairnessCoordinator({ store });
+    t.after(async () => {
+      await reload.dispose();
+      store.close?.();
+    });
+    reload.setCurrentParticipantInputs(request.participantInputs);
+    await reload.setEnabled(true);
+    const plan = await reload.precompute(request);
+    assert.notEqual(plan.reservationId, r.reservationId);
+    const draw = await reload.prepareDraw(request, reload.beginStart());
+    const result = await reload.confirmDraw(draw.drawId, [0], draw.operationToken);
+    assert.equal(result.confirmed, true);
+    validateFairnessExport(await reload.exportData());
+  });
+}

@@ -42,9 +42,11 @@ function normalizeReservation(record: FairnessReservationRecord): FairnessReserv
   return { ...record, state: record.state ?? 'ready', rulesetVersion: record.rulesetVersion ?? 0 };
 }
 
-function hasValidDraft(reservation: FairnessReservationRecord): reservation is DurableFairnessReservation {
+/** Decode into the same canonical shape as an imported prepared event.
+ * Unknown fields must not reach the journal via the recovery path. */
+function decodeReservation(reservation: FairnessReservationRecord): DurableFairnessReservation | null {
   const value = reservation.draft;
-  if (!value || typeof value !== 'object') return false;
+  if (!value || typeof value !== 'object') return null;
   try {
     const event = validateFairnessEvent({
       ...(value as Record<string, unknown>),
@@ -52,18 +54,19 @@ function hasValidDraft(reservation: FairnessReservationRecord): reservation is D
       eventId: 'reservation-validation',
       timestamp: 0,
       type: 'drawPrepared',
-      drawId: 'reservation-validation',
+      drawId: reservation.drawId,
     });
-    return event.type === 'drawPrepared' && event.seed === reservation.seed;
+    if (event.type !== 'drawPrepared' || event.seed !== reservation.seed) return null;
+    const { type: _type, eventId: _id, version: _version, timestamp: _time, drawId: _drawId, ...draft } = event;
+    return { ...reservation, draft };
   } catch {
-    return false;
+    return null;
   }
 }
 
 /** A cancelled recovery becomes part of the exportable log. It must
  * satisfy the same references as a normally prepared draw. */
-function canRecover(record: FairnessReservationRecord, journal: FairnessJournal): record is DurableFairnessReservation {
-  if (!hasValidDraft(record)) return false;
+function canRecover(record: DurableFairnessReservation, journal: FairnessJournal): boolean {
   const prepared = journal.prepared(record.drawId);
   if (prepared) return prepared.seed === record.seed;
   const { epochs, participants } = journal.projection;
@@ -103,20 +106,21 @@ export function reviewReservations(snapshot: ReservationSnapshot, journal: Fairn
     if (reservation.state === 'claimed' || prepared) {
       taken.add(reservation.key);
       blocked = true;
-      if (canRecover(reservation, journal)) interrupted.push(reservation);
+      const valid = decodeReservation(reservation);
+      if (valid && canRecover(valid, journal)) interrupted.push(valid);
       continue;
     }
-    if (
-      reservation.state !== 'ready' ||
-      reservation.rulesetVersion !== FAIRNESS_SIMULATION_RULESET_VERSION ||
-      !hasValidDraft(reservation)
-    ) {
+    const valid =
+      reservation.state === 'ready' && reservation.rulesetVersion === FAIRNESS_SIMULATION_RULESET_VERSION
+        ? decodeReservation(reservation)
+        : null;
+    if (!valid) {
       outdated.push(reservation);
       continue;
     }
     const existing = ready.get(reservation.key);
     if (!existing || existing.reservationId.localeCompare(reservation.reservationId) > 0) {
-      ready.set(reservation.key, reservation);
+      ready.set(reservation.key, valid);
       if (existing) outdated.push(existing);
     } else outdated.push(reservation);
   }
@@ -230,19 +234,18 @@ export class ReservationCatalog {
       if (!matchesSearchKey(context, raw.key)) continue;
       const record = normalizeReservation(raw);
       if (record.state !== 'ready') continue;
-      if (
-        record.rulesetVersion !== FAIRNESS_SIMULATION_RULESET_VERSION ||
-        (!context.mustSearch && record.seed !== seed) ||
-        !hasValidDraft(record) ||
-        !this.reusable(context, record, projection)
-      ) {
+      const valid =
+        record.rulesetVersion === FAIRNESS_SIMULATION_RULESET_VERSION && (context.mustSearch || record.seed === seed)
+          ? decodeReservation(record)
+          : null;
+      if (!valid || !this.reusable(context, valid, projection)) {
         this.discard(record);
         continue;
       }
       if (selected && selected.reservationId.localeCompare(record.reservationId) <= 0) this.discard(record);
       else {
         if (selected) this.discard(selected);
-        selected = record;
+        selected = valid;
       }
     }
     if (selected) this.remember(selected);
