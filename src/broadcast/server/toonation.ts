@@ -1,3 +1,4 @@
+import { isIntegerInRange } from '../../utils/validation';
 import { boundedText, field, object } from './http';
 import { RecentEventIds } from './recentEventIds';
 import { closeSocket, listenSocket, upgradeSocket, type WorkerSocket } from './socket';
@@ -21,6 +22,23 @@ export function overlaySocketUrl(html: string): string | null {
   return `https://ws.toon.at/${payload}`;
 }
 
+// Widget revisions send either a numeric ID or an opaque string. Only an
+// explicit receipt can identify the same delivery after a socket reconnect.
+function alertId(value: unknown, limit: number): string | null {
+  if (field(value, limit)) return value;
+  return isIntegerInRange(value, 1) ? String(value) : null;
+}
+
+function visibleDonor(content: Record<string, unknown>) {
+  const { name, account, hideinfo } = content;
+  if (hideinfo !== undefined && hideinfo !== 0 && hideinfo !== '0' && hideinfo !== false) return null;
+  if (typeof name !== 'string' || name.length > 128) return null;
+  const displayName = name.trim();
+  const userId = alertId(account, 256);
+  if (!displayName || !userId || /^(?:0|-1|anonymous|null|undefined)$/i.test(userId)) return null;
+  return { userId, displayName };
+}
+
 export function parseAlert(frame: unknown): BroadcastEvent | null {
   if (typeof frame !== 'string' || frame.length > 65536 || frame[0] !== '{') return null;
   let envelope;
@@ -31,26 +49,14 @@ export function parseAlert(frame: unknown): BroadcastEvent | null {
   }
   if (envelope.code !== 101) return null;
   const content = object(envelope.content);
-  const { name, account, hideinfo } = content;
-  if (
-    (hideinfo !== undefined && hideinfo !== 0 && hideinfo !== '0' && hideinfo !== false) ||
-    typeof name !== 'string' ||
-    !name.trim() ||
-    name.length > 128
-  )
-    return null;
-  const userId =
-    typeof account === 'number' && Number.isSafeInteger(account) && account > 0 ? String(account) : account;
-  if (!field(userId, 256) || /^(?:0|-1|anonymous|null|undefined)$/i.test(userId)) return null;
+  const donor = visibleDonor(content);
+  if (!donor) return null;
   const amount =
     typeof content.amount === 'string' && /^\d+$/.test(content.amount) ? Number(content.amount) : content.amount;
-  if (typeof amount !== 'number' || !Number.isSafeInteger(amount) || amount <= 0) return null;
-  const receipt = content.donation_id ?? envelope.event_id;
-  const eventId =
-    field(receipt, 200) || (typeof receipt === 'number' && Number.isSafeInteger(receipt) && receipt > 0)
-      ? `receipt:${String(receipt)}`
-      : crypto.randomUUID();
-  return { type: 'donation', eventId, userId, displayName: name.trim(), amount };
+  if (!isIntegerInRange(amount, 1)) return null;
+  const receipt = alertId(content.donation_id ?? envelope.event_id, 200);
+  const eventId = receipt ? `receipt:${receipt}` : crypto.randomUUID();
+  return { type: 'donation', eventId, ...donor, amount };
 }
 
 /**

@@ -95,6 +95,14 @@ test('donation parsing is restricted to identified, visible, positive integer al
   for (const input of [null, undefined, {}, '{}', '{', 'x'.repeat(65537), JSON.stringify({ ...example, code: 102 })])
     assert.equal(parseAlert(input), null);
   assert.equal(parse({}).eventId, parse({}).eventId);
+  assert.equal(parse({ account: '001', donation_id: '003' }).eventId, 'receipt:003');
+  assert.equal(parse({ account: '001', donation_id: '003' }).userId, '001');
+  assert.equal(parse({ amount: Number.MAX_SAFE_INTEGER }).amount, Number.MAX_SAFE_INTEGER);
+  assert.equal(parse({ amount: Number.MAX_SAFE_INTEGER + 1 }), null);
+  assert.equal(parse({ account: Number.MAX_SAFE_INTEGER + 1 }), null);
+  assert.equal(parse({ name: 'x'.repeat(129) }), null);
+  const fallback = { ...example, event_id: 'opaque', content: { ...example.content, donation_id: null } };
+  assert.equal(parseAlert(JSON.stringify(fallback)).eventId, 'receipt:opaque');
   assert.notEqual(parse({ donation_id: undefined }).eventId, parse({ donation_id: undefined }).eventId);
 });
 
