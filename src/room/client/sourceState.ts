@@ -1,5 +1,11 @@
 import type { SharedRoomConnectionStatus } from '../../sharedRoomClient';
-import { hasRoomSource, type RoomMode, type RoomSource } from '../../sharedRoomProtocol';
+import {
+  hasRoomSource,
+  type RoomMode,
+  type RoomParticipant,
+  type RoomSource,
+  type ScheduledRound,
+} from '../../sharedRoomProtocol';
 
 type SourceState = {
   source: RoomSource;
@@ -37,4 +43,53 @@ export function modeAfterToggle(mode: RoomMode, source: RoomSource, enabled: boo
   if (enabled) return mode === 'standby' ? source : 'both';
   if (mode !== 'both') return 'standby';
   return source === 'sharing' ? 'broadcast' : 'sharing';
+}
+
+/** The editor, shuffle, launch and roster tools share one admission policy. */
+export function participantControls(input: {
+  creating: boolean;
+  pendingMode: RoomMode | null;
+  preparing: boolean;
+  round?: ScheduledRound['status'];
+  hosting: boolean;
+  connected: boolean;
+  hasRoster: boolean;
+  localReady: boolean;
+}) {
+  const locked =
+    input.creating ||
+    input.pendingMode !== null ||
+    input.preparing ||
+    input.round === 'scheduled' ||
+    input.round === 'running';
+  const hostUnavailable = !input.connected || !input.hasRoster;
+  return {
+    locked,
+    rosterLocked: locked || !input.connected,
+    editor: {
+      readOnly: input.creating || input.hosting,
+      shuffleDisabled: locked || (input.hosting && hostUnavailable),
+      startDisabled: locked || (input.hosting ? hostUnavailable : !input.localReady),
+    },
+  };
+}
+
+/** Joined timestamps and photos don't affect the world. Compare the
+ * ordered identities directly, before building any formatted input names. */
+export function sameGameRoster(
+  previous: readonly RoomParticipant[] | null,
+  current: readonly RoomParticipant[]
+): boolean {
+  if (previous === current) return true;
+  if (!previous || previous.length !== current.length) return false;
+  return current.every((member, index) => {
+    const old = previous[index];
+    return (
+      member === old ||
+      (member.participantId === old.participantId &&
+        member.order === old.order &&
+        member.displayName === old.displayName &&
+        (member.marbles ?? 1) === (old.marbles ?? 1))
+    );
+  });
 }

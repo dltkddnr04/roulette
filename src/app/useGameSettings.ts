@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { BroadcastHost } from '../broadcast/host';
 import type { SettingsPanelProps } from '../components/settings/SettingsPanel';
 import type { EditedRange, WinnerType } from '../components/settings/WinnerSettings';
@@ -13,8 +13,20 @@ export function useGameSettings(
   ready: boolean,
   initialPreferences: GamePreferences,
   savePreferences: (patch: Partial<GamePreferences>) => void,
-  broadcast: BroadcastHost | null
+  broadcast: BroadcastHost | null,
+  guestMode: boolean
 ) {
+  const initialized = useRef(false);
+  useEffect(() => {
+    if (!ready || guestMode || initialized.current) return;
+    initialized.current = true;
+    roulette.setAutoRecording(initialPreferences.autoRecording);
+    roulette.setSkillsEnabled(initialPreferences.skills);
+    roulette.setMap(preferredMapIndex(initialPreferences.mapTitle, roulette.getMaps()));
+    roulette.setTheme(initialPreferences.theme);
+    document.documentElement.classList.toggle('light', initialPreferences.theme === 'light');
+  }, [guestMode, initialPreferences, ready, roulette]);
+
   const [showPhotos, setShowPhotos] = useState(initialPreferences.showPhotos);
   const [notifications, setNotifications] = useState(initialPreferences.notifications);
   const [winnerType, setWinnerType] = useState<WinnerType>(initialPreferences.winner.type);

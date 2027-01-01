@@ -3,6 +3,7 @@ import { HostRound } from './app/hostRound';
 import { useGameSettings } from './app/useGameSettings';
 import { useGuestCatchUp } from './app/useGuestCatchUp';
 import { useManagementSettings } from './app/useManagementSettings';
+import { useParticipantEditor } from './app/useParticipantEditor';
 import { useRouletteEvents } from './app/useRouletteEvents';
 import { useSharedPlayback } from './app/useSharedPlayback';
 import { useStableEvent } from './app/useStableEvent';
@@ -14,7 +15,7 @@ import { ParticipantInput } from './components/settings/ParticipantInput';
 import { ParticipantRoster } from './components/settings/ParticipantRoster';
 import { SettingsPanel } from './components/settings/SettingsPanel';
 import { translate } from './localization';
-import { modeAfterToggle } from './room/client/sourceState';
+import { modeAfterToggle, participantControls } from './room/client/sourceState';
 import type { Roulette } from './roulette';
 import {
   createRoomJoinUrl,
@@ -29,27 +30,10 @@ import {
   type RoomRosterAction,
   type RoomSnapshot,
   type RoomSource,
-  roomRoster,
   type ScheduledRound,
   type SharedPlaybackPatch,
 } from './sharedRoomProtocol';
-import {
-  type GamePreferences,
-  preferredMapIndex,
-  readGamePreferences,
-  writeGamePreferences,
-} from './utils/gamePreferences';
-import { getParticipantNames, normalizeParticipantNames, participantInputError } from './utils/participants';
-import { readLocalStorage, writeLocalStorage } from './utils/storage';
-
-const NAMES_STORAGE_KEY = 'mbr_names';
-
-function initialNames(): string {
-  const namesFromUrl = new URLSearchParams(window.location.search).get('names');
-  const savedNames = readLocalStorage(NAMES_STORAGE_KEY);
-  if (namesFromUrl) return namesFromUrl.replace(/,/g, '\n');
-  return savedNames ?? translate('sampleNames');
-}
+import { type GamePreferences, readGamePreferences, writeGamePreferences } from './utils/gamePreferences';
 
 function Toast({ message }: { message: string }) {
   return <output className="toast">{translate(message)}</output>;
@@ -81,12 +65,13 @@ export function App({ roulette }: { roulette: Roulette }) {
   // The game, editor and playback controls are fully local while it is parked.
   const standby = sharedSnapshot?.mode === 'standby';
   const sharedClient = standby ? null : roomClient;
+  const guestMode = sharedClient?.role === 'guest' || roomRouteActive;
   const broadcast = useMemo(
     () => (roomClient?.role === 'host' ? new BroadcastHost(roomClient, preferencesRef.current.notifications) : null),
     [roomClient]
   );
   const { applyWinnerSetting, generalSettings, environmentSettings, showPhotos, changeShowPhotos, notifications } =
-    useGameSettings(roulette, ready, initialPreferences, savePreferences, broadcast);
+    useGameSettings(roulette, ready, initialPreferences, savePreferences, broadcast, guestMode);
   useEffect(() => () => broadcast?.dispose(), [broadcast]);
   useEffect(() => {
     if (sharedConnectionStatus === 'closed') broadcast?.dispose();
@@ -111,11 +96,6 @@ export function App({ roulette }: { roulette: Roulette }) {
   const [pendingMode, setPendingMode] = useState<RoomMode | null>(null);
   const [sharedRound, setSharedRound] = useState<ScheduledRound | null>(null);
   const [sharedPreparing, setSharedPreparing] = useState(false);
-  const initializedRef = useRef(false);
-  const [names, setNames] = useState(initialNames);
-  const namesEdited = useRef(false);
-  const participantNames = useMemo(() => getParticipantNames(names), [names]);
-  const inputError = useMemo(() => participantInputError(participantNames), [participantNames]);
   const [settingsHidden, setSettingsHidden] = useState(false);
   const [collapsed, setCollapsed] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
@@ -123,8 +103,6 @@ export function App({ roulette }: { roulette: Roulette }) {
   const toastTimer = useRef<number | null>(null);
   const mounted = useRef(false);
   const roomCreationRequest = useRef(0);
-  const localNamesBeforeSharedRoom = useRef<string[] | null>(null);
-  const appliedSharedRosterKeyRef = useRef<string | null>(null);
   const hostRound = useMemo(
     () =>
       new HostRound(roulette, {
@@ -144,14 +122,6 @@ export function App({ roulette }: { roulette: Roulette }) {
     [roulette]
   );
   const guestResultRef = useRef<{ roundId: string; winners: string[] } | null>(null);
-  const guestMode = sharedClient?.role === 'guest' || roomRouteActive;
-  const sharedControlsLocked =
-    sharedCreating ||
-    pendingMode !== null ||
-    sharedPreparing ||
-    sharedRound?.status === 'scheduled' ||
-    sharedRound?.status === 'running';
-
   const showToast = useCallback((message: string) => {
     if (!mounted.current) return;
     setToast(message);
@@ -204,6 +174,36 @@ export function App({ roulette }: { roulette: Roulette }) {
     showToast
   );
 
+  const {
+    editor,
+    localReady,
+    captureLocalNames,
+    forgetLocalNames,
+    clearAppliedRoster,
+    applySharedRoster,
+    restoreLocalNamesIfSafe,
+  } = useParticipantEditor({
+    roulette,
+    ready,
+    sharedClient,
+    guestMode,
+    standby,
+    hostRound,
+    applyWinnerSetting,
+    refreshFairness,
+  });
+  const controls = participantControls({
+    creating: sharedCreating,
+    pendingMode,
+    preparing: sharedPreparing,
+    round: sharedRound?.status,
+    hosting: sharedClient?.role === 'host',
+    connected: sharedConnectionStatus === 'connected',
+    hasRoster: !!sharedSnapshot?.participants.length,
+    localReady,
+  });
+  const { locked: sharedControlsLocked, rosterLocked } = controls;
+
   const requestSharedPlaybackControl = useCallback(
     (playback: SharedPlaybackPatch): void => {
       if (!sharedClient || sharedClient.role !== 'host') return;
@@ -237,53 +237,6 @@ export function App({ roulette }: { roulette: Roulette }) {
       void hostRound.reset('Shared room view closed');
     };
   }, [hostRound]);
-
-  const applySharedRoster = useCallback(
-    (snapshot: RoomSnapshot, mode: 'sync' | 'start' | 'shuffle' = 'sync') => {
-      if (!sharedClient || sharedClient.role !== 'host') return;
-      // A finished round still owns its visible physics/effects. Apply the
-      // latest room roster only while the local session is actually ready;
-      // HostRound applies the pending roster immediately before the
-      // next preparation.
-      if (hostRound.preparing && mode !== 'start') return;
-      if (roulette.roundState !== 'ready' && mode === 'sync') return;
-      const participantNames = roomRoster(snapshot.participants);
-      const rosterKey = snapshot.participants
-        .map((participant, index) => `${participant.participantId}:${participant.order}:${participantNames[index]}`)
-        .join('\u0000');
-      if (mode !== 'shuffle' && appliedSharedRosterKeyRef.current === rosterKey) return;
-      appliedSharedRosterKeyRef.current = rosterKey;
-      roulette.batchFairnessUpdates(() => {
-        roulette.setMarbles(participantNames, mode === 'shuffle' ? 0 : undefined);
-        if (participantNames.length > 0) applyWinnerSetting();
-      });
-    },
-    [applyWinnerSetting, hostRound, roulette, sharedClient]
-  );
-
-  const restoreLocalNamesIfSafe = useCallback(
-    (allowFinished = false, allowWhileHosting = false): boolean => {
-      const restore = localNamesBeforeSharedRoom.current;
-      const state = roulette.roundState;
-      if (sharedClient?.role === 'host' && !allowWhileHosting) return false;
-      if (!restore || (state !== 'ready' && (!allowFinished || state !== 'finished'))) return false;
-      localNamesBeforeSharedRoom.current = null;
-      setNames(restore.join('\n'));
-      roulette.batchFairnessUpdates(() => {
-        roulette.setMarbles(restore);
-        if (restore.length > 0) applyWinnerSetting();
-      });
-      return true;
-    },
-    [applyWinnerSetting, roulette, sharedClient]
-  );
-
-  useEffect(() => {
-    if (!standby) return;
-    appliedSharedRosterKeyRef.current = null;
-    void hostRound.reset('Shared room stopped');
-    restoreLocalNamesIfSafe(true, true);
-  }, [hostRound, standby, restoreLocalNamesIfSafe]);
 
   useEffect(() => {
     if (!ready || !roomClient) return;
@@ -498,43 +451,6 @@ export function App({ roulette }: { roulette: Roulette }) {
     requestLateJoinCatchUp(sharedClient.currentSnapshot?.scheduledRound ?? undefined);
   }, [ready, requestLateJoinCatchUp, sharedClient]);
 
-  const getReady = useCallback(
-    (value: string, fairnessPrecomputeDelay = 150) => {
-      const inputs = getParticipantNames(value);
-      if (participantInputError(inputs)) return;
-      roulette.batchFairnessUpdates(() => {
-        roulette.setMarbles(inputs, fairnessPrecomputeDelay);
-        writeLocalStorage(NAMES_STORAGE_KEY, inputs.join(','));
-        if (inputs.length > 0) applyWinnerSetting(undefined, undefined, fairnessPrecomputeDelay);
-      });
-      if (roulette.getFairnessEnabled()) void refreshFairness();
-    },
-    [applyWinnerSetting, refreshFairness, roulette]
-  );
-
-  useEffect(() => {
-    if (!ready || guestMode || initializedRef.current) return;
-    initializedRef.current = true;
-
-    roulette.setAutoRecording(initialPreferences.autoRecording);
-    roulette.setSkillsEnabled(initialPreferences.skills);
-    roulette.setMap(preferredMapIndex(initialPreferences.mapTitle, roulette.getMaps()));
-    roulette.setTheme(initialPreferences.theme);
-    document.documentElement.classList.toggle('light', initialPreferences.theme === 'light');
-    if (sharedClient?.role === 'host') {
-      localNamesBeforeSharedRoom.current = participantNames;
-    } else if (!inputError) {
-      roulette.setMarbles(participantNames);
-      writeLocalStorage(NAMES_STORAGE_KEY, participantNames.join(','));
-      if (participantNames.length > 0) applyWinnerSetting();
-    }
-  }, [applyWinnerSetting, guestMode, initialPreferences, inputError, participantNames, ready, roulette, sharedClient]);
-
-  useEffect(() => {
-    if (!ready || sharedClient?.role !== 'host' || !sharedClient.currentSnapshot) return;
-    applySharedRoster(sharedClient.currentSnapshot);
-  }, [applySharedRoster, ready, sharedClient]);
-
   useRouletteEvents({
     roulette,
     sharedClient,
@@ -553,8 +469,7 @@ export function App({ roulette }: { roulette: Roulette }) {
     setSharedCreating(true);
     setPendingMode(source);
     setSharedError(null);
-    appliedSharedRosterKeyRef.current = null;
-    localNamesBeforeSharedRoom.current = getParticipantNames(names);
+    captureLocalNames();
     try {
       const client = await SharedRoomClient.createHost(source);
       if (!mounted.current || request !== roomCreationRequest.current) {
@@ -568,7 +483,7 @@ export function App({ roulette }: { roulette: Roulette }) {
       setSharedError(null);
     } catch (error) {
       if (!mounted.current || request !== roomCreationRequest.current) return;
-      localNamesBeforeSharedRoom.current = null;
+      forgetLocalNames();
       setSharedError(error instanceof Error ? error.message : 'Shared room could not be created');
     } finally {
       if (mounted.current && request === roomCreationRequest.current) {
@@ -601,7 +516,7 @@ export function App({ roulette }: { roulette: Roulette }) {
     setSharedCreating(false);
     setPendingMode(null);
     setSharedError(null);
-    appliedSharedRosterKeyRef.current = null;
+    clearAppliedRoster();
     guestPreparedRoundRef.current = null;
     guestStartedRoundRef.current = null;
     clearGuestCatchUp();
@@ -641,7 +556,7 @@ export function App({ roulette }: { roulette: Roulette }) {
     }
     if (mode === 'standby') {
       if (roulette.roundState === 'running') return;
-      localNamesBeforeSharedRoom.current = getParticipantNames(names);
+      captureLocalNames();
     }
     const target = modeAfterToggle(mode, source, enabled);
     setPendingMode(target);
@@ -691,7 +606,7 @@ export function App({ roulette }: { roulette: Roulette }) {
         void hostRound.start(sharedClient, (snapshot) => applySharedRoster(snapshot, 'start'));
       return;
     }
-    if (inputError || roulette.getCount() === 0) return;
+    if (editor.error || roulette.getCount() === 0) return;
     setSettingsHidden(true);
     void Promise.resolve(roulette.start()).catch((error) => {
       setSettingsHidden(false);
@@ -700,7 +615,6 @@ export function App({ roulette }: { roulette: Roulette }) {
   };
 
   const activeSharedRoundId = sharedRound?.roundId ?? null;
-  const rosterLocked = sharedControlsLocked || sharedConnectionStatus !== 'connected';
   const changeRoster = (action: RoomRosterAction) => {
     if (rosterLocked) return;
     setSharedError(null);
@@ -754,49 +668,8 @@ export function App({ roulette }: { roulette: Roulette }) {
                 />
               ) : undefined
             }
-            value={names}
-            readOnly={sharedCreating || sharedClient?.role === 'host'}
-            error={sharedClient?.role === 'host' ? null : inputError}
-            shuffleDisabled={
-              sharedControlsLocked ||
-              (sharedClient?.role === 'host' &&
-                (sharedConnectionStatus !== 'connected' || !sharedSnapshot?.participants.length))
-            }
-            startDisabled={
-              sharedControlsLocked ||
-              (sharedClient?.role === 'host'
-                ? sharedConnectionStatus !== 'connected' || !sharedSnapshot?.participants.length
-                : !!inputError || participantNames.length === 0)
-            }
-            onChange={(value) => {
-              if (sharedClient?.role === 'host') return;
-              namesEdited.current = true;
-              setNames(value);
-              if (ready && !roulette.getFairnessEnabled()) getReady(value);
-            }}
-            onBlur={() => {
-              if (sharedClient?.role === 'host' || !namesEdited.current || inputError) return;
-              namesEdited.current = false;
-              const normalized = normalizeParticipantNames(participantNames).join(',');
-              if (names !== normalized) {
-                setNames(normalized);
-                if (ready) getReady(normalized);
-              } else if (ready && roulette.getFairnessEnabled()) {
-                getReady(names);
-              }
-            }}
-            onShuffle={() => {
-              if (!ready || sharedControlsLocked) return;
-              if (sharedClient?.role === 'host') {
-                const snapshot = sharedClient.currentSnapshot;
-                if (
-                  sharedClient.status === 'connected' &&
-                  snapshot?.participants.length &&
-                  (roulette.roundState === 'ready' || roulette.roundState === 'finished')
-                )
-                  applySharedRoster(snapshot, 'shuffle');
-              } else getReady(names, 0);
-            }}
+            {...editor}
+            {...controls.editor}
             onStart={onStart}
           />
         </div>
