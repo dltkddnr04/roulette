@@ -232,6 +232,10 @@ function sponsorEnvironment(t) {
         super();
         images.push(this);
       }
+      removeAttribute(name) {
+        assert.equal(name, 'src');
+        delete this.src;
+      }
     }
   );
   install(t, URL, 'createObjectURL', () => {
@@ -261,6 +265,7 @@ test('sponsors decode only the active selection and release URLs on disable and 
   await waitImage(1);
   const selecting = manager.selectAsset(two.id);
   await waitImage(2);
+  assert.equal(images[0].src, undefined);
   assert.equal(live.size, 1);
   images[1].dispatchEvent(new Event('load'));
   await selecting;
@@ -273,6 +278,7 @@ test('sponsors decode only the active selection and release URLs on disable and 
   const loading = manager.setEnabled(true);
   await waitImage(3);
   await manager.deleteAsset(two.id);
+  assert.equal(images[2].src, undefined);
   images[2].dispatchEvent(new Event('load'));
   await loading;
   assert.equal((await manager.getState()).selectedAssetId, null);
@@ -327,10 +333,17 @@ test('an unused sponsor manager does not open storage, and an enabled one reads 
     calls.push('single');
     return get.apply(this, args);
   });
+  const open = indexedDB.open.bind(indexedDB);
+  let opens = 0;
+  install(t, indexedDB, 'open', (...args) => {
+    opens++;
+    return open(...args);
+  });
   const manager = new SponsorManager();
   await manager.readyPromise;
-  assert.equal(manager.storage.databasePromise, null);
+  assert.equal(opens, 0);
   const asset = await manager.addAsset(new File(['test'], 'test.png', { type: 'image/png' }));
+  assert.equal(opens, 1);
   settings.set('mbr_sponsor_settings', JSON.stringify({ enabled: true, selectedAssetId: asset.id }));
   calls.length = 0;
   const enabled = new SponsorManager();
@@ -339,6 +352,7 @@ test('an unused sponsor manager does not open storage, and an enabled one reads 
   images[0].dispatchEvent(new Event('load'));
   await enabled.readyPromise;
   assert.equal(enabled.renderImage, images[0]);
+  assert.equal(opens, 2);
   assert.deepEqual(calls, ['single']);
   await Promise.all([enabled.getState(), enabled.getState()]);
   assert.deepEqual(calls, ['single', 'all']);
