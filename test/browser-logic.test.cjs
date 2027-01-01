@@ -124,7 +124,7 @@ function mockRecording(t) {
       },
     }),
   });
-  install(t, globalThis, 'setTimeout', (fn) => fn());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   return { canvas, Recorder, tracks, recorders, blobs, downloads, revocations };
 }
 
@@ -152,6 +152,7 @@ test('recording owns its stream and chunks even when the last stop event arrives
   assert.deepEqual(await Promise.all(blobs.map((blob) => blob.text())), ['first', 'second']);
   assert.equal(downloads.length, 2);
   assert.ok(downloads.every((filename) => filename.endsWith('.mp4')));
+  t.mock.timers.tick(1000);
   assert.equal(revocations.length, 2);
   assert.deepEqual(
     tracks.map((track) => track.stops),
@@ -466,4 +467,78 @@ test('snapshot memory is bounded and missing or lost canvas contexts fall back t
   assert.equal(snapshot.key, 'new buffer');
   snapshot.release();
   assert.equal(buffers[2].width, 0);
+});
+
+test('a recorder without start or stop acknowledgements releases the round and ignores late events', async (t) => {
+  const { canvas, tracks, recorders, downloads } = mockRecording(t);
+  const video = new VideoRecorder(canvas);
+  const first = video.start();
+  const stopped = assert.rejects(first, /before it started/);
+  video.stop();
+  let completed = false;
+  void stopped.then(() => {
+    completed = true;
+  });
+  await new Promise(setImmediate);
+  assert.equal(completed, true);
+  const second = video.start();
+  const timeout = assert.rejects(second, /timed out/);
+  t.mock.timers.tick(10001);
+  await timeout;
+  for (const recorder of recorders) {
+    recorder.onstart?.();
+    recorder.ondataavailable?.({ data: new Blob(['stale']) });
+    recorder.onstop?.();
+  }
+  assert.deepEqual(
+    tracks.map((track) => track.stops),
+    [1, 1]
+  );
+  assert.deepEqual(downloads, []);
+  assert.equal(video.isRecording, false);
+});
+
+test('a delayed finish timer cannot interrupt a replacement recording', async (t) => {
+  const { canvas, tracks, recorders } = mockRecording(t);
+  const video = new VideoRecorder(canvas);
+  const first = video.start();
+  recorders[0].onstart();
+  await first;
+  video.finishRound();
+  t.mock.timers.tick(999);
+  assert.equal(video.isRecording, true);
+  video.stopFinishingRound();
+  const next = video.start();
+  recorders[1].onstart();
+  await next;
+  t.mock.timers.tick(2000);
+  assert.deepEqual(
+    tracks.map((track) => track.stops),
+    [1, 0]
+  );
+  video.finishRound();
+  t.mock.timers.tick(1000);
+  assert.deepEqual(
+    tracks.map((track) => track.stops),
+    [1, 1]
+  );
+});
+
+test('a recorder stop exception cannot abort roulette teardown or release a track twice', async (t) => {
+  const { canvas, tracks, recorders, downloads } = mockRecording(t);
+  let failures = 0;
+  const video = new VideoRecorder(canvas, () => failures++);
+  const recording = video.start();
+  recorders[0].onstart();
+  await recording;
+  recorders[0].stop = () => {
+    throw new Error('already closing');
+  };
+  assert.doesNotThrow(() => video.stop());
+  video.stop();
+  recorders[0].ondataavailable?.({ data: new Blob(['stale']) });
+  recorders[0].onstop?.();
+  assert.equal(failures, 1);
+  assert.equal(tracks[0].stops, 1);
+  assert.deepEqual(downloads, []);
 });

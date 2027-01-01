@@ -19,8 +19,30 @@ function downloadRecording(chunks: Blob[], mimeType: string): void {
   }
 }
 
+// A recorder can fail before delivering either start or stop. It never
+// owns the race or the room's preparation lock.
+const START_TIMEOUT_MS = 10_000;
+const RESULT_DURATION_MS = 1_000;
+
+function stopTracks(stream: MediaStream): void {
+  for (const track of stream.getTracks()) {
+    try {
+      track.stop();
+    } catch {
+      // Still release any remaining tracks if this one was already closed.
+    }
+  }
+}
+
+type Capture = {
+  recorder: MediaRecorder;
+  started: Promise<void>;
+  stop: (error?: Error) => void;
+  finishTimer: ReturnType<typeof setTimeout> | null;
+};
+
 export class VideoRecorder {
-  private active: { recorder: MediaRecorder; release: () => void; started: Promise<void> } | null = null;
+  private active: Capture | null = null;
 
   constructor(
     private readonly targetCanvas: HTMLCanvasElement,
@@ -36,64 +58,105 @@ export class VideoRecorder {
     if (typeof MediaRecorder === 'undefined' || typeof this.targetCanvas.captureStream !== 'function') {
       throw new Error('Video recording is not supported');
     }
-
-    const supportedMimeType = RECORDING_MIME_TYPES.find((type) => MediaRecorder.isTypeSupported?.(type));
+    const mimeType = RECORDING_MIME_TYPES.find((type) => MediaRecorder.isTypeSupported?.(type));
     const stream = this.targetCanvas.captureStream();
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(stream, { videoBitsPerSecond: 6000000, ...(mimeType && { mimeType }) });
+    } catch (error) {
+      stopTracks(stream);
+      throw error;
+    }
+    const capture = this.createCapture(recorder, stream, mimeType);
+    this.active = capture;
+    try {
+      recorder.start();
+    } catch (error) {
+      capture.stop(error instanceof Error ? error : new Error('Video recording failed'));
+    }
+    return capture.started;
+  }
+
+  /** A late stop or data event belongs to the stream that produced it.
+   * Releasing a capture settles startup even if the browser sends no event. */
+  private createCapture(recorder: MediaRecorder, stream: MediaStream, mimeType?: string): Capture {
+    const chunks: Blob[] = [];
+    let running = false;
+    let failed = false;
     let released = false;
+    let resolveStart!: () => void;
+    let rejectStart!: (error: Error) => void;
+    const started = new Promise<void>((resolve, reject) => {
+      resolveStart = resolve;
+      rejectStart = reject;
+    });
     const release = () => {
       if (released) return;
       released = true;
-      if (this.active?.release === release) this.active = null;
-      for (const track of stream.getTracks()) track.stop();
+      if (this.active === capture) this.active = null;
+      clearTimeout(startTimer);
+      if (capture.finishTimer !== null) clearTimeout(capture.finishTimer);
+      stopTracks(stream);
     };
-
-    try {
-      const recorder = new MediaRecorder(stream, {
-        videoBitsPerSecond: 6000000,
-        ...(supportedMimeType && { mimeType: supportedMimeType }),
-      });
-      // The previous stop event can arrive after the next recording has started.
-      const chunks: Blob[] = [];
-      const started = new Promise<void>((resolve, reject) => {
-        let failed = false;
-        let running = false;
-        recorder.ondataavailable = (event) => {
-          if (event.data.size > 0) chunks.push(event.data);
-        };
-        recorder.onerror = () => {
-          if (failed) return;
-          failed = true;
-          const notify = running && !released;
-          release();
-          if (notify) this.onRecordingError?.();
-          reject(new Error('Video recording failed'));
-        };
-        recorder.onstop = () => {
-          release();
-          reject(new Error('Video recording stopped before it started'));
-          if (!failed) downloadRecording(chunks, recorder.mimeType || supportedMimeType || 'video/webm');
-        };
-        recorder.onstart = () => {
-          running = true;
-          resolve();
-        };
-      });
-      this.active = { recorder, release, started };
-      recorder.start();
-      return started;
-    } catch (error) {
+    const fail = (error: Error) => {
+      if (failed) return;
+      failed = true;
+      chunks.length = 0;
+      const notify = running && !released;
       release();
-      throw error;
-    }
+      rejectStart(error);
+      if (notify) this.onRecordingError?.();
+    };
+    const stop = (error?: Error) => {
+      if (released) return;
+      if (!running || error) fail(error ?? new Error('Video recording stopped before it started'));
+      try {
+        if (recorder.state !== 'inactive') recorder.stop();
+      } catch {
+        fail(new Error('Video recording failed'));
+      } finally {
+        release();
+      }
+    };
+    const capture: Capture = { recorder, started, stop, finishTimer: null };
+    const startTimer = setTimeout(() => stop(new Error('Video recording start timed out')), START_TIMEOUT_MS);
+    recorder.onstart = () => {
+      if (released) return;
+      clearTimeout(startTimer);
+      running = true;
+      resolveStart();
+    };
+    recorder.ondataavailable = (event) => {
+      if (!failed && event.data.size > 0) chunks.push(event.data);
+    };
+    recorder.onerror = () => fail(new Error('Video recording failed'));
+    recorder.onstop = () => {
+      if (!running) fail(new Error('Video recording stopped before it started'));
+      release();
+      if (!failed) {
+        try {
+          downloadRecording(chunks, recorder.mimeType || mimeType || 'video/webm');
+        } catch {
+          this.onRecordingError?.();
+        } finally {
+          chunks.length = 0;
+        }
+      }
+    };
+    return capture;
   }
 
-  public stop() {
-    const active = this.active;
-    if (!active) return;
-    try {
-      if (active.recorder.state !== 'inactive') active.recorder.stop();
-    } finally {
-      active.release();
-    }
+  public finishRound(): void {
+    const capture = this.active;
+    if (!capture || !this.isRecording || capture.finishTimer !== null) return;
+    capture.finishTimer = setTimeout(() => capture.stop(), RESULT_DURATION_MS);
+  }
+
+  public stopFinishingRound(): void {
+    if (this.active?.finishTimer != null) this.stop();
+  }
+
+  public stop(): void {
+    this.active?.stop();
   }
 }

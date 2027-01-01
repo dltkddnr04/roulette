@@ -302,3 +302,44 @@ test('late guests follow the running race and enter the next round', async ({ pa
   await expect(host.locator('#in_names')).toHaveValue(/Local A[,\n]Local B/);
   expect(await host.evaluate(() => localStorage.getItem('mbr_names'))).toBe('Local A,Local B');
 });
+
+test('a silent recorder cannot block a Fair race or leak the stream', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.__stoppedTracks = 0;
+    HTMLCanvasElement.prototype.captureStream = () => ({
+      getTracks: () => [{ stop: () => window.__stoppedTracks++ }],
+    });
+    window.MediaRecorder = class {
+      state = 'inactive';
+      start() {
+        this.state = 'recording';
+      }
+      stop() {
+        this.state = 'inactive';
+      }
+    };
+  });
+  await page.goto('/');
+  await openSettings(page);
+  await setNames(page, 'One,Two,Three');
+  await page.locator('#chkAutoRecording').check();
+  await page.locator('#settings-tabs-tab-fairness').click();
+  await page.locator('#chkFairness').click();
+  await expect(page.locator('#chkFairness')).toBeChecked();
+  await trackResults(page);
+  await page.evaluate(() => {
+    window.roulette.addEventListener('message', ({ detail }) => {
+      if (detail === 'Video recording failed') window.__recordingFailed = true;
+    });
+    window.roulette.setSpeed(8);
+  });
+  await page.locator('#btnStart').click();
+  await page.waitForFunction(() => window.__recordingFailed && window.winningNames.length === 1, undefined, {
+    timeout: 45000,
+  });
+  const result = await page.evaluate(async () => {
+    const state = await window.roulette.getFairnessState();
+    return { tracks: window.__stoppedTracks, results: state.recentDraws.map((draw) => draw.status) };
+  });
+  expect(result).toEqual({ tracks: 1, results: ['confirmed'] });
+});

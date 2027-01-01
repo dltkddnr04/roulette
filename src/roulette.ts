@@ -138,7 +138,6 @@ export class Roulette extends EventTarget {
 
   private _autoRecording: boolean = false;
   private _recorder!: VideoRecorder;
-  private _recordingStopTimer: ReturnType<typeof setTimeout> | null = null;
   private _sponsorManager = new SponsorManager();
 
   protected fastForwarder!: FastForwader;
@@ -393,15 +392,7 @@ export class Roulette extends EventTarget {
     return this._roundSession.getTargetIndex();
   }
 
-  private _clearRecordingStopTimer() {
-    if (this._recordingStopTimer === null) return;
-
-    clearTimeout(this._recordingStopTimer);
-    this._recordingStopTimer = null;
-  }
-
   private _invalidateRecording() {
-    this._clearRecordingStopTimer();
     this._recorder?.stop();
   }
 
@@ -501,13 +492,7 @@ export class Roulette extends EventTarget {
     this._recordFinish(finish.result.map((marble) => marble.id));
     if (finish.earlyWinning) this._presentationEffects.shot(this._renderer.width, this._renderer.height);
 
-    if (this._recorder.isRecording) {
-      this._clearRecordingStopTimer();
-      this._recordingStopTimer = setTimeout(() => {
-        this._recordingStopTimer = null;
-        this._recorder.stop();
-      }, 1000);
-    }
+    this._recorder.finishRound();
     this.dispatchEvent(new CustomEvent('goal', { detail: goalDetail }));
   }
 
@@ -908,7 +893,7 @@ export class Roulette extends EventTarget {
   private _activateOrDeferRound(generation: number, deferActivation: boolean): void {
     if (this._disposed) return;
     try {
-      if (this._recordingStopTimer !== null) this._invalidateRecording();
+      this._recorder?.stopFinishingRound();
       this._camera.startFollowingMarbles();
       const activate = () => this._activateRound(generation);
       if (deferActivation) {

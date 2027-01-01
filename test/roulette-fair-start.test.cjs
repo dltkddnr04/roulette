@@ -65,7 +65,6 @@ async function fixture(t) {
     _roundHistory: new RoundHistory(coordinator),
     _pendingReplayRuleset: null,
     _sharedPreparedRound: null,
-    _recordingStopTimer: null,
     _allowPersistedFairnessReservationSeed: false,
     _standby: { token: 0, matchesReady: () => false, waitFor: () => null, adopt: () => null, invalidate() {} },
     _presentationEffects: { clear() {} },
