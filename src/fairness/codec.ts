@@ -422,7 +422,9 @@ function verifyWinnerSnapshots(prepared: FairnessDrawPreparedEvent, confirmation
   }
 }
 
-function validateFairnessEventSequence(events: readonly FairnessEvent[]): void {
+/** Check cross-event references after each row has been decoded, even if
+ * the rows arrived in separate pages of the same database snapshot. */
+export function validateFairnessEventSequence(events: readonly FairnessEvent[]): void {
   const eventIds = new Set<string>();
   const epochs = new Set<string>();
   const participants = new Set<string>();

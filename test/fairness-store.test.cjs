@@ -342,3 +342,75 @@ test('stores without revision stamps still detect a replaced event with the same
   await store.replace([epoch('one'), { ...participant('A'), displayName: 'Changed' }]);
   assert.equal((await coordinator.getState()).participants[0].displayName, 'Changed');
 });
+
+function watchHistoryReads(t) {
+  const originalRange = globalThis.IDBKeyRange;
+  globalThis.IDBKeyRange = require('fake-indexeddb').IDBKeyRange;
+  const originalRead = IDBObjectStore.prototype.getAll;
+  const results = [];
+  IDBObjectStore.prototype.getAll = function (...args) {
+    const request = originalRead.apply(this, args);
+    if (this.name === 'events') {
+      request.addEventListener('success', () => results.push(request.result.length));
+    }
+    return request;
+  };
+  t.after(() => {
+    IDBObjectStore.prototype.getAll = originalRead;
+    if (originalRange) globalThis.IDBKeyRange = originalRange;
+    else delete globalThis.IDBKeyRange;
+  });
+  return results;
+}
+
+test('bounded history reads preserve order across gaps, old metadata, concurrent appends and replacements', async (t) => {
+  const store = fresh();
+  t.after(() => store.close());
+  const results = watchHistoryReads(t);
+  await store.loadHistoryStamp();
+  const db = await rawDatabase();
+  t.after(() => db.close());
+  const left = Array.from({ length: 640 }, (_, i) => epoch(`A${i}`));
+  const right = left.map((_, i) => epoch(`B${i}`));
+  await writeRaw(db, (table) => {
+    table.put({ sequence: -1, kind: 'history-metadata', revision: 10 });
+    for (let i = 0; i < left.length; i++) {
+      table.put({ sequence: 5 * i + 1, event: left[i] });
+      table.put({ sequence: 5 * i + 2, event: right[i], profileId: 'other' });
+    }
+  });
+  assert.deepEqual(await store.loadHistoryStamp(), { revision: 10, eventCount: 640, tailEventId: 'A639' });
+  const later = epoch('later');
+  const [snapshot] = await Promise.all([store.loadHistorySnapshot(), store.append(later)]);
+  assert.ok([640, 641].includes(snapshot.events.length));
+  assert.deepEqual(snapshot.events, snapshot.events.length === 640 ? left : [...left, later]);
+  assert.deepEqual(snapshot.historyStamp, {
+    revision: snapshot.events.length === 640 ? 10 : 11,
+    eventCount: snapshot.events.length,
+    tailEventId: snapshot.events.at(-1).eventId,
+  });
+  assert.deepEqual(await store.load('other'), right);
+  await store.replace([epoch('new')]);
+  assert.deepEqual(await store.load(), [epoch('new')]);
+  assert.deepEqual(await store.load('other'), right);
+  await store.clear('other');
+  assert.deepEqual(await store.load('other'), []);
+  assert.deepEqual(await store.load(), [epoch('new')]);
+  assert.ok(results.length > 10);
+  assert.ok(Math.max(...results) <= 256, `unbounded batch: ${Math.max(...results)}`);
+});
+
+test('history validation spans page boundaries and is scoped to the requested profile', async (t) => {
+  const store = fresh();
+  t.after(() => store.close());
+  const results = watchHistoryReads(t);
+  const valid = Array.from({ length: 512 }, (_, i) => epoch(`E${i}`));
+  await store.appendMany(valid);
+  await store.appendMany([...valid, valid[0]], 'repeated');
+  assert.deepEqual(await store.load(), valid);
+  await assert.rejects(store.load('repeated'), /eventId must be unique/);
+  await store.replace([epoch('repaired')], 'repeated');
+  assert.deepEqual(await store.load('repeated'), [epoch('repaired')]);
+  assert.deepEqual(await store.load(), valid);
+  assert.ok(Math.max(...results) <= 256);
+});

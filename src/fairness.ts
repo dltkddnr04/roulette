@@ -1,7 +1,7 @@
 // Public Fair API. The domain, event codec and projection remain independent
 // of browser storage, worker availability and the simulation coordinator.
 
-export * from './fairness/codec';
+export { createFairnessExport, validateFairnessEvent, validateFairnessExport } from './fairness/codec';
 export * from './fairness/model';
 export * from './fairness/policy';
 export {

@@ -73,6 +73,37 @@ export function validHistorySummary(value: unknown): value is FairnessHistorySum
   );
 }
 
+// Keep the v3 schema readable by installed clients. Each page, including
+// metadata, belongs to the same transaction. The primary key is monotone
+// but may have gaps left by another profile or an older replacement.
+const HISTORY_PAGE_SIZE = 128;
+
+export function scanHistory<T>(
+  scope: TransactionScope<T>,
+  store: IDBObjectStore,
+  profileId: string,
+  onEvent: (row: StoredFairnessEvent) => void,
+  complete: (metadata?: StoredHistoryMetadata) => void
+): void {
+  let metadata: StoredHistoryMetadata | undefined;
+  const paged = typeof IDBKeyRange !== 'undefined' && store.keyPath === 'sequence';
+  const read = (range?: IDBKeyRange): void => {
+    const request = paged ? store.getAll(range, HISTORY_PAGE_SIZE) : store.getAll();
+    scope.onSuccess(request, (records) => {
+      for (const row of records) {
+        if (isHistoryMetadata(row)) metadata = row;
+        else if (profileMatches(row, profileId)) onEvent(row);
+      }
+      if (paged && records.length === HISTORY_PAGE_SIZE) {
+        read(IDBKeyRange.lowerBound(records[records.length - 1].sequence, true));
+      } else {
+        complete(metadata);
+      }
+    });
+  };
+  read();
+}
+
 /** Read or reconstruct a summary while holding the event store transaction. */
 export function withHistoryMetadata<T>(
   scope: TransactionScope<T>,
@@ -94,18 +125,21 @@ export function withHistoryMetadata<T>(
     }
     // Legacy databases and older tabs have no summary. Rebuild in this same
     // transaction so a concurrent writer cannot race the scan.
-    const records = store.getAll();
-    scope.onSuccess(records, (result) => {
-      let eventCount = 0;
-      let tailEventId: string | null = null;
-      for (const record of result as StoredFairnessEvent[]) {
-        if (isHistoryMetadata(record) || !profileMatches(record, profileId)) continue;
+    let eventCount = 0;
+    let tailEventId: string | null = null;
+    scanHistory(
+      scope,
+      store,
+      profileId,
+      (record) => {
         eventCount++;
         tailEventId = record?.event?.eventId ?? null;
+      },
+      () => {
+        const rebuilt = { eventCount, tailEventId };
+        callback({ ...metadata, summaries: { ...metadata.summaries, [profileId]: rebuilt } }, rebuilt, true);
       }
-      const rebuilt = { eventCount, tailEventId };
-      callback({ ...metadata, summaries: { ...metadata.summaries, [profileId]: rebuilt } }, rebuilt, true);
-    });
+    );
   });
 }
 

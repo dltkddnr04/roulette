@@ -1,12 +1,11 @@
 import {
-  FAIRNESS_DATA_VERSION,
   type FairnessDrawCancelledEvent,
   type FairnessDrawPreparedEvent,
   type FairnessEvent,
   type FairnessProfile,
   validateFairnessEvent,
-  validateFairnessExport,
 } from './fairness';
+import { validateFairnessEventSequence } from './fairness/codec';
 import {
   DATABASE_NAME,
   DATABASE_VERSION,
@@ -20,6 +19,7 @@ import {
   isHistoryMetadata,
   ownValue,
   type StoredFairnessEvent,
+  scanHistory,
   validHistorySummary,
   withHistoryMetadata as withNextHistoryRead,
   withNextHistoryRevision,
@@ -137,22 +137,21 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
 
   async loadHistorySnapshot(profileId = DEFAULT_FAIRNESS_PROFILE_ID) {
     const scopedProfileId = profileIdOrDefault(profileId);
-    const records = await this.request<unknown[]>('readonly', (store) => store.getAll());
-    const scoped: FairnessEvent[] = [];
-    let revision = 0;
-    for (const record of records) {
-      if (isHistoryMetadata(record)) {
-        revision = historyRevision(record, scopedProfileId);
-        continue;
-      }
-      if (!profileMatches(record, scopedProfileId)) continue;
-      if (!record || typeof record !== 'object' || !('event' in record) || !record.event)
-        throw new Error('Fairness storage is corrupt');
-      scoped.push(record.event as FairnessEvent);
-    }
-    const events = [
-      ...validateFairnessExport({ version: FAIRNESS_DATA_VERSION, mode: 'simple', events: scoped }).events,
-    ];
+    const database = await this.open();
+    const events: FairnessEvent[] = [];
+    const revision = await runTransaction<number>(database, EVENT_STORE_NAME, 'readonly', (scope) => {
+      scanHistory(
+        scope,
+        scope.store(EVENT_STORE_NAME),
+        scopedProfileId,
+        (row) => {
+          if (!row?.event) throw new Error('Fairness storage is corrupt');
+          events.push(validateFairnessEvent(row.event));
+        },
+        (metadata) => scope.result(historyRevision(metadata, scopedProfileId))
+      );
+    });
+    validateFairnessEventSequence(events);
     return {
       events,
       historyStamp: { revision, eventCount: events.length, tailEventId: events[events.length - 1]?.eventId ?? null },
@@ -398,46 +397,36 @@ export class IndexedDbFairnessStore implements FairnessEventStore {
     await runTransaction<void>(database, [EVENT_STORE_NAME, RESERVATION_STORE_NAME], 'readwrite', (scope) => {
       const eventStore = scope.store(EVENT_STORE_NAME);
       const reservationStore = scope.store(RESERVATION_STORE_NAME);
-      let eventRecords: StoredFairnessEvent[] | undefined;
-      let reservationRecords: unknown[] | undefined;
-      const commit = (): void => {
-        if (!eventRecords || !reservationRecords) return;
-        for (const record of eventRecords) {
-          if (
-            !isHistoryMetadata(record) &&
-            record &&
-            typeof record === 'object' &&
-            profileMatches(record, scopedProfileId) &&
-            record.sequence !== undefined
-          )
-            eventStore.delete(record.sequence);
-        }
-        for (const record of reservationRecords) {
-          if (profileMatches(record, scopedProfileId) && record && typeof record === 'object') {
-            const id = (record as { reservationId?: unknown }).reservationId;
-            if (typeof id === 'string') reservationStore.delete(id);
-          }
-        }
-        withNextHistoryRevision(
-          scope,
-          eventStore,
-          scopedProfileId,
-          { type: 'replace', events: checked },
-          (_revision, metadata) => {
-            eventStore.put(metadata);
-            for (const event of checked)
-              eventStore.add({ event, profileId: scopedProfileId } satisfies StoredFairnessEvent);
-          }
-        );
-      };
-      scope.onSuccess(eventStore.getAll(), (records) => {
-        eventRecords = records;
-        commit();
-      });
+      // Both scans and every conditional delete are covered by this write
+      // transaction. Issue replacement inserts only after the last old page.
       scope.onSuccess(reservationStore.getAll(), (records) => {
-        reservationRecords = records;
-        commit();
+        for (const record of records) {
+          if (profileMatches(record, scopedProfileId) && typeof record?.reservationId === 'string') {
+            reservationStore.delete(record.reservationId);
+          }
+        }
       });
+      scanHistory(
+        scope,
+        eventStore,
+        scopedProfileId,
+        (row) => {
+          if (row?.sequence !== undefined) eventStore.delete(row.sequence);
+        },
+        () => {
+          withNextHistoryRevision(
+            scope,
+            eventStore,
+            scopedProfileId,
+            { type: 'replace', events: checked },
+            (_revision, metadata) => {
+              eventStore.put(metadata);
+              for (const event of checked)
+                eventStore.add({ event, profileId: scopedProfileId } satisfies StoredFairnessEvent);
+            }
+          );
+        }
+      );
     });
   }
 
