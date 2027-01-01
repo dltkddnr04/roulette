@@ -11,7 +11,6 @@ import {
   type FairnessProfile,
   type FairnessState,
   type FairnessStateReadOptions,
-  projectFairnessEvents,
   searchBudget,
   validateFairnessExport,
 } from './fairness';
@@ -45,7 +44,7 @@ import {
 import { createBaseEvent } from './fairness/events';
 import { FairnessJournal, loadHistorySnapshot } from './fairness/journal';
 import { acquireFairnessDrawLock, type FairnessDrawOwnership, supportsFairnessDrawLock } from './fairness/ownership';
-import { hasProfileName, isFairnessMode, normalizeProfileName, uniqueImportedProfileName } from './fairness/profiles';
+import { isFairnessMode, ProfileDirectory } from './fairness/profiles';
 import { recoverInterruptedDraws } from './fairness/recovery';
 import {
   type DurableFairnessReservation,
@@ -63,11 +62,9 @@ import {
   sameStrings,
 } from './fairness/roster';
 import { SearchCache, type SearchCandidate } from './fairness/searchCache';
-import { clone, profileOrder } from './fairness/storage/records';
+import { clone } from './fairness/storage/records';
 import { FairnessNotifications, SerialOperations } from './fairness/synchronization';
 import {
-  DEFAULT_FAIRNESS_PROFILE_ID,
-  DEFAULT_FAIRNESS_PROFILE_NAME,
   type FairnessEventStore,
   type FairnessReservationRecord,
   type FairnessReservationTerminalEvent,
@@ -75,7 +72,7 @@ import {
 } from './fairnessStore';
 import { getSimulationParticipantSetup, MAX_MARBLES } from './utils/participants';
 import type { Seed } from './utils/random';
-import { readLocalStorage, readSessionStorage, writeLocalStorage, writeSessionStorage } from './utils/storage';
+import { readLocalStorage, writeLocalStorage } from './utils/storage';
 
 // Stable API for Roulette, the UI and external simulation callers.
 export type {
@@ -96,9 +93,6 @@ export { parseFairnessEntryName } from './fairness/roster';
 
 const FAIRNESS_ENABLED_STORAGE_KEY = 'mbr_fairness_enabled';
 const FAIRNESS_MODE_STORAGE_KEY = 'mbr_fairness_mode';
-// Profile data is shared through IndexedDB, but selection is document-local so
-// changing profiles in one tab cannot retarget another tab's active draw.
-const FAIRNESS_ACTIVE_PROFILE_STORAGE_KEY = 'mbr_fairness_active_profile';
 const FAIRNESS_PRECOMPUTE_DEBOUNCE_MS = 150;
 
 export { runHeadlessRace } from './fairness/executor';
@@ -132,8 +126,7 @@ export class FairnessCoordinator {
   private available = false;
   private enabled: boolean;
   private mode: FairnessMode;
-  private profiles: FairnessProfile[] = [];
-  private activeProfileId: string;
+  private readonly directory: ProfileDirectory;
   private error: string | null = null;
   private operationToken = 0;
   private readonly reservations: ReservationCatalog;
@@ -148,7 +141,7 @@ export class FairnessCoordinator {
     this.enabled = readLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY) === 'true';
     const savedMode = readLocalStorage(FAIRNESS_MODE_STORAGE_KEY);
     this.mode = isFairnessMode(savedMode) ? savedMode : 'simple';
-    this.activeProfileId = readSessionStorage(FAIRNESS_ACTIVE_PROFILE_STORAGE_KEY) ?? DEFAULT_FAIRNESS_PROFILE_ID;
+    this.directory = new ProfileDirectory(this.store, this.now, this.createId);
 
     this.ownsStore = options.store === undefined;
     this.reservations = new ReservationCatalog(
@@ -201,7 +194,7 @@ export class FairnessCoordinator {
     if (!this.loaded || this.shutdown) return;
     const previousForeignActiveDraw = this.foreignActiveDraw;
     const durableChanged = await this.refreshDurableState();
-    const profilesChanged = await this.refreshProfiles();
+    const profilesChanged = await this.directory.refresh();
     const foreignActiveDrawChanged = previousForeignActiveDraw !== this.foreignActiveDraw;
     if (!durableChanged && !profilesChanged && !foreignActiveDrawChanged) return;
 
@@ -241,7 +234,7 @@ export class FairnessCoordinator {
   }
 
   getActiveProfileId(): string {
-    return this.activeProfileId;
+    return this.directory.activeId;
   }
 
   /**
@@ -458,12 +451,12 @@ export class FairnessCoordinator {
    */
   private async refreshDurableHistoryIfStale(): Promise<boolean> {
     if (!this.loaded || this.reservations.ownsDraw) return false;
-    const profileId = this.activeProfileId;
+    const profileId = this.directory.activeId;
     const version = this.history.version;
     const snapshot = await this.history.changes(this.store, profileId);
-    if (!snapshot || profileId !== this.activeProfileId || version !== this.history.version) return false;
+    if (!snapshot || profileId !== this.directory.activeId || version !== this.history.version) return false;
     const reservations = await this.reservations.read(profileId);
-    if (profileId !== this.activeProfileId || version !== this.history.version || this.reservations.ownsDraw)
+    if (profileId !== this.directory.activeId || version !== this.history.version || this.reservations.ownsDraw)
       return false;
     this.history.install(snapshot);
     this.bindings.reset();
@@ -486,12 +479,12 @@ export class FairnessCoordinator {
    * both versions so a late read cannot resurrect an invalidated reservation. */
   private async refreshDurableReservations(): Promise<boolean> {
     if (!this.loaded || this.reservations.ownsDraw || !this.store.loadReservations) return false;
-    const profile = this.activeProfileId;
+    const profile = this.directory.activeId;
     const version = this.history.version;
     const revision = this.reservations.revision;
     const snapshot = await this.reservations.read(profile);
     if (
-      profile !== this.activeProfileId ||
+      profile !== this.directory.activeId ||
       version !== this.history.version ||
       revision !== this.reservations.revision ||
       this.reservations.ownsDraw
@@ -666,95 +659,27 @@ export class FairnessCoordinator {
   }
 
   async createProfile(name: string): Promise<FairnessProfile> {
-    const normalizedName = normalizeProfileName(name);
     await this.ensureLoaded();
-    const profile: FairnessProfile = {
-      id: this.createId('profile'),
-      name: normalizedName,
-      createdAt: this.now(),
-      updatedAt: this.now(),
-    };
-    await this.withDurableStateMutation('profile-create', async () => {
-      const saveProfile = this.store.saveProfile;
-      if (!saveProfile) throw new Error('Fairness profiles are unavailable');
-      await this.refreshProfiles();
-      if (hasProfileName(this.profiles, normalizedName)) {
-        throw new Error('Fairness profile name is already in use');
-      }
-      await saveProfile.call(this.store, profile);
-      this.profiles = [...this.profiles, profile].sort(profileOrder);
+    return this.withDurableStateMutation('profile-create', async () => {
+      const profile = await this.directory.create(name);
       this.markDurableStateChanged();
+      return profile;
     });
-    return profile;
   }
 
   async renameProfile(profileId: string, name: string): Promise<void> {
-    const normalizedName = normalizeProfileName(name);
     await this.ensureLoaded();
-    const current = this.profiles.find((profile) => profile.id === profileId);
-    if (!current) throw new Error('Fairness profile was not found');
-    await this.withDurableStateMutation('profile-rename', async () => {
-      const saveProfile = this.store.saveProfile;
-      if (!saveProfile) throw new Error('Fairness profiles are unavailable');
-      await this.refreshProfiles();
-      const latest = this.profiles.find((profile) => profile.id === profileId);
-      if (!latest) throw new Error('Fairness profile was not found');
-      if (latest.name === normalizedName) return;
-      if (hasProfileName(this.profiles, normalizedName, profileId)) {
-        throw new Error('Fairness profile name is already in use');
-      }
-      const updated = { ...latest, name: normalizedName, updatedAt: this.now() };
-      await saveProfile.call(this.store, updated);
-      this.profiles = this.profiles.map((profile) => (profile.id === profileId ? updated : profile));
-      this.markDurableStateChanged();
+    return this.withDurableStateMutation('profile-rename', async () => {
+      if (await this.directory.rename(profileId, name)) this.markDurableStateChanged();
     });
   }
 
-  private async saveNewProfile(profile: FairnessProfile, events: readonly FairnessEvent[]): Promise<void> {
-    if (this.store.createProfileWithEvents) {
-      await this.store.createProfileWithEvents(profile, events);
-    } else {
-      if (!this.store.saveProfile) throw new Error('Fairness profiles are unavailable');
-      await this.store.saveProfile(profile);
-      await this.store.replace(events, profile.id);
-    }
-    this.profiles = [...this.profiles, profile].sort(profileOrder);
-    this.markDurableStateChanged();
-  }
-
   async duplicateProfile(sourceProfileId: string, name: string): Promise<FairnessProfile> {
-    const normalizedName = normalizeProfileName(name);
     await this.ensureLoaded();
     return this.withDurableStateMutation('profile-duplicate', async () => {
-      await this.refreshProfiles();
-      if (!this.profiles.some((candidate) => candidate.id === sourceProfileId)) {
-        throw new Error('Fairness profile was not found');
-      }
-      if (hasProfileName(this.profiles, normalizedName)) {
-        throw new Error('Fairness profile name is already in use');
-      }
-      const sourceEvents = await this.store.load(sourceProfileId);
-      const sourceProjection = projectFairnessEvents(sourceEvents);
-      const duplicate = {
-        id: this.createId('profile'),
-        name: normalizedName,
-        createdAt: this.now(),
-        updatedAt: this.now(),
-      };
-      const epochId = this.createId('epoch');
-      const events: FairnessEvent[] = [{ ...createBaseEvent('epochStarted', this.now, this.createId), epochId }];
-      for (const participant of sourceProjection.participants) {
-        const participantId = this.createId('participant');
-        events.push({
-          ...createBaseEvent('participantDiscovered', this.now, this.createId),
-          participantId,
-          displayName: participant.displayName,
-          active: participant.active,
-          excluded: participant.excluded,
-        });
-      }
-      await this.saveNewProfile(duplicate, events);
-      return duplicate;
+      const profile = await this.directory.duplicate(sourceProfileId, name);
+      this.markDurableStateChanged();
+      return profile;
     });
   }
 
@@ -766,17 +691,13 @@ export class FairnessCoordinator {
 
   private async selectProfileNow(profileId: string): Promise<void> {
     await this.ensureLoaded();
-    await this.refreshProfiles();
-    if (profileId === this.activeProfileId) return;
-    if (!this.profiles.some((profile) => profile.id === profileId)) {
-      throw new Error('Fairness profile was not found');
-    }
+    await this.directory.refresh();
+    if (profileId === this.directory.activeId) return;
     await this.mutations.idle;
     if (this.reservations.ownsDraw) throw new FairnessStateBusyError();
+    this.directory.select(profileId);
     this.operationToken += 1;
     this.invalidateSearchState(false);
-    this.activeProfileId = profileId;
-    writeSessionStorage(FAIRNESS_ACTIVE_PROFILE_STORAGE_KEY, profileId);
     this.history.reset();
     this.bindings.reset();
     this.participantInputsDirty = true;
@@ -793,7 +714,7 @@ export class FairnessCoordinator {
       await this.durable.idle;
       await this.mutations.idle;
       await this.refreshDurableState();
-      await this.refreshProfiles();
+      await this.directory.refresh();
     } catch (error) {
       this.markUnavailable(error);
     }
@@ -802,8 +723,8 @@ export class FairnessCoordinator {
       available: this.available,
       enabled: this.enabled && this.available,
       mode: this.mode,
-      activeProfileId: this.activeProfileId,
-      profiles: this.profiles,
+      activeProfileId: this.directory.activeId,
+      profiles: this.directory.profiles,
       error: this.error,
     });
   }
@@ -918,8 +839,8 @@ export class FairnessCoordinator {
     await this.durable.idle;
     await this.mutations.idle;
     await this.refreshDurableState();
-    await this.refreshProfiles();
-    const profile = this.profiles.find((candidate) => candidate.id === this.activeProfileId);
+    await this.directory.refresh();
+    const profile = this.directory.active;
     return createFairnessExport(
       this.history.events,
       this.mode,
@@ -933,18 +854,9 @@ export class FairnessCoordinator {
     await this.ensureLoaded();
     if (!this.available) throw new Error(this.error ?? DEFAULT_RECENT_ERROR);
 
-    const importedName = normalizeProfileName(
-      data.profile?.name ?? `Imported ${new Date(this.now()).toLocaleDateString()}`
-    );
     const profile = await this.withDurableStateMutation('fairness-import', async () => {
-      await this.refreshProfiles();
-      const importedProfile = {
-        id: this.createId('profile'),
-        name: uniqueImportedProfileName(this.profiles, importedName),
-        createdAt: this.now(),
-        updatedAt: this.now(),
-      };
-      await this.saveNewProfile(importedProfile, data.events);
+      const importedProfile = await this.directory.importData(data);
+      this.markDurableStateChanged();
       this.mode = data.mode;
       writeLocalStorage(FAIRNESS_MODE_STORAGE_KEY, this.mode);
       return importedProfile;
@@ -959,7 +871,7 @@ export class FairnessCoordinator {
     await this.withDurableStateMutation('fairness-clear', async () => {
       await this.mutations.run(async () => {
         try {
-          await this.store.clear(this.activeProfileId);
+          await this.store.clear(this.directory.activeId);
         } catch (error) {
           this.markUnavailable(error);
           throw error;
@@ -1186,7 +1098,7 @@ export class FairnessCoordinator {
   private async recoverClaimedReservationsWhileOwned(
     ownership: FairnessDrawOwnership
   ): Promise<readonly FairnessReservationRecord[]> {
-    const profile = this.activeProfileId;
+    const profile = this.directory.activeId;
     const snapshot = await this.reservations.read(profile);
     this.foreignActiveDraw = snapshot.quarantined;
     if (
@@ -1220,66 +1132,16 @@ export class FairnessCoordinator {
     return [...review.ready.values()];
   }
 
-  private async ensureProfiles(): Promise<void> {
-    const loadProfiles = this.store.loadProfiles;
-    if (!loadProfiles) {
-      this.profiles = [
-        {
-          id: DEFAULT_FAIRNESS_PROFILE_ID,
-          name: DEFAULT_FAIRNESS_PROFILE_NAME,
-          createdAt: 0,
-          updatedAt: 0,
-        },
-      ];
-      this.activeProfileId = DEFAULT_FAIRNESS_PROFILE_ID;
-      return;
-    }
-    let profiles = await loadProfiles.call(this.store);
-    if (profiles.length === 0) {
-      const profile: FairnessProfile = {
-        id: DEFAULT_FAIRNESS_PROFILE_ID,
-        name: DEFAULT_FAIRNESS_PROFILE_NAME,
-        createdAt: this.now(),
-        updatedAt: this.now(),
-      };
-      await this.store.saveProfile?.(profile);
-      profiles = [profile];
-    }
-    this.profiles = profiles.map((profile) => ({ ...profile }));
-    if (!this.profiles.some((profile) => profile.id === this.activeProfileId)) {
-      this.activeProfileId = this.profiles[0].id;
-      writeSessionStorage(FAIRNESS_ACTIVE_PROFILE_STORAGE_KEY, this.activeProfileId);
-    }
-  }
-
-  private async refreshProfiles(): Promise<boolean> {
-    if (!this.store.loadProfiles) return false;
-    const next = (await this.store.loadProfiles()).map((profile) => ({ ...profile }));
-    const changed =
-      next.length !== this.profiles.length ||
-      next.some((profile, index) => {
-        const current = this.profiles[index];
-        return (
-          !current ||
-          current.id !== profile.id ||
-          current.name !== profile.name ||
-          current.updatedAt !== profile.updatedAt
-        );
-      });
-    if (changed) this.profiles = next;
-    return changed;
-  }
-
   private async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
     if (this.loadingPromise) return this.loadingPromise;
 
     this.loadingPromise = (async () => {
       try {
-        await this.ensureProfiles();
+        await this.directory.initialize();
         const [snapshot, records] = await Promise.all([
-          loadHistorySnapshot(this.store, this.activeProfileId),
-          this.reservations.read(this.activeProfileId),
+          loadHistorySnapshot(this.store, this.directory.activeId),
+          this.reservations.read(this.directory.activeId),
         ]);
         this.history.install(snapshot);
         this.bindings.reset();
@@ -1308,7 +1170,7 @@ export class FairnessCoordinator {
     }
     try {
       // A peer may have finalized its claim since the initial snapshot.
-      const newer = await this.history.changes(this.store, this.activeProfileId);
+      const newer = await this.history.changes(this.store, this.directory.activeId);
       if (newer) this.history.install(newer);
       await this.recoverClaimedReservationsWhileOwned(ownership);
     } finally {
@@ -1401,7 +1263,7 @@ export class FairnessCoordinator {
       request,
       syncedInputs,
       this.history.projection,
-      this.activeProfileId,
+      this.directory.activeId,
       this.search.executor.stepLimit,
       generation
     );
@@ -1683,7 +1545,7 @@ export class FairnessCoordinator {
     if (!context.mustSearch) this.reservations.discardOtherSeeds(context, result.seed);
 
     const reservation: DurableFairnessReservation = {
-      profileId: this.activeProfileId,
+      profileId: this.directory.activeId,
       reservationId: this.createId('reservation'),
       drawId: this.createId('draw'),
       key: context.key,
@@ -1860,7 +1722,7 @@ export class FairnessCoordinator {
     let finalized = false;
     try {
       if (!claimed.persisted) {
-        await this.store.append(claimed.event, this.activeProfileId);
+        await this.store.append(claimed.event, this.directory.activeId);
         claimed.persisted = true;
       }
       await this.appendEventDirect(terminalEvent);
@@ -1980,7 +1842,7 @@ export class FairnessCoordinator {
     if (events.length === 0) return;
     if (!this.available) throw new Error(this.error ?? DEFAULT_RECENT_ERROR);
     try {
-      await this.history.append(this.store, this.activeProfileId, events);
+      await this.history.append(this.store, this.directory.activeId, events);
       this.markDurableStateChanged();
     } catch (error) {
       this.markUnavailable(error);
