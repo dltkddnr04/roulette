@@ -8,7 +8,8 @@ const { loadTypeScriptModule: load } = require(path.resolve('test/load-typescrip
 const { stages } = load('src/data/maps.ts');
 const { evaluateStrictBalanceEntries, projectFairnessEvents } = load('src/fairness.ts');
 const { FairnessCoordinator, mapMarbleIdsToEntries } = load('src/fairnessCoordinator.ts');
-const { InMemoryFairnessStore } = load('src/fairnessStore.ts');
+const { IDBFactory } = require('fake-indexeddb');
+const { InMemoryFairnessStore, IndexedDbFairnessStore } = load('src/fairnessStore.ts');
 
 const size = 1000;
 const names = Array.from({ length: size }, (_, i) => `Participant ${i}`);
@@ -54,10 +55,10 @@ async function measure(run) {
   return Number(samples.sort((a, b) => a - b)[4].toFixed(4));
 }
 
-async function createSession() {
+async function createSession(store = new InMemoryFairnessStore()) {
   let counter = 0;
   const session = new FairnessCoordinator({
-    store: new InMemoryFairnessStore(),
+    store,
     createId: (prefix) => `${prefix}-${++counter}`,
     now: () => counter,
     headlessRunner: async () => {
@@ -93,8 +94,53 @@ async function retained() {
   for (let i = 0; i < 8; ++i) live.push((await prepare()).session);
   global.gc();
   const used = process.memoryUsage().heapUsed - start;
-  for (const session of live) session.dispose?.();
+  await Promise.all(live.map((session) => session.dispose?.()));
   return Math.round(used / live.length);
+}
+
+// Exercise the entire claim boundary, including the second read under
+// ownership. The fake IDB implementation includes structured cloning and
+// transactions. It does not measure a particular browser's disk throughput.
+async function lifecycle(indexed) {
+  const samples = { warmPrecomputeMs: [], readStateMs: [], claimMs: [], confirmMs: [] };
+  const previous = globalThis.indexedDB;
+  try {
+    for (let pass = 0; pass < 11; pass++) {
+      if (indexed) globalThis.indexedDB = new IDBFactory();
+      const store = indexed ? new IndexedDbFairnessStore() : new InMemoryFairnessStore();
+      const { session, request } = await createSession(store);
+      const sample = async (key, task) => {
+        const start = performance.now();
+        const result = await task();
+        if (pass >= 2) samples[key].push(performance.now() - start);
+        return result;
+      };
+      try {
+        const original = await session.precompute(request);
+        const warmed = await sample('warmPrecomputeMs', () => session.precompute(request));
+        assert.ok(original.reservationId);
+        assert.equal(warmed.reservationId, original.reservationId);
+        const state = await sample('readStateMs', () => session.getState({ deferDrawDetails: true }));
+        assert.equal(state.participants.length, size);
+        const draw = await sample('claimMs', () =>
+          session.prepareDraw(request, session.beginStart(), { includeEvent: false })
+        );
+        assert.equal(draw.reservationId, original.reservationId);
+        const result = await sample('confirmMs', () => session.confirmDraw(draw.drawId, [0], draw.operationToken));
+        assert.equal(result.confirmed, true);
+        assert.equal((await store.loadReservations()).length, 0);
+      } finally {
+        await session.dispose?.();
+        store.close?.();
+      }
+    }
+  } finally {
+    if (previous === undefined) delete globalThis.indexedDB;
+    else globalThis.indexedDB = previous;
+  }
+  return Object.fromEntries(
+    Object.entries(samples).map(([key, values]) => [key, Number(values.sort((a, b) => a - b)[4].toFixed(4))])
+  );
 }
 
 async function benchmark() {
@@ -108,10 +154,12 @@ async function benchmark() {
     project10001EventsMs: await measure(() => batch(15, () => projectFairnessEvents(history).participants.length)),
     firstPrecomputeMs: await measure(async () => {
       const { session, elapsed } = await prepare();
-      session.dispose?.();
+      await session.dispose?.();
       return elapsed;
     }),
     retainedBytesPerPreparedSession: await retained(),
+    memory: await lifecycle(false),
+    fakeIndexedDB: await lifecycle(true),
   };
   console.log(JSON.stringify(measurements, null, 2));
 }
