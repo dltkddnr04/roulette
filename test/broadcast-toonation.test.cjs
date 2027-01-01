@@ -243,3 +243,25 @@ test('aborting before a late fetch resolves never opens a socket or emits events
   assert.equal(calls, 1);
   assert.deepEqual(states, []);
 });
+
+test('repeated receipt IDs are delivered once while unidentified gifts remain distinct', async (t) => {
+  const socket = new MockSocket();
+  const controller = new AbortController();
+  t.after(() => controller.abort());
+  t.mock.method(globalThis, 'fetch', async (url) =>
+    url === widget ? new Response('{"payload":"session123.foo=="}') : { status: 101, webSocket: socket }
+  );
+  const states = [];
+  const running = connectToonation(connection(controller, states));
+  await waitFor(() => states.includes('ready'));
+  socket.frame(JSON.stringify(example));
+  socket.frame(JSON.stringify(example));
+  const unidentified = JSON.stringify({ ...example, content: { ...example.content, donation_id: undefined } });
+  socket.frame(unidentified);
+  socket.frame(unidentified);
+  assert.equal(states.length, 4);
+  assert.deepEqual(states[1], donation);
+  assert.notEqual(states[2].eventId, states[3].eventId);
+  controller.abort();
+  await running;
+});

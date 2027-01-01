@@ -154,6 +154,9 @@ test('handoff keeps the old socket until welcome and preserves deduplication', a
   assert.equal(old.closed, false);
   await flush();
   const next = h.sockets[1];
+  old.frame('session_reconnect', { session: { reconnect_url: 'wss://eventsub.wss.twitch.tv/ws?session=next' } });
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.sockets.length, 2);
   next.welcome('next');
   assert.equal(old.closed, true);
   next.frame('notification', chatEvent());
@@ -268,4 +271,25 @@ test('a large validation response cannot allocate an unbounded body or open Even
   await flush();
   assert.deepEqual(h.errors, ['network']);
   assert.equal(h.sockets.length, 0);
+});
+
+test('a repeated reconnect frame during an outstanding handoff does not start another upgrade', async (t) => {
+  const gate = Promise.withResolvers();
+  let upgrades = 0;
+  const h = setup(t, { upgrade: () => (++upgrades === 2 ? gate.promise : undefined) });
+  t.after(() => gate.resolve({ status: 101, webSocket: { close() {} } }));
+  await flush();
+  const old = h.sockets[0];
+  old.welcome();
+  await flush();
+  const payload = { session: { reconnect_url: 'wss://eventsub.wss.twitch.tv/ws?session=next' } };
+  old.frame('session_reconnect', payload);
+  old.frame('session_reconnect', payload);
+  assert.deepEqual(h.errors, []);
+  assert.equal(upgrades, 2);
+  const next = { close() {}, accept() {} };
+  // Abort the pending handoff without requiring a socket implementation here.
+  h.controller.abort();
+  gate.resolve({ status: 101, webSocket: next });
+  await flush();
 });

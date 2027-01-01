@@ -35,6 +35,75 @@ function reconnectUrl(value: unknown): string | null {
   }
 }
 
+function chatNotification(event: RecordValue): BroadcastEvent | null {
+  // Shared Chat messages from other channels must not trigger this channel's game.
+  if (event.source_broadcaster_user_id != null && event.source_broadcaster_user_id !== event.broadcaster_user_id)
+    return null;
+  const message = record(event.message);
+  if (
+    !id(event.message_id) ||
+    !id(event.chatter_user_id) ||
+    typeof event.chatter_user_name !== 'string' ||
+    !event.chatter_user_name.trim() ||
+    event.chatter_user_name.length > 64 ||
+    typeof message.text !== 'string' ||
+    message.text.length > 500
+  )
+    return null;
+  return {
+    type: 'chat',
+    eventId: event.message_id,
+    userId: event.chatter_user_id,
+    displayName: event.chatter_user_name,
+    text: message.text,
+  };
+}
+
+function cheerNotification(event: RecordValue, metadata: RecordValue): BroadcastEvent | null {
+  if (
+    event.is_anonymous !== false ||
+    !id(metadata.message_id) ||
+    !id(event.user_id) ||
+    typeof event.user_name !== 'string' ||
+    !event.user_name.trim() ||
+    event.user_name.length > 64 ||
+    typeof event.bits !== 'number' ||
+    !Number.isSafeInteger(event.bits) ||
+    event.bits < 1 ||
+    event.bits > 1_000_000_000
+  )
+    return null;
+  return {
+    type: 'donation',
+    eventId: metadata.message_id,
+    userId: event.user_id,
+    displayName: event.user_name,
+    amount: event.bits,
+  };
+}
+
+function decodeNotification(
+  metadata: RecordValue,
+  payload: RecordValue,
+  broadcaster: string,
+  chat: boolean,
+  donation: boolean
+): BroadcastEvent | null {
+  const subscription = record(payload.subscription);
+  const condition = record(subscription.condition);
+  const event = record(payload.event);
+  if (
+    subscription.version !== '1' ||
+    condition.broadcaster_user_id !== broadcaster ||
+    event.broadcaster_user_id !== broadcaster
+  )
+    return null;
+  if (chat && subscription.type === 'channel.chat.message' && condition.user_id === broadcaster)
+    return chatNotification(event);
+  if (donation && subscription.type === 'channel.cheer') return cheerNotification(event, metadata);
+  return null;
+}
+
 /** Listen to the broadcaster's own Twitch account. The caller owns retry policy. */
 export function connectTwitch(connection: BroadcastConnection): void {
   const { clientId, accessToken, chat, donation, signal } = connection;
@@ -44,7 +113,7 @@ export function connectTwitch(connection: BroadcastConnection): void {
   const lifetime = new AbortController();
   let active: WorkerSocket | null = null;
   let pending: WorkerSocket | null = null;
-  let openingHandoff = false;
+  let handoffUrl: string | null = null;
   const sockets = new Set<WorkerSocket>();
   const listeners = new Map<WorkerSocket, () => void>();
   const timers = new Map<WorkerSocket, ReturnType<typeof setTimeout>>();
@@ -74,6 +143,7 @@ export function connectTwitch(connection: BroadcastConnection): void {
     for (const socket of sockets) close(socket);
     active = null;
     pending = null;
+    handoffUrl = null;
     seen.clear();
   }
 
@@ -166,59 +236,8 @@ export function connectTwitch(connection: BroadcastConnection): void {
   }
 
   function notify(metadata: RecordValue, payload: RecordValue) {
-    const subscription = record(payload.subscription);
-    const condition = record(subscription.condition);
-    const event = record(payload.event);
-    if (
-      subscription.version !== '1' ||
-      condition.broadcaster_user_id !== broadcaster ||
-      event.broadcaster_user_id !== broadcaster
-    )
-      return;
-    let result: BroadcastEvent;
-    if (chat && subscription.type === 'channel.chat.message' && condition.user_id === broadcaster) {
-      // Shared Chat messages from other channels must not trigger this channel's game.
-      if (event.source_broadcaster_user_id != null && event.source_broadcaster_user_id !== broadcaster) return;
-      const message = record(event.message);
-      if (
-        !id(event.message_id) ||
-        !id(event.chatter_user_id) ||
-        typeof event.chatter_user_name !== 'string' ||
-        !event.chatter_user_name.trim() ||
-        event.chatter_user_name.length > 64 ||
-        typeof message.text !== 'string' ||
-        message.text.length > 500
-      )
-        return;
-      result = {
-        type: 'chat',
-        eventId: event.message_id,
-        userId: event.chatter_user_id,
-        displayName: event.chatter_user_name,
-        text: message.text,
-      };
-    } else if (donation && subscription.type === 'channel.cheer') {
-      if (
-        event.is_anonymous !== false ||
-        !id(metadata.message_id) ||
-        !id(event.user_id) ||
-        typeof event.user_name !== 'string' ||
-        !event.user_name.trim() ||
-        event.user_name.length > 64 ||
-        typeof event.bits !== 'number' ||
-        !Number.isSafeInteger(event.bits) ||
-        event.bits < 1 ||
-        event.bits > 1_000_000_000
-      )
-        return;
-      result = {
-        type: 'donation',
-        eventId: metadata.message_id,
-        userId: event.user_id,
-        displayName: event.user_name,
-        amount: event.bits,
-      };
-    } else return;
+    const result = decodeNotification(metadata, payload, broadcaster, chat, donation);
+    if (!result) return;
     const key = `${result.type}:${result.eventId}`;
     if (seen.has(key)) return;
     seen.add(key);
@@ -227,7 +246,7 @@ export function connectTwitch(connection: BroadcastConnection): void {
   }
 
   async function open(url: string, handoff: boolean) {
-    if (handoff) openingHandoff = true;
+    if (handoff) handoffUrl = url;
     let socket: WorkerSocket;
     try {
       socket = await upgradeSocket(url, lifetime.signal);
@@ -242,7 +261,6 @@ export function connectTwitch(connection: BroadcastConnection): void {
     sockets.add(socket);
     if (handoff) {
       pending = socket;
-      openingHandoff = false;
     } else active = socket;
     let welcomed = false;
     let keepaliveSeconds = 10;
@@ -254,8 +272,57 @@ export function connectTwitch(connection: BroadcastConnection): void {
       );
     }
     watchdog(15_000);
+    function welcome(session: RecordValue) {
+      if (
+        welcomed ||
+        !id(session.id) ||
+        typeof session.keepalive_timeout_seconds !== 'number' ||
+        !Number.isFinite(session.keepalive_timeout_seconds) ||
+        session.keepalive_timeout_seconds < 1 ||
+        session.keepalive_timeout_seconds > 600
+      ) {
+        fail('network');
+        return;
+      }
+      welcomed = true;
+      keepaliveSeconds = session.keepalive_timeout_seconds;
+      watchdog((keepaliveSeconds + 5) * 1000);
+      if (handoff) {
+        const old = active;
+        active = socket;
+        pending = null;
+        handoffUrl = null;
+        if (old && old !== socket) close(old);
+      } else void subscribe(session.id);
+    }
+
+    function reconnect(session: RecordValue) {
+      const next = reconnectUrl(session.reconnect_url);
+      if (next && next === handoffUrl && socket === active) return;
+      if (!next || pending || handoffUrl || socket !== active) {
+        fail('network');
+        return;
+      }
+      void open(next, true);
+    }
+
+    function sessionMessage(type: unknown, metadata: RecordValue, payload: RecordValue) {
+      if (!welcomed) {
+        fail('network');
+        return;
+      }
+      watchdog((keepaliveSeconds + 5) * 1000);
+      if (type === 'notification') notify(metadata, payload);
+      else if (type === 'session_reconnect') reconnect(record(payload.session));
+      else if (type === 'revocation') {
+        const status = record(payload.subscription).status;
+        // Explicit revocation ends consent.
+        fail(status === 'user_removed' ? 'ended' : status === 'version_removed' ? 'unavailable' : 'permission');
+      }
+    }
+
     const receive = (message: MessageEvent) => {
-      if (stopped) return;
+      if (stopped || !sockets.has(socket)) return;
       if (typeof message.data !== 'string' || message.data.length > 65_536) {
         fail('network');
         return;
@@ -269,58 +336,15 @@ export function connectTwitch(connection: BroadcastConnection): void {
       }
       const metadata = record(frame.metadata);
       const payload = record(frame.payload);
-      const session = record(payload.session);
-      switch (metadata.message_type) {
-        case 'session_welcome': {
-          if (
-            welcomed ||
-            !id(session.id) ||
-            typeof session.keepalive_timeout_seconds !== 'number' ||
-            !Number.isFinite(session.keepalive_timeout_seconds) ||
-            session.keepalive_timeout_seconds < 1 ||
-            session.keepalive_timeout_seconds > 600
-          ) {
-            fail('network');
-            return;
-          }
-          welcomed = true;
-          keepaliveSeconds = session.keepalive_timeout_seconds;
-          watchdog((keepaliveSeconds + 5) * 1000);
-          if (handoff) {
-            const old = active;
-            active = socket;
-            pending = null;
-            if (old && old !== socket) close(old);
-          } else void subscribe(session.id);
-          break;
-        }
-        case 'session_keepalive':
-        case 'notification':
-        case 'session_reconnect':
-        case 'revocation': {
-          if (!welcomed) {
-            fail('network');
-            return;
-          }
-          // Keep the server's negotiated timeout for subsequent frames.
-          watchdog((keepaliveSeconds + 5) * 1000);
-          if (metadata.message_type === 'notification') notify(metadata, payload);
-          else if (metadata.message_type === 'revocation') {
-            const status = record(payload.subscription).status;
-            // An explicit revocation ends consent. Only ordinary token expiry
-            // can trigger a refresh and reopen the socket.
-            fail(status === 'user_removed' ? 'ended' : status === 'version_removed' ? 'unavailable' : 'permission');
-          } else if (metadata.message_type === 'session_reconnect') {
-            const next = reconnectUrl(session.reconnect_url);
-            if (!next || pending || openingHandoff || socket !== active) {
-              fail('network');
-              return;
-            }
-            void open(next, true);
-          }
-          break;
-        }
-      }
+      const type = metadata.message_type;
+      if (type === 'session_welcome') welcome(record(payload.session));
+      else if (
+        type === 'session_keepalive' ||
+        type === 'notification' ||
+        type === 'session_reconnect' ||
+        type === 'revocation'
+      )
+        sessionMessage(type, metadata, payload);
     };
     try {
       listeners.set(

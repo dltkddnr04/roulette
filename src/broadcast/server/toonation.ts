@@ -69,6 +69,7 @@ export async function connectToonation(options: BroadcastConnection): Promise<vo
   let socket: WorkerSocket | undefined;
   let detach: (() => void) | undefined;
   let stopped = false;
+  const receipts = new Set<string>();
   let lastReply = Date.now();
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
@@ -86,6 +87,7 @@ export async function connectToonation(options: BroadcastConnection): Promise<vo
     if (heartbeat !== undefined) clearInterval(heartbeat);
     detach?.();
     if (socket) closeSocket(socket);
+    receipts.clear();
     try {
       if (reason && !signal.aborted) options.onError(reason);
     } finally {
@@ -144,7 +146,14 @@ export async function connectToonation(options: BroadcastConnection): Promise<vo
             stop('permission');
           } else if (event.data !== '#pong') {
             const alert = parseAlert(event.data);
-            if (alert) options.onEvent(alert);
+            if (!alert) return;
+            // Only provider-issued receipts are stable across redelivery.
+            if (alert.eventId.startsWith('receipt:')) {
+              if (receipts.has(alert.eventId)) return;
+              receipts.add(alert.eventId);
+              if (receipts.size > 2048) receipts.delete(receipts.values().next().value as string);
+            }
+            options.onEvent(alert);
           }
         },
         () => stop('network')

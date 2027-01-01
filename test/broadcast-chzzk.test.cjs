@@ -277,3 +277,17 @@ test('rejects oversized socket frames', async (t) => {
   assert.deepEqual(h.errors, ['network']);
   assert.equal(h.sockets[0].closed, true);
 });
+
+test('an unsolicited pong cannot postpone the negotiated heartbeat', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const h = setup(t);
+  await flush();
+  const socket = h.sockets[0];
+  socket.frame('0{"sid":"engine-id","pingInterval":100,"pingTimeout":100}');
+  t.mock.timers.tick(90);
+  socket.frame('3');
+  t.mock.timers.tick(10);
+  assert.deepEqual(socket.sent, ['2']);
+  t.mock.timers.tick(100);
+  assert.deepEqual(h.errors, ['network']);
+});

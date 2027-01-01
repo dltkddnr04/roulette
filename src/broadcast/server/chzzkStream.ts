@@ -221,54 +221,60 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
     if (result) options.onEvent(result);
   }
 
-  function receive(packet: unknown) {
-    if (typeof packet !== 'string' || packet.length > 65_536 || stopped) {
+  function handshakePacket(packet: string) {
+    if (engineOpen) {
       fail('network');
       return;
     }
-    if (packet.startsWith('0')) {
-      if (engineOpen) {
-        fail('network');
-        return;
-      }
-      const handshake = decode(packet.slice(1));
-      if (
-        !identifier(handshake.sid) ||
-        typeof handshake.pingInterval !== 'number' ||
-        typeof handshake.pingTimeout !== 'number' ||
-        !Number.isFinite(handshake.pingInterval) ||
-        !Number.isFinite(handshake.pingTimeout) ||
-        handshake.pingInterval < 100 ||
-        handshake.pingInterval > 120_000 ||
-        handshake.pingTimeout < 100 ||
-        handshake.pingTimeout > 120_000
-      ) {
-        fail('network');
-        return;
-      }
-      engineOpen = true;
-      pingInterval = handshake.pingInterval;
-      pingTimeout = handshake.pingTimeout;
-      schedulePing();
-    } else if (packet === '3' && engineOpen) {
-      if (pongTimer !== undefined) clearTimeout(pongTimer);
+    const handshake = decode(packet.slice(1));
+    if (
+      !identifier(handshake.sid) ||
+      typeof handshake.pingInterval !== 'number' ||
+      typeof handshake.pingTimeout !== 'number' ||
+      !Number.isFinite(handshake.pingInterval) ||
+      !Number.isFinite(handshake.pingTimeout) ||
+      handshake.pingInterval < 100 ||
+      handshake.pingInterval > 120_000 ||
+      handshake.pingTimeout < 100 ||
+      handshake.pingTimeout > 120_000
+    ) {
+      fail('network');
+      return;
+    }
+    engineOpen = true;
+    pingInterval = handshake.pingInterval;
+    pingTimeout = handshake.pingTimeout;
+    schedulePing();
+  }
+
+  function eventPacket(packet: string) {
+    let args: unknown;
+    try {
+      args = JSON.parse(packet.slice(2));
+    } catch {
+      fail('network');
+      return;
+    }
+    if (!Array.isArray(args) || args.length < 2) return;
+    const data = decode(args[1]);
+    if (args[0] === 'SYSTEM') system(data);
+    else event(args[0], data);
+  }
+
+  function receive(packet: unknown) {
+    if (stopped) return;
+    if (typeof packet !== 'string' || packet.length > 65_536) {
+      fail('network');
+      return;
+    }
+    if (packet.startsWith('0')) return handshakePacket(packet);
+    if (packet === '3' && pongTimer !== undefined) {
+      clearTimeout(pongTimer);
       pongTimer = undefined;
       schedulePing();
     } else if (packet === '40' && engineOpen) connected = true;
     else if (packet === '1' || packet.startsWith('41') || packet.startsWith('44')) fail('network');
-    else if (packet.startsWith('42') && connected) {
-      let args: unknown;
-      try {
-        args = JSON.parse(packet.slice(2));
-      } catch {
-        fail('network');
-        return;
-      }
-      if (!Array.isArray(args) || args.length < 2) return;
-      const data = decode(args[1]);
-      if (args[0] === 'SYSTEM') system(data);
-      else event(args[0], data);
-    }
+    else if (packet.startsWith('42') && connected) eventPacket(packet);
   }
 
   if (signal.aborted) return;
