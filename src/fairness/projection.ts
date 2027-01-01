@@ -24,6 +24,9 @@ type ReplayIndex = {
   participants: Map<string, FairnessProjectedParticipant>;
   epochs: Map<string, FairnessEpochProjection>;
   draws: Map<string, FairnessProjectedDraw>;
+  // Undefined means unknown. Infinity means nobody currently qualifies,
+  // which differs from a participant with a zero balance when the first
+  // returning member carries a positive previous score.
   minimum?: number;
 };
 
@@ -72,14 +75,13 @@ function activeMinimum(
   epoch: FairnessEpochProjection | undefined,
   index?: ReplayIndex
 ): number {
-  if (index?.minimum !== undefined) return index.minimum;
+  if (index?.minimum !== undefined) return index.minimum === Infinity ? 0 : index.minimum;
   let minimum = Infinity;
   for (const participant of projection.participants) {
     if (participant.active && !participant.excluded) minimum = Math.min(minimum, getBalance(epoch, participant.id));
   }
-  const result = minimum === Infinity ? 0 : minimum;
-  if (index) index.minimum = result;
-  return result;
+  if (index) index.minimum = minimum;
+  return minimum === Infinity ? 0 : minimum;
 }
 
 function getDraw(projection: FairnessProjection, id: string, index?: ReplayIndex): FairnessProjectedDraw | undefined {
@@ -224,6 +226,7 @@ function discoverParticipant(
   });
   if (index) index.participants.set(event.participantId, projection.participants[projection.participants.length - 1]);
   if (epoch && event.active) epoch.balances[event.participantId] = initialBalance;
+  if (index && event.active && !event.excluded) index.minimum = initialBalance;
 }
 
 function changeParticipation(
@@ -239,14 +242,17 @@ function changeParticipation(
   if (!nextActive) {
     participant.previousEffectiveBalance = getBalance(epoch, participant.id);
     participant.active = false;
+    if (index && !participant.excluded && index.minimum === participant.previousEffectiveBalance)
+      index.minimum = undefined;
   } else {
-    // A rejoin can raise the minimum when nobody was eligible before it.
-    // Reserve the cached value for consecutive discoveries only.
-    const minimum = activeMinimum(projection, epoch);
+    const minimum = activeMinimum(projection, epoch, index);
     participant.active = true;
     const rejoinBalance = Math.max(participant.previousEffectiveBalance, minimum);
     participant.effectiveBalance = rejoinBalance;
     if (epoch) epoch.balances[participant.id] = rejoinBalance;
+    // A return cannot lower an existing minimum. If the group had been
+    // empty, the first included member establishes the new floor.
+    if (index && !participant.excluded && index.minimum === Infinity) index.minimum = epoch ? rejoinBalance : 0;
   }
   participant.participationHistory.push({ timestamp: event.timestamp, active: nextActive });
 }
@@ -298,9 +304,17 @@ function applyFairnessEventToProjection(
   index?: ReplayIndex
 ): void {
   const event = normalizeEvent(rawEvent);
-  // Discoveries inherit the current minimum and therefore cannot lower it.
-  // Other events may change balances or eligibility.
-  if (index && event.type !== 'participantDiscovered') index.minimum = undefined;
+  // Discoveries and participation edits maintain the floor incrementally.
+  // Invalidate it on score or eligibility changes. Read-only history rows
+  // and display-name changes carry no balance information.
+  if (
+    index &&
+    (event.type === 'epochStarted' ||
+      event.type === 'participantExclusionChanged' ||
+      event.type === 'drawConfirmed' ||
+      event.type === 'drawVoided')
+  )
+    index.minimum = undefined;
   switch (event.type) {
     case 'epochStarted':
       startEpoch(projection, event, index);

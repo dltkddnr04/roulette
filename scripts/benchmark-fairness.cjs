@@ -39,6 +39,25 @@ const history = Array.from({ length: 10001 }, (_, n) => {
     : { ...base, type: 'participantExclusionChanged', participantId, excluded: n % 3 === 0 };
 });
 
+const returningRoster = [
+  ...history.slice(0, size + 1),
+  ...names.map((participantId, i) => ({
+    version: 2,
+    eventId: `out-${i}`,
+    timestamp: size + i + 1,
+    type: 'participantInactive',
+    participantId,
+  })),
+  ...names.map((participantId, i) => ({
+    version: 2,
+    eventId: `back-${i}`,
+    timestamp: 2 * size + i + 1,
+    type: 'participantParticipationChanged',
+    participantId,
+    active: true,
+  })),
+];
+
 function batch(iterations, operation) {
   const start = performance.now();
   let checksum = 0;
@@ -164,6 +183,7 @@ async function benchmark() {
     ),
     mapEntryIdsMs: await measure(() => batch(200, (seed) => mapMarbleIdsToEntries(seed, rows).size)),
     project10001EventsMs: await measure(() => batch(15, () => projectFairnessEvents(history).participants.length)),
+    projectRejoinsMs: await measure(() => batch(2, () => projectFairnessEvents(returningRoster).participants.length)),
     firstPrecomputeMs: await measure(async () => {
       const { session, elapsed } = await prepare();
       await session.dispose?.();

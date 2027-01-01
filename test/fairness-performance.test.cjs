@@ -192,3 +192,55 @@ test('large result indexes count a team once, respect exclusions and reverse con
     prepared.participants.every((p) => p.actualWins === 0 && p.effectiveBalance === 0 && p.fairnessCountedWins === 0)
   );
 });
+
+test('a mass rejoin needs one minimum scan, preserving the first eligible return and later exclusions', () => {
+  const size = 1000;
+  let n = 0;
+  const event = (type, id, fields = {}) => ({
+    version: 2,
+    type,
+    participantId: id,
+    eventId: String(++n),
+    timestamp: n,
+    ...fields,
+  });
+  const ids = Array.from({ length: size }, (_, i) => String(i));
+  const view = projectFairnessEvents([
+    event('epochStarted', undefined, { epochId: 'epoch' }),
+    ...ids.map((id) => event('participantDiscovered', id, { displayName: id, active: false, excluded: id === '0' })),
+  ]);
+  let reads = 0;
+  for (const [i, p] of view.participants.entries()) {
+    let active = p.active;
+    p.previousEffectiveBalance = i === 0 ? 8 : i === 1 ? 5 : i === 2 ? 12 : 1;
+    Object.defineProperty(p, 'active', {
+      get() {
+        reads++;
+        return active;
+      },
+      set(value) {
+        active = value;
+      },
+      enumerable: true,
+    });
+  }
+  applyFairnessEvents(
+    view,
+    ids.map((id) => event('participantParticipationChanged', id, { active: true }))
+  );
+  const balances = view.epochs[0].balances;
+  assert.deepEqual(
+    ids.slice(0, 4).map((id) => balances[id]),
+    [8, 5, 12, 5]
+  );
+  assert.ok(reads <= 4 * size, `${reads} active checks for ${size} returning participants`);
+  applyFairnessEvents(view, [
+    ...ids.slice(3).map((id) => event('participantInactive', id)),
+    event('participantExclusionChanged', '1', { excluded: true }),
+    event('participantParticipationChanged', '4', { active: true }),
+    event('participantExclusionChanged', '0', { excluded: false }),
+    event('participantParticipationChanged', '5', { active: true }),
+  ]);
+  assert.equal(balances['4'], 12);
+  assert.equal(balances['5'], 8);
+});
