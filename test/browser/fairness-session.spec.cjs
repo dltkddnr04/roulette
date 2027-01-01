@@ -222,3 +222,24 @@ test('an open Fair panel coalesces history notifications and releases its reader
   await expect(page.locator('#chkFairness')).toBeEnabled();
   expect(await page.evaluate(() => window.panelReads)).toBe(2);
 });
+
+test('history-cache suspension preserves the game and final teardown closes the engine once', async ({ page }) => {
+  await page.goto('/');
+  await page.waitForFunction(() => window.roulette?.isReady);
+  const lifecycle = await page.evaluate(() => {
+    const game = window.roulette;
+    const count = game.getCount();
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    const suspended = game === window.roulette && game.getCount() === count && game.isReady;
+    window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    const resumed = game === window.roulette && game.isReady;
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+    return {
+      suspended,
+      resumed,
+      closed: !window.roulette && !game.isReady,
+      canvas: document.querySelectorAll('canvas').length,
+    };
+  });
+  expect(lifecycle).toEqual({ suspended: true, resumed: true, closed: true, canvas: 0 });
+});

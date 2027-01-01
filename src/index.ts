@@ -38,8 +38,24 @@ async function bootstrapRoulette(root: HTMLElement): Promise<void> {
   const [{ App }, { Roulette }] = await Promise.all([import('./app'), import('./roulette'), loadBox2D()]);
   const roulette = new Roulette(readRenderScale());
   window.roulette = roulette;
-  await roulette.ready;
-  createRoot(root).render(createElement(App, { roulette }));
+  try {
+    await roulette.ready;
+    const view = createRoot(root);
+    view.render(createElement(App, { roulette }));
+    const onHide = (event: PageTransitionEvent) => {
+      // The back-forward cache restores this exact React tree and world.
+      if (event.persisted) return;
+      window.removeEventListener('pagehide', onHide);
+      view.unmount();
+      roulette.dispose();
+      if (window.roulette === roulette) delete window.roulette;
+    };
+    window.addEventListener('pagehide', onHide);
+  } catch (error) {
+    roulette.dispose();
+    if (window.roulette === roulette) delete window.roulette;
+    throw error;
+  }
 }
 
 document.addEventListener('DOMContentLoaded', () => {

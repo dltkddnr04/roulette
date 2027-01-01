@@ -139,7 +139,7 @@ test('all maps keep their baseline finish order, identities and ticks under both
   for (const [index, { title, v1, v2 }] of baseline.entries()) {
     const stage = stages[index];
     assert.equal(stage.title, title);
-    assert.deepEqual(await finishes(stage, 1), v1, title + ' original contacts');
-    assert.deepEqual(await finishes(stage, 2), v2 ?? v1, title + ' current contacts');
+    assert.deepEqual(await finishes(stage, 1), v1, `${title} original contacts`);
+    assert.deepEqual(await finishes(stage, 2), v2 ?? v1, `${title} current contacts`);
   }
 });

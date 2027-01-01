@@ -7,6 +7,7 @@ import {
 } from './raceSimulation';
 import { CURRENT_SIMULATION_RULESET, type SimulationRuleset } from './simulationRules';
 import type { MarblePresentationState, MarbleRenderState } from './types/MarbleRenderState.type';
+import { scheduleBackgroundWork } from './utils/backgroundWork';
 import { getMarbleSpawnLayout, type MarbleSpawnLayout } from './utils/marbleSpawn';
 import { getSimulationParticipantSetup, MAX_MARBLES } from './utils/participants';
 import { createRandomSeed, type Seed } from './utils/random';
@@ -802,10 +803,10 @@ export class RoundSession {
 
   private scheduleDeferredCleanup(): void {
     if (this.deferredCleanupCancel || this.deferredCleanup.length === 0) return;
-    this.deferredCleanupCancel = this.scheduleLowPriority(() => {
+    this.deferredCleanupCancel = scheduleBackgroundWork(() => {
       this.deferredCleanupCancel = null;
       this.runDeferredCleanupBatch();
-    });
+    }, 0);
   }
 
   private runDeferredCleanupBatch(): void {
@@ -821,36 +822,6 @@ export class RoundSession {
     this.deferredCleanup.shift();
     if (cleanup.disposeAfterClear || cleanup.simulation !== this.simulation) cleanup.simulation.dispose();
     this.scheduleDeferredCleanup();
-  }
-
-  /**
-   * Run one low-priority slice after a paint opportunity when rAF is the only
-   * browser scheduling primitive available. The callback itself never does
-   * cleanup directly from the rAF turn.
-   */
-  private scheduleLowPriority(callback: () => void): () => void {
-    const scope = globalThis as typeof globalThis & {
-      requestIdleCallback?: (callback: () => void, options?: { timeout?: number }) => number;
-      cancelIdleCallback?: (handle: number) => void;
-      requestAnimationFrame?: (callback: () => void) => number;
-      cancelAnimationFrame?: (handle: number) => void;
-    };
-    if (typeof scope.requestIdleCallback === 'function') {
-      const handle = scope.requestIdleCallback(callback, { timeout: 1000 });
-      return () => scope.cancelIdleCallback?.(handle);
-    }
-    if (typeof scope.requestAnimationFrame === 'function') {
-      let timer: ReturnType<typeof setTimeout> | null = null;
-      const frame = scope.requestAnimationFrame(() => {
-        timer = setTimeout(callback, 0);
-      });
-      return () => {
-        scope.cancelAnimationFrame?.(frame);
-        if (timer !== null) clearTimeout(timer);
-      };
-    }
-    const timer = setTimeout(callback, 0);
-    return () => clearTimeout(timer);
   }
 }
 

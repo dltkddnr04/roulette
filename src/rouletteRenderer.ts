@@ -164,6 +164,10 @@ export class RouletteRenderer {
   private _logicalToPhysicalScale = 1;
   private _fullHeightPainted = false;
   private _dprMediaQueryList: MediaQueryList | null = null;
+  private _resizeObserver: ResizeObserver | null = null;
+  private _disposed = false;
+  private readonly _contextLost = () => this.releaseSnapshots();
+  private readonly _pendingImages = new Set<HTMLImageElement>();
   private _resizeHandler = () => {
     this.resize();
     this.watchDevicePixelRatio();
@@ -209,7 +213,7 @@ export class RouletteRenderer {
   }
 
   public resize(entries?: ResizeObserverEntry[]): void {
-    if (!this._canvas) return;
+    if (this._disposed || !this._canvas) return;
 
     const realSize = entries?.[0]?.contentRect ?? this._canvas.getBoundingClientRect();
     if (realSize.width <= 0 || realSize.height <= 0) return;
@@ -271,19 +275,45 @@ export class RouletteRenderer {
   }
 
   async init() {
+    if (this._disposed) return;
     this._canvas = document.createElement('canvas');
     const context = this._canvas.getContext('2d', { alpha: false });
     if (!context) throw new Error('Canvas rendering is unavailable');
     this.ctx = context;
-    this._canvas.addEventListener('contextlost', () => this.releaseSnapshots());
+    this._canvas.addEventListener('contextlost', this._contextLost);
     document.body.appendChild(this._canvas);
 
-    const resizeObserver = new ResizeObserver((entries) => this.resize(entries));
-
-    resizeObserver.observe(this._canvas);
+    this._resizeObserver = new ResizeObserver((entries) => this.resize(entries));
+    this._resizeObserver.observe(this._canvas);
     window.addEventListener('resize', this._resizeHandler);
     this.watchDevicePixelRatio();
     this.resize();
+  }
+
+  /** Release listeners and backing stores owned by this renderer. */
+  public dispose(): void {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._resizeObserver?.disconnect();
+    this._resizeObserver = null;
+    if (typeof window !== 'undefined') window.removeEventListener('resize', this._resizeHandler);
+    if (this._dprMediaQueryList) {
+      if (typeof this._dprMediaQueryList.removeEventListener === 'function') {
+        this._dprMediaQueryList.removeEventListener('change', this._resizeHandler);
+      } else if (typeof this._dprMediaQueryList.removeListener === 'function') {
+        this._dprMediaQueryList.removeListener(this._resizeHandler);
+      }
+      this._dprMediaQueryList = null;
+    }
+    if (this._canvas) {
+      this._canvas.removeEventListener('contextlost', this._contextLost);
+      this._canvas.remove();
+    }
+    for (const image of this._pendingImages) image.onload = image.onerror = null;
+    this._pendingImages.clear();
+    this._images.clear();
+    this.photos.dispose();
+    this.releaseSnapshots();
   }
 
   private getMarbleImage(name: string): CanvasImageSource | undefined {
@@ -297,11 +327,16 @@ export class RouletteRenderer {
     // Pending and failed requests both use the ordinary marble on subsequent frames.
     this._images.set(url, null);
     const image = new Image();
+    this._pendingImages.add(image);
     image.onload = () => {
+      this._pendingImages.delete(image);
       this._images.set(url, image);
       this._preview.key = null;
     };
-    image.onerror = () => console.warn('Marble skin unavailable', name);
+    image.onerror = () => {
+      this._pendingImages.delete(image);
+      console.warn('Marble skin unavailable', name);
+    };
     image.src = url.href;
     return undefined;
   }
