@@ -1,0 +1,155 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { loadTypeScriptModule: load } = require('./load-typescript.cjs');
+const { stages } = load('src/data/maps.ts');
+const { FairnessCoordinator, mapMarbleIdsToEntries } = load('src/fairnessCoordinator.ts');
+const { InMemoryFairnessStore } = load('src/fairnessStore.ts');
+
+const request = () => ({
+  stage: stages[0],
+  mapIndex: 0,
+  participantInputs: ['A', 'B'],
+  winnerRange: { start: 0, end: 0 },
+  skillsEnabled: false,
+  currentSeed: 'current',
+});
+const winnerB = ({ seed }) => {
+  const rows = [
+    { entryId: 'entry-0', count: 1 },
+    { entryId: 'entry-1', count: 1 },
+  ];
+  return [Array.from(mapMarbleIdsToEntries(seed, rows)).find(([, entry]) => entry === 'entry-1')[0]];
+};
+
+async function setup(options = {}, restriction = 'exclude') {
+  let candidate = 0;
+  const store = new InMemoryFairnessStore();
+  const coordinator = new FairnessCoordinator({
+    store,
+    createCandidateSeed: () => ++candidate,
+    headlessRunner: async (input) => winnerB(input),
+    ...options,
+  });
+  coordinator.setCurrentParticipantInputs(request().participantInputs);
+  await coordinator.setEnabled(true);
+  const [first] = (await coordinator.getState()).participants;
+  if (restriction === 'exclude') await coordinator.setParticipantExcluded(first.id, true);
+  if (restriction === 'inactive') await coordinator.setParticipantActive(first.id, false);
+  return { store, coordinator };
+}
+
+test('a fully inactive physical entry is not a free pass to skip the search', async () => {
+  const { coordinator } = await setup({}, 'inactive');
+  const draw = await coordinator.prepareDraw(request(), coordinator.beginStart());
+  assert.deepEqual(draw.expectedWinnerEntryIds, ['entry-1']);
+  assert.deepEqual(draw.expectedWinnerMarbleIds, winnerB(draw));
+  await coordinator.cancelDraw(draw.drawId);
+});
+
+test('finishing at minimum concurrency releases the worker readiness listener', async () => {
+  let readiness;
+  const workerPool = {
+    readyConcurrency: 1,
+    concurrency: 3,
+    waitForReadyConcurrency(_minimum, signal) {
+      readiness = signal;
+      return new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }));
+    },
+    run: async (input) => winnerB(input),
+  };
+  const { coordinator } = await setup({ workerPool });
+  const plan = await coordinator.precompute(request());
+  assert.equal(plan.seed, 1);
+  assert.ok(readiness?.aborted);
+});
+
+test('a mutable caller cannot retarget the cached winner range or roster', async () => {
+  const { coordinator } = await setup({}, 'open');
+  const input = request();
+  const plan = await coordinator.precompute(input);
+  input.winnerRange.start = input.winnerRange.end = 1;
+  assert.equal(await coordinator.tryPrepareDrawFromCache(input, coordinator.beginStart()), null);
+  const original = await coordinator.tryPrepareDrawFromCache(request(), coordinator.beginStart());
+  assert.equal(original.reservationId, plan.reservationId);
+  await coordinator.cancelDraw(original.drawId);
+});
+
+test('a restored constrained reservation must include a matching eligible winner', async () => {
+  const { coordinator, store } = await setup();
+  const original = await coordinator.precompute(request());
+  const [record] = await store.loadReservations();
+  await store.removeReservation(record.reservationId);
+  await store.reserve({ ...record, winnerEntryIds: [], winnerMarbleIds: [] });
+  const reload = new FairnessCoordinator({
+    store,
+    createCandidateSeed: () => 'verified',
+    headlessRunner: async (input) => winnerB(input),
+  });
+  reload.setCurrentParticipantInputs(request().participantInputs);
+  await reload.setEnabled(true);
+  const draw = await reload.prepareDraw(request(), reload.beginStart());
+  assert.notEqual(draw.reservationId, original.reservationId);
+  assert.deepEqual(draw.expectedWinnerEntryIds, ['entry-1']);
+  await reload.cancelDraw(draw.drawId);
+});
+
+test('a malformed order with a duplicate marble cannot qualify the requested winning rank', async () => {
+  const { coordinator } = await setup({
+    headlessRunner: async (input) => {
+      const [winner] = winnerB(input);
+      return [input.seed === 1 ? winner : 1 - winner, winner];
+    },
+  });
+  const plan = await coordinator.precompute({ ...request(), winnerRange: { start: 1, end: 1 } });
+  assert.equal(plan.seed, 2);
+});
+
+test('a valid unscoped reservation survives migration to the default profile without a second search', async () => {
+  const { coordinator, store } = await setup();
+  const plan = await coordinator.precompute(request());
+  const [ready] = await store.loadReservations();
+  const legacyKey = JSON.parse(ready.key);
+  delete legacyKey.profileId;
+  await store.removeReservation(ready.reservationId);
+  await store.reserve({ ...ready, key: JSON.stringify(legacyKey) });
+  const restored = new FairnessCoordinator({ store, headlessRunner: async () => assert.fail('unexpected search') });
+  restored.setCurrentParticipantInputs(request().participantInputs);
+  await restored.setEnabled(true);
+  const draw = await restored.prepareDraw(request(), restored.beginStart());
+  assert.equal(draw.reservationId, plan.reservationId);
+  assert.equal(draw.seed, plan.seed);
+  await restored.cancelDraw(draw.drawId);
+});
+
+test('a restored reservation with swapped marble ownership is discarded conditionally', async () => {
+  const { coordinator, store } = await setup();
+  const original = await coordinator.precompute(request());
+  const [ready] = await store.loadReservations();
+  await store.removeReservation(ready.reservationId);
+  const [a, b] = ready.draft.entries;
+  [a.marbleIds, b.marbleIds] = [b.marbleIds, a.marbleIds];
+  await store.reserve(ready);
+  const restored = new FairnessCoordinator({
+    store,
+    createCandidateSeed: () => 'repaired',
+    headlessRunner: async (input) => winnerB(input),
+  });
+  restored.setCurrentParticipantInputs(request().participantInputs);
+  await restored.setEnabled(true);
+  const draw = await restored.prepareDraw(request(), restored.beginStart());
+  assert.notEqual(draw.reservationId, original.reservationId);
+  assert.equal(draw.seed, 'repaired');
+  await restored.cancelDraw(draw.drawId);
+  assert.deepEqual(await store.loadReservations(), []);
+});
+
+test('diagnostic callbacks cannot change the outcome of a search or abort the durable write', async () => {
+  const { coordinator, store } = await setup({
+    onDiagnostic() {
+      throw new Error('detached observer');
+    },
+  });
+  const plan = await coordinator.precompute(request());
+  assert.ok(plan.reservationId);
+  assert.equal((await store.loadReservations()).length, 1);
+});

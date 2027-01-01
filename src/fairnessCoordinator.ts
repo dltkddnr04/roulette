@@ -1,12 +1,9 @@
 import {
   applyFairnessEvent,
   applyFairnessEvents,
-  canUseStrictBalanceEntryFastPath,
-  createFairnessCandidateSeed,
   createFairnessExport,
   createFairnessId,
   createFairnessState,
-  evaluateStrictBalanceEntries,
   FAIRNESS_DATA_VERSION,
   FAIRNESS_SIMULATION_RULESET_VERSION,
   type FairnessDrawCancelledEvent,
@@ -19,26 +16,29 @@ import {
   type FairnessState,
   type FairnessStateReadOptions,
   projectFairnessEvents,
-  STRICT_BALANCE_POLICY_ID,
-  STRICT_BALANCE_POLICY_VERSION,
   searchBudget,
   validateFairnessEvent,
   validateFairnessExport,
 } from './fairness';
+import {
+  buildSearchContext,
+  type FairnessSearchContext,
+  getRequestedRoundSeed,
+  matchesSearchKey,
+  snapshotRequest,
+} from './fairness/context';
 import type {
   FairnessConfirmationResult,
   FairnessCoordinatorOptions,
   FairnessDiagnostic,
-  FairnessHeadlessRunner,
-  FairnessHeadlessRunnerOptions,
-  FairnessHeadlessSearchRequest,
   FairnessPrecomputedPlan,
   FairnessPrepareDrawOptions,
   FairnessPreparedDraw,
   FairnessStartRequest,
   FairnessStateChange,
 } from './fairness/contracts';
-import { buildDrawDraft, mapMarbleIdsToEntries, mapWinnerMarbles, type PreparedDrawDraft } from './fairness/draw';
+import { buildDrawDraft, mapWinnerMarbles, type PreparedDrawDraft } from './fairness/draw';
+import { expectedWinners } from './fairness/eligibility';
 import {
   DEFAULT_RECENT_ERROR,
   FairnessCancelledError,
@@ -47,11 +47,11 @@ import {
   getErrorMessage,
   isCancellationError,
   isFairnessInputError,
-  isWorkerPoolUnavailableError,
 } from './fairness/errors';
 import { createBaseEvent } from './fairness/events';
 import { acquireFairnessDrawLock, type FairnessDrawOwnership, supportsFairnessDrawLock } from './fairness/ownership';
 import { hasProfileName, isFairnessMode, normalizeProfileName, uniqueImportedProfileName } from './fairness/profiles';
+import { reservationMatchesDraw } from './fairness/reservationValidation';
 import {
   collectManualRenameBindings,
   type ParsedFairnessEntry,
@@ -61,6 +61,7 @@ import {
   type SyncedEntry,
   sameStrings,
 } from './fairness/roster';
+import { SearchCache, type SearchCandidate } from './fairness/searchCache';
 import { clone, profileOrder, sameReservationIdentity } from './fairness/storage/records';
 import {
   DEFAULT_FAIRNESS_PROFILE_ID,
@@ -72,10 +73,6 @@ import {
   type FairnessReservationTerminalEvent,
   IndexedDbFairnessStore,
 } from './fairnessStore';
-import type { FairnessWorkerPlan, FairnessWorkerPoolLike } from './fairnessWorkerPool';
-import { DEFAULT_HEADLESS_STEP_LIMIT, simulateHeadlessRace } from './headlessSimulation';
-import type { MarbleParticipant } from './raceSimulation';
-import { getMarbleSpawnLayout } from './utils/marbleSpawn';
 import { getSimulationParticipantSetup, MAX_MARBLES } from './utils/participants';
 import type { Seed } from './utils/random';
 import { readLocalStorage, readSessionStorage, writeLocalStorage, writeSessionStorage } from './utils/storage';
@@ -107,43 +104,6 @@ const FAIRNESS_STATE_CHANGE_STORAGE_KEY = 'mbr_fairness_state_change';
 
 const FAIRNESS_PRECOMPUTE_DEBOUNCE_MS = 150;
 
-type SearchResult = Readonly<{
-  seed: Seed;
-  winnerMarbleIds: readonly number[];
-  winnerEntryIds: readonly string[];
-}>;
-
-type PreparedDrawDraftCache = Readonly<{
-  key: string;
-  generation: number;
-  seed: Seed;
-  draft: PreparedDrawDraft;
-}>;
-
-type FairnessSearchContext = Readonly<{
-  request: FairnessStartRequest;
-  syncedInputs: readonly SyncedEntry[];
-  participants: readonly MarbleParticipant[];
-  totalCount: number;
-  spawnPositions: readonly { x: number; y: number }[];
-  mappingRows: readonly Readonly<{ entryId: string; count: number }>[];
-  eligibleEntryIds: readonly string[];
-  budget: number;
-  key: string;
-  /** Legacy unscoped key accepted only for the migrated default profile. */
-  legacyKey?: string;
-  planId: string;
-  generation: number;
-  mustSearch: boolean;
-}>;
-
-type SearchCandidate = SearchResult &
-  Readonly<{
-    key: string;
-    generation: number;
-    draft: PreparedDrawDraft;
-  }>;
-
 type DurableFairnessReservation = FairnessReservationRecord &
   Readonly<{
     draft: PreparedDrawDraft;
@@ -161,34 +121,6 @@ type RecoveryReservation = Readonly<{
   reservation: DurableFairnessReservation;
   preparedEvent: FairnessDrawPreparedEvent | null;
 }>;
-
-type CompletedSearchAttempt = Readonly<{
-  seed: Seed;
-  winnerMarbleIds?: readonly number[];
-  error?: unknown;
-}>;
-
-type SearchWork = Readonly<{
-  key: string;
-  generation: number;
-  controller: AbortController;
-  promise: Promise<SearchCandidate>;
-}>;
-
-function sameSearchRequest(left: FairnessStartRequest, right: FairnessStartRequest): boolean {
-  return (
-    left.stage === right.stage &&
-    left.mapIndex === right.mapIndex &&
-    sameStrings(left.participantInputs, right.participantInputs) &&
-    left.winnerRange.start === right.winnerRange.start &&
-    left.winnerRange.end === right.winnerRange.end &&
-    left.skillsEnabled === right.skillsEnabled
-  );
-}
-
-function getRequestedRoundSeed(request: FairnessStartRequest): Seed {
-  return request.nextRoundSeed ?? request.currentSeed;
-}
 
 function getReservationIdentity(reservation: FairnessReservationRecord): FairnessReservationIdentity {
   return {
@@ -236,79 +168,14 @@ function hasValidDraft(reservation: FairnessReservationRecord): reservation is D
   }
 }
 
-function createFairnessSearchKey(
-  request: FairnessStartRequest,
-  profileId: string | undefined,
-  participants: readonly MarbleParticipant[],
-  syncedInputs: readonly SyncedEntry[],
-  projection: FairnessProjection,
-  eligibleEntryIds: readonly string[],
-  budget: number,
-  headlessStepLimit: number
-): string {
-  return JSON.stringify({
-    ...(profileId === undefined ? {} : { profileId }),
-    mapIndex: request.mapIndex,
-    stage: request.stage,
-    participantInputs: request.participantInputs,
-    participants,
-    winnerRange: request.winnerRange,
-    skillsEnabled: request.skillsEnabled,
-    epochId: projection.currentEpochId,
-    members: projection.participants.map((participant) => ({
-      id: participant.id,
-      displayName: participant.displayName,
-      active: participant.active,
-      excluded: participant.excluded,
-      effectiveBalance: participant.effectiveBalance,
-      previousEffectiveBalance: participant.previousEffectiveBalance,
-    })),
-    entries: syncedInputs.map((entry) => ({
-      entryId: entry.entryId,
-      memberIds: entry.memberIds,
-      rawInput: entry.rawInput,
-      displayName: entry.displayName,
-      weight: entry.weight,
-      count: entry.count,
-    })),
-    eligibleEntryIds,
-    policy: {
-      id: STRICT_BALANCE_POLICY_ID,
-      version: STRICT_BALANCE_POLICY_VERSION,
-    },
-    simulationRulesetVersion: FAIRNESS_SIMULATION_RULESET_VERSION,
-    budget,
-    headlessStepLimit,
-  });
-}
-
-export async function runHeadlessRace(
-  request: FairnessHeadlessSearchRequest,
-  stepLimit = DEFAULT_HEADLESS_STEP_LIMIT,
-  options: FairnessHeadlessRunnerOptions = {}
-): Promise<readonly number[]> {
-  const result = await simulateHeadlessRace(request, { stepLimit, signal: options.signal });
-  return result.finishedMarbleIds;
-}
-
-async function yieldToHost(): Promise<void> {
-  await new Promise<void>((resolve) => {
-    if (typeof setTimeout === 'function') setTimeout(resolve, 0);
-    else resolve();
-  });
-}
+export { runHeadlessRace } from './fairness/executor';
 
 export class FairnessCoordinator {
   private readonly store: FairnessEventStore;
-  private readonly headlessRunner: FairnessHeadlessRunner;
+  private readonly search: SearchCache;
   private readonly now: () => number;
   private readonly createId: (prefix: string) => string;
-  private readonly createCandidateSeed: () => Seed;
-  private readonly headlessStepLimit: number;
   private readonly onDiagnostic: ((diagnostic: FairnessDiagnostic) => void) | null;
-  private readonly useWorkerPool: boolean;
-  private readonly configuredWorkerPool: FairnessWorkerPoolLike | null;
-  private readonly hasInjectedHeadlessRunner: boolean;
   private readonly stateChangeListeners = new Set<(change: FairnessStateChange) => void>();
   private readonly stateChangeChannel: BroadcastChannel | null;
   private stateChangeSequence = 0;
@@ -340,30 +207,15 @@ export class FairnessCoordinator {
   private activeProfileId: string;
   private error: string | null = null;
   private operationToken = 0;
-  private searchGeneration = 0;
-  private cachedCandidate: SearchCandidate | null = null;
-  private cachedPreparedDraft: PreparedDrawDraftCache | null = null;
-  private cachedContext: FairnessSearchContext | null = null;
-  private inFlightSearch: SearchWork | null = null;
   private readonly durableReservations = new Map<string, DurableFairnessReservation>();
   private readonly claimedReservations = new Map<string, ClaimedFairnessReservation>();
   private readonly reservationWrites = new Map<string, Promise<DurableFairnessReservation>>();
-  private workerPoolPromise: Promise<FairnessWorkerPoolLike | null> | null = null;
-  private workerPoolDisabled = false;
-  private precomputeTimer: ReturnType<typeof setTimeout> | null = null;
-  private precomputeTimerResolve: ((plan: FairnessPrecomputedPlan | null) => void) | null = null;
 
   constructor(options: FairnessCoordinatorOptions = {}) {
     this.store = options.store ?? new IndexedDbFairnessStore();
-    this.configuredWorkerPool = options.workerPool ?? null;
-    this.hasInjectedHeadlessRunner = options.headlessRunner !== undefined;
-    this.useWorkerPool = this.configuredWorkerPool !== null || !options.headlessRunner;
-    this.headlessRunner =
-      options.headlessRunner ?? ((request, runnerOptions) => this.runProductionHeadless(request, runnerOptions));
+    this.search = new SearchCache(options, (phase, details) => this.recordDiagnostic(phase, details));
     this.now = options.now ?? (() => Date.now());
     this.createId = options.createId ?? createFairnessId;
-    this.createCandidateSeed = options.createCandidateSeed ?? createFairnessCandidateSeed;
-    this.headlessStepLimit = options.headlessStepLimit ?? DEFAULT_HEADLESS_STEP_LIMIT;
     this.onDiagnostic = options.onDiagnostic ?? null;
     this.enabled = readLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY) === 'true';
     const savedMode = readLocalStorage(FAIRNESS_MODE_STORAGE_KEY);
@@ -482,13 +334,17 @@ export class FairnessCoordinator {
     if (!this.onDiagnostic) return;
     const clock =
       typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
-    this.onDiagnostic({ phase, at: clock, ...(details ? { details } : {}) });
+    try {
+      this.onDiagnostic({ phase, at: clock, ...(details ? { details } : {}) });
+    } catch {
+      // A profiling callback must never interrupt a transaction or retain a lock.
+    }
   }
 
   /** Start non-blocking worker/runtime warm-up after the app is ready. */
   initializeBackgroundResources(): void {
     if (!this.enabled) return;
-    this.warmWorkerPool();
+    this.search.executor.warmUp();
   }
 
   beginStart(): number {
@@ -515,23 +371,13 @@ export class FairnessCoordinator {
     delay = FAIRNESS_PRECOMPUTE_DEBOUNCE_MS
   ): Promise<FairnessPrecomputedPlan | null> {
     if (!this.enabled) return Promise.resolve(null);
-    this.clearPrecomputeTimer();
-    if (delay <= 0) {
-      return this.precompute(request).catch(() => null);
-    }
-
-    return new Promise((resolve) => {
-      this.precomputeTimerResolve = resolve;
-      this.precomputeTimer = setTimeout(() => {
-        this.precomputeTimer = null;
-        this.precomputeTimerResolve = null;
-        void this.precompute(request).then(resolve, () => resolve(null));
-      }, delay);
-    });
+    const snapshot = snapshotRequest(request);
+    return this.search.schedule(delay, () => this.precompute(snapshot));
   }
 
   async precompute(request: FairnessStartRequest): Promise<FairnessPrecomputedPlan | null> {
-    let generation = this.searchGeneration;
+    request = snapshotRequest(request);
+    let generation = this.search.generation;
     this.recordDiagnostic('precompute.start', { generation });
     await this.ensureLoaded();
     await this.durableMutationQueue;
@@ -543,16 +389,16 @@ export class FairnessCoordinator {
     // already durable reservation.
     await this.refreshDurableReservations();
     if (this.foreignActiveDraw) {
-      this.recordDiagnostic('precompute.blocked-active-draw', { generation: this.searchGeneration });
+      this.recordDiagnostic('precompute.blocked-active-draw', { generation: this.search.generation });
       return null;
     }
-    generation = this.searchGeneration;
-    this.assertSearchCurrent(generation);
+    generation = this.search.generation;
+    this.search.assertCurrent(generation);
     const context = await this.createSearchContext(request, undefined, generation);
     // A context may finish building after another policy mutation invalidated
     // its generation. Never hand that stale context back to the UI, including
     // the strict-balance path where no headless search is awaited.
-    this.assertSearchCurrent(generation);
+    this.search.assertCurrent(generation);
     this.recordDiagnostic('precompute.context-ready', {
       generation,
       key: context.key,
@@ -575,25 +421,8 @@ export class FairnessCoordinator {
       });
       return plan;
     }
-    if (!context.mustSearch) {
-      const seed = requestedSeed;
-      const draft = this.getOrCreatePreparedDrawDraft(context, seed);
-      const reservation = await this.ensureDurableReservation(context, {
-        seed,
-        winnerMarbleIds: [],
-        winnerEntryIds: [],
-        draft,
-      });
-      const plan = this.createPrecomputedPlan(context, seed, reservation);
-      this.recordDiagnostic('precompute.ready', {
-        generation,
-        key: context.key,
-        seed: plan.seed,
-        reservationId: plan.reservationId,
-      });
-      return plan;
-    }
-    const candidate = await this.ensureSearch(context);
+    const candidate = await this.prepareCandidate(context, requestedSeed);
+    this.search.assertCurrent(generation);
     const reservation = await this.ensureDurableReservation(context, candidate);
     const plan = this.createPrecomputedPlan(context, candidate.seed, reservation);
     this.recordDiagnostic('precompute.ready', {
@@ -603,14 +432,6 @@ export class FairnessCoordinator {
       reservationId: plan.reservationId,
     });
     return plan;
-  }
-
-  private clearPrecomputeTimer(): void {
-    if (this.precomputeTimer === null) return;
-    clearTimeout(this.precomputeTimer);
-    this.precomputeTimer = null;
-    this.precomputeTimerResolve?.(null);
-    this.precomputeTimerResolve = null;
   }
 
   /**
@@ -623,53 +444,11 @@ export class FairnessCoordinator {
     token: number,
     options: FairnessPrepareDrawOptions = {}
   ): Promise<FairnessPreparedDraw | null> {
-    this.clearPrecomputeTimer();
+    this.search.cancelScheduled();
     const cachedReservation = this.findCachedPreparedReservation(request, token);
     if (!cachedReservation) return Promise.resolve(null);
     this.recordDiagnostic('start.prepare.begin', { token, synchronous: true });
     return this.claimCachedPreparedDraw(cachedReservation, token, options.includeEvent !== false);
-  }
-
-  private getWorkerPool(): Promise<FairnessWorkerPoolLike | null> {
-    if (!this.useWorkerPool || this.workerPoolDisabled) return Promise.resolve(null);
-    if (this.configuredWorkerPool) return Promise.resolve(this.configuredWorkerPool);
-    if (!this.workerPoolPromise) {
-      this.workerPoolPromise = import('./fairnessWorkerPool')
-        .then(({ FairnessWorkerPool }) => {
-          const workerPool = new FairnessWorkerPool();
-          return workerPool.supported ? workerPool : null;
-        })
-        .catch(() => {
-          this.workerPoolDisabled = true;
-          return null;
-        });
-    }
-    return this.workerPoolPromise;
-  }
-
-  private warmWorkerPool(): void {
-    void this.getWorkerPool()
-      .then((workerPool) => workerPool?.warmUp?.())
-      .catch(() => {
-        this.workerPoolDisabled = true;
-      });
-  }
-
-  private async runProductionHeadless(
-    request: FairnessHeadlessSearchRequest,
-    options: FairnessHeadlessRunnerOptions = {}
-  ): Promise<readonly number[]> {
-    const workerPool = await this.getWorkerPool();
-    if (!workerPool) return this.runMainThreadHeadless(request, options);
-    return workerPool.run(request, { signal: options.signal, stepLimit: this.headlessStepLimit });
-  }
-
-  private runMainThreadHeadless(
-    request: FairnessHeadlessSearchRequest,
-    options: FairnessHeadlessRunnerOptions = {}
-  ): Promise<readonly number[]> {
-    if (this.hasInjectedHeadlessRunner) return this.headlessRunner(request, options);
-    return runHeadlessRace(request, this.headlessStepLimit, options);
   }
 
   private async acquireFairnessDrawOwnership(
@@ -1063,28 +842,11 @@ export class FairnessCoordinator {
   }
 
   private invalidateSearchState(discardReservations = true): void {
-    const staleWork = this.inFlightSearch;
-    const stalePlanId = `fairness-plan-${this.searchGeneration}`;
-    this.searchGeneration += 1;
-    this.cachedCandidate = null;
-    this.cachedPreparedDraft = null;
-    this.cachedContext = null;
-    this.clearPrecomputeTimer();
-    const staleReservations = [...this.durableReservations.values()];
-    this.durableReservations.clear();
-    staleWork?.controller.abort();
+    this.search.invalidate();
     if (discardReservations) {
-      staleReservations.forEach((reservation) => this.scheduleReadyReservationDiscard(reservation));
+      for (const reservation of this.durableReservations.values()) this.scheduleReadyReservationDiscard(reservation);
     }
-    if (this.configuredWorkerPool) {
-      this.configuredWorkerPool.dropPlan?.(stalePlanId);
-    } else {
-      void this.workerPoolPromise?.then((workerPool) => workerPool?.dropPlan?.(stalePlanId));
-    }
-  }
-
-  private assertSearchCurrent(generation: number): void {
-    if (generation !== this.searchGeneration) throw new FairnessCancelledError();
+    this.durableReservations.clear();
   }
 
   private currentInputsMatchKnownParticipants(): boolean {
@@ -1125,7 +887,7 @@ export class FairnessCoordinator {
 
     if (!changed) return;
 
-    const generation = this.searchGeneration;
+    const generation = this.search.generation;
     const inputSnapshot = nextInputs;
 
     void this.syncCurrentParticipants(
@@ -1166,9 +928,9 @@ export class FairnessCoordinator {
       // a durable event, so every successful notification observes the final
       // enabled state.
       writeLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY, 'true');
-      const generation = this.searchGeneration;
+      const generation = this.search.generation;
       await this.syncCurrentParticipants(false, this.currentInputs, undefined, true, generation);
-      this.warmWorkerPool();
+      this.search.executor.warmUp();
       if (this.stateChangeSequence === notificationSequence) this.notifyStateChanged();
     } catch (error) {
       if (error instanceof FairnessCancelledError) return;
@@ -1566,7 +1328,7 @@ export class FairnessCoordinator {
     token: number,
     options: FairnessPrepareDrawOptions = {}
   ): Promise<FairnessPreparedDraw> {
-    this.clearPrecomputeTimer();
+    this.search.cancelScheduled();
     this.recordDiagnostic('start.prepare.begin', { token });
     const includeEvent = options.includeEvent !== false;
     try {
@@ -1577,7 +1339,7 @@ export class FairnessCoordinator {
     } catch (error) {
       return Promise.reject(error);
     }
-    return this.prepareDrawSlow(request, token, options);
+    return this.prepareDrawSlow(snapshotRequest(request), token, options);
   }
 
   private async prepareDrawSlow(
@@ -1595,9 +1357,6 @@ export class FairnessCoordinator {
     const context = await this.createSearchContext(request, token);
     const { syncedInputs, totalCount } = context;
     let seed = getRequestedRoundSeed(request);
-    let expectedWinnerEntryIds: readonly string[] | null = null;
-    let expectedWinnerParticipantIds: readonly string[] | null = null;
-    let expectedWinnerMarbleIds: readonly number[] | null = null;
     let drawId: string | null = null;
     const getDrawId = (): string => {
       if (drawId === null) drawId = this.createId('draw');
@@ -1615,52 +1374,22 @@ export class FairnessCoordinator {
         return this.claimCachedPreparedDraw({ context, reservation: durableReservation }, token, includeEvent);
       }
 
-      if (context.mustSearch) {
-        const searchResult = await this.ensureSearch(context, token);
-        this.consumeCandidate(context);
-        seed = searchResult.seed;
-        const reservation = await this.ensureDurableReservation(context, searchResult);
-        if (reservation) return this.claimCachedPreparedDraw({ context, reservation }, token, includeEvent);
-        expectedWinnerEntryIds = [searchResult.winnerEntryIds[request.winnerRange.end]];
-        const winningEntry = syncedInputs.find((entry) => entry.entryId === expectedWinnerEntryIds?.[0]);
-        expectedWinnerParticipantIds = winningEntry?.memberIds.length === 1 ? [winningEntry.memberIds[0]] : null;
-        expectedWinnerMarbleIds = [searchResult.winnerMarbleIds[request.winnerRange.end]];
-
-        const event = this.createPreparedEventFromDraft(getDrawId(), searchResult.draft);
-        preparedEvent = event;
-        await this.appendPreparedEventIfCurrent(context, token, event);
-        return {
-          drawId: event.drawId,
-          seed,
-          event: includeEvent ? clone(event) : event,
-          expectedWinnerEntryIds,
-          expectedWinnerParticipantIds,
-          expectedWinnerMarbleIds,
-          operationToken: token,
-          key: context.key,
-          generation: context.generation,
-        };
-      }
-
       this.assertCurrent(token);
-      const draft = this.getOrCreatePreparedDrawDraft(context, seed);
-      const reservation = await this.ensureDurableReservation(context, {
-        seed,
-        winnerMarbleIds: [],
-        winnerEntryIds: [],
-        draft,
-      });
+      const candidate = await this.prepareCandidate(context, seed);
+      this.assertCurrent(token);
+      this.search.assertCurrent(context.generation);
+      this.search.consume(context);
+      seed = candidate.seed;
+      const reservation = await this.ensureDurableReservation(context, candidate);
       if (reservation) return this.claimCachedPreparedDraw({ context, reservation }, token, includeEvent);
-      const event = this.createPreparedEventFromDraft(getDrawId(), draft);
+      const event = this.createPreparedEventFromDraft(getDrawId(), candidate.draft);
       preparedEvent = event;
       await this.appendPreparedEventIfCurrent(context, token, event);
       return {
         drawId: event.drawId,
         seed,
         event: includeEvent ? clone(event) : event,
-        expectedWinnerEntryIds,
-        expectedWinnerParticipantIds,
-        expectedWinnerMarbleIds,
+        ...expectedWinners(context, candidate),
         operationToken: token,
         key: context.key,
         generation: context.generation,
@@ -1802,6 +1531,7 @@ export class FairnessCoordinator {
    * prevent the legacy roulette from starting.
    */
   async prepareUnconstrainedDraw(request: FairnessStartRequest): Promise<FairnessPreparedDraw | null> {
+    request = snapshotRequest(request);
     await this.ensureLoaded();
     if (!this.available) return null;
     // Keep participant synchronization and the ordinary prepared event in a
@@ -1834,7 +1564,7 @@ export class FairnessCoordinator {
       return {
         drawId: preparedEvent.drawId,
         key: '',
-        generation: this.searchGeneration,
+        generation: this.search.generation,
         seed: preparedEvent.seed,
         event: clone(preparedEvent),
         expectedWinnerEntryIds: null,
@@ -2282,18 +2012,18 @@ export class FairnessCoordinator {
     if (!force && !this.enabled) return [];
     await this.ensureLoaded();
     if (!this.available) throw new Error(this.error ?? DEFAULT_RECENT_ERROR);
-    if (generation !== undefined) this.assertSearchCurrent(generation);
+    if (generation !== undefined) this.search.assertCurrent(generation);
     const rows = parseFairnessEntries(inputs, parseGroups);
 
     const operation = () =>
       this.enqueueMutation(async () => {
-        if (generation !== undefined) this.assertSearchCurrent(generation);
+        if (generation !== undefined) this.search.assertCurrent(generation);
         if (token !== undefined) this.assertCurrent(token);
         if (!force && !this.enabled) return [];
         await this.ensureEpoch();
         const syncedInputs = await this.syncCurrentParticipantsNow(rows, token, generation);
         this.error = null;
-        if (generation !== undefined) this.assertSearchCurrent(generation);
+        if (generation !== undefined) this.search.assertCurrent(generation);
         if (token !== undefined) this.assertCurrent(token);
         return syncedInputs;
       });
@@ -2306,10 +2036,10 @@ export class FairnessCoordinator {
     generation?: number
   ): Promise<SyncedEntry[]> {
     const plan = this.bindings.plan(rows, this.projection, this.manualRenames, this.now, this.createId);
-    if (generation !== undefined) this.assertSearchCurrent(generation);
+    if (generation !== undefined) this.search.assertCurrent(generation);
     if (token !== undefined) this.assertCurrent(token);
     await this.appendEventsDirect(plan.changes);
-    if (generation !== undefined) this.assertSearchCurrent(generation);
+    if (generation !== undefined) this.search.assertCurrent(generation);
     if (token !== undefined) this.assertCurrent(token);
     plan.commit();
     return plan.entries;
@@ -2318,18 +2048,15 @@ export class FairnessCoordinator {
   private async createSearchContext(
     request: FairnessStartRequest,
     token?: number,
-    generation = this.searchGeneration
+    generation = this.search.generation
   ): Promise<FairnessSearchContext> {
     await this.ensureOperational();
-    if (
-      this.cachedContext &&
-      this.cachedContext.generation === generation &&
-      sameSearchRequest(this.cachedContext.request, request)
-    ) {
+    const cached = this.search.lookup(request, generation);
+    if (cached) {
       if (token !== undefined) this.assertCurrent(token);
-      return this.cachedContext;
+      return cached;
     }
-    this.assertSearchCurrent(generation);
+    this.search.assertCurrent(generation);
     if (token !== undefined) this.assertCurrent(token);
 
     const syncedInputs = await this.syncCurrentParticipants(
@@ -2340,79 +2067,18 @@ export class FairnessCoordinator {
       generation
     );
     if (sameStrings(this.currentInputs, request.participantInputs)) this.participantInputsDirty = false;
-    this.assertSearchCurrent(generation);
+    this.search.assertCurrent(generation);
     if (token !== undefined) this.assertCurrent(token);
 
-    const setup = getSimulationParticipantSetup(request.participantInputs);
-    if (!setup || setup.totalCount <= 0 || setup.totalCount > MAX_MARBLES) {
-      throw new Error(`Fairness participant count must be between 1 and ${MAX_MARBLES}`);
-    }
-    if (request.winnerRange.start !== request.winnerRange.end) {
-      throw new Error('Cumulative fairness supports one winning rank at a time');
-    }
-
-    const policyInputs = new Map(
-      this.projection.participants.map((participant) => [
-        participant.id,
-        {
-          id: participant.id,
-          active: participant.active,
-          excluded: participant.excluded,
-          effectiveBalance: participant.effectiveBalance,
-        },
-      ])
-    );
-    const entryPolicyInputs = syncedInputs.map((entry) => ({
-      id: entry.entryId,
-      members: entry.memberIds.map((memberId) => policyInputs.get(memberId)).filter((member) => member !== undefined),
-    }));
-    const evaluation = evaluateStrictBalanceEntries(entryPolicyInputs);
-    if (evaluation.eligibleEntryIds.length === 0) throw new Error('Fairness has no eligible draw entries');
-
-    const mappingRows = syncedInputs.map((input) => ({ entryId: input.entryId, count: input.count }));
-    const spawnLayout = getMarbleSpawnLayout(setup.totalCount, request.stage.spawn);
-    const budget = searchBudget(setup.totalCount, Math.max(1, mappingRows.length), evaluation.eligibleEntryIds.length);
-    const key = createFairnessSearchKey(
+    const context = buildSearchContext(
       request,
-      this.activeProfileId,
-      setup.participants,
       syncedInputs,
       this.projection,
-      evaluation.eligibleEntryIds,
-      budget,
-      this.headlessStepLimit
+      this.activeProfileId,
+      this.search.executor.stepLimit,
+      generation
     );
-    const legacyKey =
-      this.activeProfileId === DEFAULT_FAIRNESS_PROFILE_ID
-        ? createFairnessSearchKey(
-            request,
-            undefined,
-            setup.participants,
-            syncedInputs,
-            this.projection,
-            evaluation.eligibleEntryIds,
-            budget,
-            this.headlessStepLimit
-          )
-        : undefined;
-
-    const context = {
-      request,
-      syncedInputs,
-      participants: setup.participants,
-      totalCount: setup.totalCount,
-      spawnPositions: spawnLayout.positions,
-      mappingRows,
-      eligibleEntryIds: evaluation.eligibleEntryIds,
-      budget,
-      key,
-      ...(legacyKey ? { legacyKey } : {}),
-      planId: `fairness-plan-${generation}`,
-      generation,
-      mustSearch: !canUseStrictBalanceEntryFastPath(evaluation),
-    };
-    this.cachedContext = context;
-    return context;
+    return this.search.remember(context);
   }
 
   private createPreparedDrawDraft(
@@ -2441,14 +2107,10 @@ export class FairnessCoordinator {
     };
   }
 
-  private getOrCreatePreparedDrawDraft(context: FairnessSearchContext, seed: Seed): PreparedDrawDraft {
-    const cached = this.cachedPreparedDraft;
-    if (cached && cached.key === context.key && cached.generation === context.generation && cached.seed === seed) {
-      return cached.draft;
-    }
-    const draft = this.createPreparedDrawDraft(context.request, seed, context.syncedInputs, context.totalCount, true);
-    this.cachedPreparedDraft = { key: context.key, generation: context.generation, seed, draft };
-    return draft;
+  private prepareCandidate(context: FairnessSearchContext, requestedSeed: Seed): Promise<SearchCandidate> {
+    return this.search.prepare(context, requestedSeed, (seed) =>
+      this.createPreparedDrawDraft(context.request, seed, context.syncedInputs, context.totalCount, true)
+    );
   }
 
   private createPreparedEvent(
@@ -2465,6 +2127,15 @@ export class FairnessCoordinator {
     );
   }
 
+  private readonly verifiedReservations = new WeakSet<DurableFairnessReservation>();
+
+  private canReuseReservation(context: FairnessSearchContext, reservation: DurableFairnessReservation): boolean {
+    if (this.verifiedReservations.has(reservation)) return true;
+    if (!reservationMatchesDraw(context, reservation, this.projection)) return false;
+    this.verifiedReservations.add(reservation);
+    return true;
+  }
+
   private findDurableReservation(
     context: FairnessSearchContext,
     requestedSeed: Seed,
@@ -2472,7 +2143,7 @@ export class FairnessCoordinator {
   ): DurableFairnessReservation | null {
     let persistedSeedFallback: DurableFairnessReservation | null = null;
     for (const reservation of this.durableReservations.values()) {
-      if (reservation.key !== context.key && reservation.key !== context.legacyKey) continue;
+      if (!matchesSearchKey(context, reservation.key) || !this.canReuseReservation(context, reservation)) continue;
       if (context.mustSearch || reservation.seed === requestedSeed) return reservation;
       if (allowPersistedReservationSeed && persistedSeedFallback === null) {
         persistedSeedFallback = reservation;
@@ -2486,10 +2157,8 @@ export class FairnessCoordinator {
     token: number
   ): { context: FairnessSearchContext; reservation: DurableFairnessReservation } | null {
     if (!this.loaded || !this.available || !this.enabled) return null;
-    const context = this.cachedContext;
-    if (!context || context.generation !== this.searchGeneration || !sameSearchRequest(context.request, request)) {
-      return null;
-    }
+    const context = this.search.lookup(request);
+    if (!context) return null;
     this.assertCurrent(token);
     const reservation = this.findDurableReservation(
       context,
@@ -2667,7 +2336,7 @@ export class FairnessCoordinator {
       // continues to hold the long-lived origin lock.
       this.broadcastStateChanged();
       try {
-        this.assertSearchCurrent(context.generation);
+        this.search.assertCurrent(context.generation);
         this.assertCurrent(token);
         return this.materializeCachedPreparedDraw(cachedReservation, token, includeEvent, ownership);
       } catch (error) {
@@ -2710,14 +2379,15 @@ export class FairnessCoordinator {
     const sameKey: DurableFairnessReservation[] = [];
     const records = await loadReservations.call(this.store, this.activeProfileId);
     records
-      .filter((record) => record.key === context.key || record.key === context.legacyKey)
+      .filter((record) => matchesSearchKey(context, record.key))
       .sort((left, right) => left.reservationId.localeCompare(right.reservationId))
       .forEach((record) => {
         const reservation = normalizeReservation(record);
         if (
           reservation.state !== 'ready' ||
           reservation.rulesetVersion !== FAIRNESS_SIMULATION_RULESET_VERSION ||
-          !hasValidDraft(reservation)
+          !hasValidDraft(reservation) ||
+          !this.canReuseReservation(context, reservation)
         ) {
           if (reservation.state === 'ready') this.scheduleReadyReservationDiscard(reservation);
           return;
@@ -2746,13 +2416,13 @@ export class FairnessCoordinator {
 
   private async ensureDurableReservation(
     context: FairnessSearchContext,
-    result: Pick<SearchCandidate, 'seed' | 'winnerMarbleIds' | 'winnerEntryIds' | 'draft'>
+    result: SearchCandidate
   ): Promise<DurableFairnessReservation | null> {
     const reserve = this.store.reserve;
     if (!reserve || !this.store.discardReadyReservation) return null;
-    this.assertSearchCurrent(context.generation);
+    this.search.assertCurrent(context.generation);
 
-    const requestedSeed = getRequestedRoundSeed(context.request);
+    const requestedSeed = result.seed;
     const identity = context.mustSearch
       ? `${context.generation}:${context.key}`
       : `${context.generation}:${context.key}:${typeof result.seed}:${String(result.seed)}`;
@@ -2768,10 +2438,7 @@ export class FairnessCoordinator {
     // two physical rounds eligible for a later claim.
     if (!context.mustSearch) {
       [...this.durableReservations.values()]
-        .filter(
-          (candidate) =>
-            (candidate.key === context.key || candidate.key === context.legacyKey) && candidate.seed !== result.seed
-        )
+        .filter((candidate) => matchesSearchKey(context, candidate.key) && candidate.seed !== result.seed)
         .forEach((candidate) => {
           this.durableReservations.delete(candidate.reservationId);
           this.scheduleReadyReservationDiscard(candidate);
@@ -2800,7 +2467,7 @@ export class FairnessCoordinator {
     // Serialize just the write, keeping the potentially long search outside
     // the queue. An edit can supersede this plan while it waits for its turn.
     const write = this.enqueueDurableOperation(async () => {
-      this.assertSearchCurrent(context.generation);
+      this.search.assertCurrent(context.generation);
       const ownership = await this.acquireFairnessDrawOwnership('reservation-write', {
         generation: context.generation,
         key: context.key,
@@ -2811,9 +2478,9 @@ export class FairnessCoordinator {
       try {
         if (await this.refreshDurableHistoryIfStale()) throw new FairnessStaleStateError();
         await this.recoverClaimedReservationsWhileOwned();
-        this.assertSearchCurrent(context.generation);
+        this.search.assertCurrent(context.generation);
         const persisted = await this.findPersistedReservationForWrite(context, requestedSeed, result.seed);
-        this.assertSearchCurrent(context.generation);
+        this.search.assertCurrent(context.generation);
         if (persisted) return persisted;
         await reserve.call(this.store, reservation);
       } catch (error) {
@@ -2827,11 +2494,12 @@ export class FairnessCoordinator {
         });
       }
       try {
-        this.assertSearchCurrent(context.generation);
+        this.search.assertCurrent(context.generation);
       } catch (error) {
         this.scheduleReadyReservationDiscard(reservation);
         throw error;
       }
+      this.verifiedReservations.add(reservation);
       this.durableReservations.set(reservation.reservationId, reservation);
       // Reservation state is private to the control plane, so publish it to
       // peers without emitting a same-document public state refresh. It does
@@ -2864,7 +2532,7 @@ export class FairnessCoordinator {
     includeEvent = true,
     ownership?: FairnessDrawOwnership
   ): FairnessPreparedDraw {
-    this.assertSearchCurrent(context.generation);
+    this.search.assertCurrent(context.generation);
     this.assertCurrent(token);
     const event = this.createPreparedEventFromDraft(reservation.drawId, reservation.draft);
     // The draft is coordinator-owned and never exposed. Keep the event object
@@ -2881,12 +2549,6 @@ export class FairnessCoordinator {
       persisted: false,
       ...(ownership ? { ownership } : {}),
     });
-    const winningEntryId = reservation.winnerEntryIds[context.request.winnerRange.end];
-    const winningEntry = context.syncedInputs.find((entry) => entry.entryId === winningEntryId);
-    const expectedWinnerEntryIds = winningEntryId === undefined ? null : [winningEntryId];
-    const expectedWinnerParticipantIds = winningEntry?.memberIds.length === 1 ? [winningEntry.memberIds[0]] : null;
-    const winningMarbleId = reservation.winnerMarbleIds[context.request.winnerRange.end];
-    const expectedWinnerMarbleIds = winningMarbleId === undefined ? null : [winningMarbleId];
     this.recordDiagnostic('reservation.claim', {
       generation: context.generation,
       key: context.key,
@@ -2900,9 +2562,7 @@ export class FairnessCoordinator {
       reservationId: reservation.reservationId,
       seed: reservation.seed,
       event: includeEvent ? clone(event) : event,
-      expectedWinnerEntryIds,
-      expectedWinnerParticipantIds,
-      expectedWinnerMarbleIds,
+      ...expectedWinners(context, reservation),
       operationToken: token,
     };
   }
@@ -3017,499 +2677,6 @@ export class FairnessCoordinator {
     return this.claimDurableReservation(context, reservation, token, includeEvent, ownership);
   }
 
-  private ensureSearch(context: FairnessSearchContext, token?: number): Promise<SearchCandidate> {
-    this.assertSearchCurrent(context.generation);
-    if (token !== undefined) this.assertCurrent(token);
-
-    if (this.cachedCandidate?.key === context.key && this.cachedCandidate.generation === context.generation) {
-      this.recordDiagnostic('search.cache-hit', { generation: context.generation, key: context.key });
-      return Promise.resolve(this.cachedCandidate);
-    }
-
-    if (this.inFlightSearch?.key === context.key && this.inFlightSearch.generation === context.generation) {
-      this.recordDiagnostic('search.join', { generation: context.generation, key: context.key });
-      return this.inFlightSearch.promise;
-    }
-
-    const controller = new AbortController();
-    this.recordDiagnostic('search.start', {
-      generation: context.generation,
-      key: context.key,
-      budget: context.budget,
-    });
-    const promise = this.searchForWinner(context, token, controller.signal).then(
-      (result) => {
-        this.recordDiagnostic('search.complete', {
-          generation: context.generation,
-          key: context.key,
-          seed: result.seed,
-        });
-        return {
-          ...result,
-          key: context.key,
-          generation: context.generation,
-          draft: this.createPreparedDrawDraft(
-            context.request,
-            result.seed,
-            context.syncedInputs,
-            context.totalCount,
-            true
-          ),
-        };
-      },
-      (error: unknown) => {
-        this.recordDiagnostic('search.end', {
-          generation: context.generation,
-          key: context.key,
-          cancelled: isCancellationError(error),
-        });
-        throw error;
-      }
-    );
-    const work: SearchWork = { key: context.key, generation: context.generation, controller, promise };
-    this.inFlightSearch = work;
-    void promise
-      .then((result) => {
-        if (
-          this.inFlightSearch === work &&
-          this.searchGeneration === context.generation &&
-          !controller.signal.aborted
-        ) {
-          this.cachedCandidate = result;
-        }
-      })
-      .catch(() => undefined)
-      .then(
-        () => {
-          if (this.inFlightSearch === work) this.inFlightSearch = null;
-        },
-        () => {
-          if (this.inFlightSearch === work) this.inFlightSearch = null;
-        }
-      );
-    return promise;
-  }
-
-  private consumeCandidate(context: FairnessSearchContext): void {
-    if (this.cachedCandidate?.key === context.key && this.cachedCandidate.generation === context.generation) {
-      this.cachedCandidate = null;
-    }
-  }
-
-  private async searchForWinner(
-    context: FairnessSearchContext,
-    token: number | undefined,
-    signal: AbortSignal
-  ): Promise<SearchResult> {
-    if (this.useWorkerPool) {
-      const workerPool = await this.getWorkerPool();
-      if (workerPool) return this.searchForWinnerParallel(context, token, signal, workerPool);
-    }
-    return this.searchForWinnerSerial(context, token, signal);
-  }
-
-  private createHeadlessRequest(context: FairnessSearchContext, seed: Seed): FairnessHeadlessSearchRequest {
-    return {
-      seed,
-      stage: context.request.stage,
-      participants: context.participants,
-      totalCount: context.totalCount,
-      spawnPositions: context.spawnPositions,
-      skillsEnabled: context.request.skillsEnabled,
-      targetRank: context.request.winnerRange.end,
-    };
-  }
-
-  private findEligibleSearchResult(
-    context: FairnessSearchContext,
-    seed: Seed,
-    winnerMarbleIds: readonly number[],
-    eligible: ReadonlySet<string>
-  ): SearchResult | null {
-    const mapping = mapMarbleIdsToEntries(seed, context.mappingRows);
-    const winnerEntryIds = winnerMarbleIds.map((marbleId) => mapping.get(marbleId));
-    const winnerId = winnerEntryIds[context.request.winnerRange.end];
-    if (!winnerId || !eligible.has(winnerId)) return null;
-    return {
-      seed,
-      winnerMarbleIds: winnerMarbleIds.slice(),
-      winnerEntryIds: winnerEntryIds.filter((id): id is string => id !== undefined),
-    };
-  }
-
-  private async searchForWinnerParallel(
-    context: FairnessSearchContext,
-    token: number | undefined,
-    signal: AbortSignal,
-    workerPool: FairnessWorkerPoolLike
-  ): Promise<SearchResult> {
-    if (context.budget <= 0) throw new Error('Fairness search has no valid budget');
-
-    let planId: string | null = null;
-    if (workerPool.configurePlan && workerPool.runPlan) {
-      try {
-        planId = await workerPool.configurePlan({
-          planId: context.planId,
-          generation: context.generation,
-          stage: context.request.stage,
-          participants: context.participants,
-          totalCount: context.totalCount,
-          spawnPositions: context.spawnPositions,
-          skillsEnabled: context.request.skillsEnabled,
-          targetRank: context.request.winnerRange.end,
-        } satisfies FairnessWorkerPlan);
-        if (signal.aborted) throw new FairnessCancelledError();
-      } catch (error) {
-        if (signal.aborted || isCancellationError(error)) throw new FairnessCancelledError();
-        this.workerPoolDisabled = true;
-        return this.searchForWinnerSerial(context, token, signal);
-      }
-    }
-
-    const eligible = new Set(context.eligibleEntryIds);
-    const maxParallelism =
-      Number.isSafeInteger(workerPool.concurrency) && workerPool.concurrency > 0 ? workerPool.concurrency : 1;
-    let lastReportedParallelism = 0;
-    const getReadyParallelism = (): number => {
-      const ready = workerPool.readyConcurrency;
-      const parallelism =
-        typeof ready !== 'number' || !Number.isSafeInteger(ready)
-          ? maxParallelism
-          : Math.max(1, Math.min(maxParallelism, ready));
-      if (parallelism !== lastReportedParallelism) {
-        lastReportedParallelism = parallelism;
-        this.recordDiagnostic('search.ready-concurrency', {
-          generation: context.generation,
-          key: context.key,
-          readyConcurrency: parallelism,
-        });
-      }
-      return parallelism;
-    };
-    const active = new Map<number, { seed: Seed; controller: AbortController; promise: Promise<void> }>();
-    const completed = new Map<number, CompletedSearchAttempt>();
-    let nextAttempt = 0;
-    let nextCommit = 0;
-    let lastError: unknown;
-    let workerFailure: unknown | null = null;
-    let readyWaitTarget = 0;
-    let readyWait: Promise<void> | null = null;
-
-    const startAttempt = (): void => {
-      const attempt = nextAttempt++;
-      const controller = new AbortController();
-      const abortChild = () => controller.abort();
-      signal.addEventListener('abort', abortChild, { once: true });
-      const seed = this.createCandidateSeed();
-      this.recordDiagnostic('search.attempt.start', {
-        generation: context.generation,
-        key: context.key,
-        attempt,
-        seed,
-      });
-      const cleanup = () => {
-        signal.removeEventListener('abort', abortChild);
-        active.delete(attempt);
-      };
-      const promise = Promise.resolve()
-        .then(() => {
-          if (planId !== null && workerPool.runPlan) {
-            return workerPool.runPlan(planId, seed, {
-              signal: controller.signal,
-              stepLimit: this.headlessStepLimit,
-              attemptIndex: attempt,
-            });
-          }
-          return workerPool.run(this.createHeadlessRequest(context, seed), {
-            signal: controller.signal,
-            stepLimit: this.headlessStepLimit,
-          });
-        })
-        .then((winnerMarbleIds) => {
-          completed.set(attempt, { seed, winnerMarbleIds });
-        })
-        .catch((error: unknown) => {
-          completed.set(attempt, { seed, error });
-          if (isWorkerPoolUnavailableError(error)) workerFailure = error;
-        })
-        .then(cleanup, cleanup);
-      active.set(attempt, { seed, controller, promise });
-    };
-
-    const abortActive = (): void => {
-      active.forEach(({ controller }) => controller.abort());
-    };
-
-    const waitForActive = async (): Promise<void> => {
-      while (active.size > 0) {
-        await Promise.all([...active.values()].map(({ promise }) => promise));
-      }
-    };
-
-    const fallbackToSerial = async (): Promise<SearchResult> => {
-      this.workerPoolDisabled = true;
-      abortActive();
-      await waitForActive();
-      return this.searchForWinnerSerialContinuation(
-        context,
-        token,
-        signal,
-        nextCommit,
-        nextAttempt,
-        completed,
-        lastError
-      );
-    };
-
-    const waitForAdditionalReadyWorker = (): Promise<void> | null => {
-      const parallelism = getReadyParallelism();
-      if (parallelism >= maxParallelism || !workerPool.waitForReadyConcurrency) return null;
-      const target = parallelism + 1;
-      if (readyWait && readyWaitTarget === target) return readyWait;
-
-      readyWaitTarget = target;
-      readyWait = workerPool.waitForReadyConcurrency(target, signal).then(
-        () => {
-          readyWait = null;
-          readyWaitTarget = 0;
-        },
-        (error: unknown) => {
-          readyWait = null;
-          readyWaitTarget = 0;
-          if (signal.aborted || isCancellationError(error)) return;
-          if (isWorkerPoolUnavailableError(error)) workerFailure = error;
-          else workerFailure = error instanceof Error ? error : new Error('Fairness worker readiness failed');
-        }
-      );
-      return readyWait;
-    };
-
-    const commitCompleted = (): SearchResult | null => {
-      while (nextCommit < nextAttempt) {
-        const attempt = nextCommit;
-        const result = completed.get(attempt);
-        if (!result) break;
-        if (result.error) {
-          if (isWorkerPoolUnavailableError(result.error)) {
-            workerFailure = result.error;
-            break;
-          }
-          completed.delete(attempt);
-          if (signal.aborted || isCancellationError(result.error)) {
-            throw new FairnessCancelledError();
-          }
-          lastError = result.error;
-          nextCommit++;
-          continue;
-        }
-
-        completed.delete(attempt);
-        const candidate = this.findEligibleSearchResult(context, result.seed, result.winnerMarbleIds ?? [], eligible);
-        this.recordDiagnostic('search.attempt.commit', {
-          generation: context.generation,
-          key: context.key,
-          attempt,
-          seed: result.seed,
-          eligible: candidate !== null,
-        });
-        nextCommit++;
-        if (!candidate) continue;
-        active.forEach(({ controller }, higherAttempt) => {
-          if (higherAttempt > attempt) controller.abort();
-        });
-        return candidate;
-      }
-      return null;
-    };
-
-    while (true) {
-      if (signal.aborted) throw new FairnessCancelledError();
-      this.assertSearchCurrent(context.generation);
-      if (token !== undefined) this.assertCurrent(token);
-
-      const completedCandidate = commitCompleted();
-      if (completedCandidate) return completedCandidate;
-      if (workerFailure !== null) return fallbackToSerial();
-
-      const parallelism = getReadyParallelism();
-      while (nextAttempt - nextCommit < parallelism && nextAttempt < context.budget) startAttempt();
-      if (workerFailure !== null) return fallbackToSerial();
-
-      const synchronouslyCompletedCandidate = commitCompleted();
-      if (synchronouslyCompletedCandidate) return synchronouslyCompletedCandidate;
-      if (workerFailure !== null) return fallbackToSerial();
-      if (active.size === 0) {
-        if (nextCommit === nextAttempt) break;
-        await yieldToHost();
-        continue;
-      }
-      const readiness = waitForAdditionalReadyWorker();
-      const waits = [...active.values()].map(({ promise }) => promise);
-      if (readiness) waits.push(readiness);
-      await Promise.race(waits);
-      if (workerFailure !== null) return fallbackToSerial();
-      if (signal.aborted) throw new FairnessCancelledError();
-      await yieldToHost();
-    }
-
-    if (signal.aborted) throw new FairnessCancelledError();
-    this.assertSearchCurrent(context.generation);
-    if (token !== undefined) this.assertCurrent(token);
-    const detail = lastError instanceof Error ? `: ${lastError.message}` : '';
-    throw new Error(`Fairness could not find an eligible winner within ${context.budget} attempts${detail}`);
-  }
-
-  private async searchForWinnerSerialContinuation(
-    context: FairnessSearchContext,
-    token: number | undefined,
-    signal: AbortSignal,
-    startAttempt: number,
-    launchedAttempts: number,
-    completed: ReadonlyMap<number, CompletedSearchAttempt>,
-    initialError: unknown
-  ): Promise<SearchResult> {
-    const eligible = new Set(context.eligibleEntryIds);
-    let lastError = initialError;
-
-    const checkCurrent = (): void => {
-      if (signal.aborted) throw new FairnessCancelledError();
-      this.assertSearchCurrent(context.generation);
-      if (token !== undefined) this.assertCurrent(token);
-    };
-
-    const evaluateOnMainThread = async (seed: Seed): Promise<SearchResult | null> => {
-      checkCurrent();
-      try {
-        const winnerMarbleIds = await this.runMainThreadHeadless(this.createHeadlessRequest(context, seed), { signal });
-        checkCurrent();
-        return this.findEligibleSearchResult(context, seed, winnerMarbleIds, eligible);
-      } catch (error) {
-        if (isCancellationError(error) || signal.aborted) throw new FairnessCancelledError();
-        lastError = error;
-        return null;
-      }
-    };
-
-    for (let attempt = startAttempt; attempt < launchedAttempts; attempt++) {
-      checkCurrent();
-      const result = completed.get(attempt);
-      const seed = result?.seed;
-      if (seed === undefined) throw new Error('Fairness search attempt state is unavailable');
-
-      if (result?.error && !isWorkerPoolUnavailableError(result.error) && !isCancellationError(result.error)) {
-        lastError = result.error;
-        continue;
-      }
-
-      const candidate =
-        result?.winnerMarbleIds !== undefined && !result.error
-          ? this.findEligibleSearchResult(context, seed, result.winnerMarbleIds, eligible)
-          : await evaluateOnMainThread(seed);
-      this.recordDiagnostic('search.attempt.commit', {
-        generation: context.generation,
-        key: context.key,
-        attempt,
-        seed,
-        eligible: candidate !== null,
-        fallback: true,
-      });
-      if (candidate) return candidate;
-      await yieldToHost();
-    }
-
-    for (let attempt = launchedAttempts; attempt < context.budget; attempt++) {
-      checkCurrent();
-      const seed = this.createCandidateSeed();
-      this.recordDiagnostic('search.attempt.start', {
-        generation: context.generation,
-        key: context.key,
-        attempt,
-        seed,
-        fallback: true,
-      });
-      const candidate = await evaluateOnMainThread(seed);
-      this.recordDiagnostic('search.attempt.commit', {
-        generation: context.generation,
-        key: context.key,
-        attempt,
-        seed,
-        eligible: candidate !== null,
-        fallback: true,
-      });
-      if (candidate) return candidate;
-      await yieldToHost();
-    }
-
-    checkCurrent();
-    const detail = lastError instanceof Error ? `: ${lastError.message}` : '';
-    throw new Error(`Fairness could not find an eligible winner within ${context.budget} attempts${detail}`);
-  }
-
-  private async searchForWinnerSerial(
-    context: FairnessSearchContext,
-    token: number | undefined,
-    signal: AbortSignal
-  ): Promise<SearchResult> {
-    if (context.budget <= 0) throw new Error('Fairness search has no valid budget');
-
-    const eligible = new Set(context.eligibleEntryIds);
-    let lastError: unknown;
-    for (let attempt = 0; attempt < context.budget; attempt++) {
-      if (signal.aborted) throw new FairnessCancelledError();
-      this.assertSearchCurrent(context.generation);
-      if (token !== undefined) this.assertCurrent(token);
-      const seed = this.createCandidateSeed();
-      this.recordDiagnostic('search.attempt.start', {
-        generation: context.generation,
-        key: context.key,
-        attempt,
-        seed,
-      });
-      let winnerMarbleIds: readonly number[];
-      try {
-        winnerMarbleIds = await this.headlessRunner(
-          {
-            seed,
-            stage: context.request.stage,
-            participants: context.participants,
-            totalCount: context.totalCount,
-            spawnPositions: context.spawnPositions,
-            skillsEnabled: context.request.skillsEnabled,
-            targetRank: context.request.winnerRange.end,
-          },
-          { signal }
-        );
-      } catch (error) {
-        if (signal.aborted || isCancellationError(error)) throw new FairnessCancelledError();
-        lastError = error;
-        await yieldToHost();
-        if (signal.aborted) throw new FairnessCancelledError();
-        continue;
-      }
-
-      if (signal.aborted) throw new FairnessCancelledError();
-      this.assertSearchCurrent(context.generation);
-      if (token !== undefined) this.assertCurrent(token);
-      const candidate = this.findEligibleSearchResult(context, seed, winnerMarbleIds, eligible);
-      this.recordDiagnostic('search.attempt.commit', {
-        generation: context.generation,
-        key: context.key,
-        attempt,
-        seed,
-        eligible: candidate !== null,
-      });
-      if (candidate) return candidate;
-      await yieldToHost();
-      if (signal.aborted) throw new FairnessCancelledError();
-    }
-
-    if (signal.aborted) throw new FairnessCancelledError();
-    this.assertSearchCurrent(context.generation);
-    if (token !== undefined) this.assertCurrent(token);
-    const detail = lastError instanceof Error ? `: ${lastError.message}` : '';
-    throw new Error(`Fairness could not find an eligible winner within ${context.budget} attempts${detail}`);
-  }
-
   private async recordFailedDraw(
     drawId: string,
     reason: string,
@@ -3613,7 +2780,7 @@ export class FairnessCoordinator {
     // prepared event is written, so a stale tab cannot publish a draw based on
     // an obsolete projection.
     await this.withDurableStateMutation('draw-prepared', async () => {
-      this.assertSearchCurrent(context.generation);
+      this.search.assertCurrent(context.generation);
       this.assertCurrent(token);
       await this.appendEventDirect(event);
     });
