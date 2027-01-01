@@ -10,11 +10,10 @@ export class MarblePhotos {
   private readonly members = new Map<string, Slot>();
   private readonly images = new Map<string, HTMLCanvasElement>();
   private pending: Job[] = [];
-  private active = 0;
   private readyForMore?: () => void;
   private enabled = true;
   private disposed = false;
-  private readonly decoding = new Set<HTMLImageElement>();
+  private readonly decoding = new Map<HTMLImageElement, Job>();
 
   private readonly listeners = new Set<() => void>();
   constructor(private readonly redraw: () => void) {}
@@ -47,8 +46,11 @@ export class MarblePhotos {
   }
 
   retain(participants: readonly RoomParticipant[]) {
-    if (this.disposed || !this.members.size) return;
-    const present = new Map(participants.map((member) => [member.participantId, member.displayName]));
+    if (this.disposed) return;
+    if (!participants.length) this.readyForMore = undefined;
+    if (!this.members.size) return;
+    const present = new Map<string, string>();
+    for (const member of participants) present.set(member.participantId, member.displayName);
     let dirty = false;
     for (const [id, slot] of this.members) {
       if (present.get(id) === slot.name) continue;
@@ -60,13 +62,17 @@ export class MarblePhotos {
         dirty = true;
       }
     }
-    this.pending = this.pending.filter((job) => this.members.get(job.participantId) === job.slot);
+    if (this.pending.length) this.pending = this.pending.filter((job) => this.isCurrent(job));
+    // Removed members must release a decode slot even if the browser never
+    // completes the original request. A new participant can reuse the ID.
+    for (const [image, job] of this.decoding) if (!this.isCurrent(job)) this.stopDecoding(image);
     if (dirty) this.invalidate();
+    this.pump();
   }
 
   accept(participants: readonly RoomParticipant[], photos: readonly RoomAvatar[], nextPage?: () => void) {
     if (this.disposed) return;
-    if (nextPage) this.readyForMore = nextPage;
+    if (nextPage && participants.length) this.readyForMore = nextPage;
     for (const { participantId, image } of photos) {
       if (this.members.has(participantId)) continue;
       const member = participants.find((candidate) => candidate.participantId === participantId);
@@ -84,12 +90,7 @@ export class MarblePhotos {
     this.disposed = true;
     this.readyForMore = undefined;
     this.pending = [];
-    for (const image of this.decoding) {
-      image.onload = image.onerror = null;
-      image.removeAttribute('src');
-    }
-    this.decoding.clear();
-    this.active = 0;
+    for (const image of this.decoding.keys()) this.stopDecoding(image);
     for (const slot of this.members.values()) {
       if (slot.canvas) slot.canvas.width = slot.canvas.height = 0;
     }
@@ -98,33 +99,43 @@ export class MarblePhotos {
     this.listeners.clear();
   }
 
+  private isCurrent(job: Job) {
+    return this.members.get(job.participantId) === job.slot;
+  }
+
+  private stopDecoding(image: HTMLImageElement) {
+    this.decoding.delete(image);
+    image.onload = image.onerror = null;
+    image.removeAttribute('src');
+  }
+
   private pump() {
     if (this.disposed) return;
     // Backpressure for initial sync: a reconnect with many participants
     // must not buffer every encoded photo while the browser decodes three.
-    if (!this.pending.length && this.active === 0 && this.readyForMore) {
+    if (!this.pending.length && !this.decoding.size && this.readyForMore) {
       const nextPage = this.readyForMore;
       this.readyForMore = undefined;
       nextPage();
     }
-    while (this.active < 3 && this.pending.length) {
+    while (this.decoding.size < 3 && this.pending.length) {
       const job = this.pending.shift();
-      if (!job || this.members.get(job.participantId) !== job.slot) continue;
-      this.active++;
+      if (!job || !this.isCurrent(job)) continue;
       const image = new Image();
       image.decoding = 'async';
-      this.decoding.add(image);
+      this.decoding.set(image, job);
       const done = () => {
         if (!this.decoding.delete(image)) return;
         image.onload = image.onerror = null;
-        this.active--;
+        // A corrupt or failed delivery must not suppress a later valid photo.
+        if (!job.slot.canvas && this.isCurrent(job)) this.members.delete(job.participantId);
         this.pump();
       };
       image.onerror = done;
       image.onload = () => {
         try {
-          const { participantId, slot } = job;
-          if (this.disposed || this.members.get(participantId) !== slot) return;
+          const { slot } = job;
+          if (this.disposed || !this.isCurrent(job)) return;
           const edge = Math.min(image.naturalWidth, image.naturalHeight);
           if (edge <= 0) return;
           const canvas = document.createElement('canvas');

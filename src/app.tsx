@@ -216,28 +216,6 @@ export function App({ roulette }: { roulette: Roulette }) {
   }, [hostRound]);
 
   useEffect(() => {
-    if (!ready || !roomClient) return;
-    const photos = roulette.roomPhotos;
-    const update = (event: Event) => {
-      const detail = (event as CustomEvent<SharedRoomClientEvent>).detail;
-      const participants = roomClient.currentSnapshot?.participants ?? [];
-      if (detail.type === 'room.avatars') photos.accept(participants, detail.images, detail.nextPage);
-      else if (
-        detail.type === 'closed' ||
-        (detail.type === 'error' && (detail.code === 'roster_cleared' || detail.code === 'sharing_disabled'))
-      )
-        photos.retain([]);
-      else if ('snapshot' in detail) photos.retain(participants);
-    };
-    roomClient.addEventListener('room', update);
-    roomClient.watchAvatars();
-    return () => {
-      roomClient.removeEventListener('room', update);
-      photos.retain([]);
-    };
-  }, [ready, roomClient, roulette]);
-
-  useEffect(() => {
     if (ready) roulette.roomPhotos.show(!standby && showPhotos);
   }, [ready, roulette, showPhotos, standby]);
 

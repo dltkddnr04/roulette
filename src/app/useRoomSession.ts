@@ -26,6 +26,19 @@ type Inputs = {
   releaseGame: (reason: string) => Promise<unknown> | null;
 };
 
+function syncPhotos(photos: Roulette['roomPhotos'], client: SharedRoomClient, event: SharedRoomClientEvent) {
+  if (event.type === 'room.avatars') {
+    photos.accept(client.currentSnapshot?.participants ?? [], event.images, event.nextPage);
+  } else if (
+    event.type === 'closed' ||
+    (event.type === 'error' && (event.code === 'roster_cleared' || event.code === 'sharing_disabled'))
+  ) {
+    photos.retain([]);
+  } else if ('snapshot' in event) {
+    photos.retain(event.snapshot.participants);
+  }
+}
+
 /** Own the room transport and its broadcast host for the lifetime of this view.
  * Explicit disconnect forgets credentials. Disposal only releases transport. */
 export function useRoomSession(input: Inputs) {
@@ -77,6 +90,7 @@ export function useRoomSession(input: Inputs) {
     }
   }, [broadcast, connectionStatus, snapshot?.mode]);
 
+  const photos = input.roulette.isReady ? input.roulette.roomPhotos : null;
   const inputError = useStableEvent(input.onError);
   const receive = useStableEvent((event: Event, client: SharedRoomClient) => {
     if (liveClient.current !== client || event.currentTarget !== client) return;
@@ -90,6 +104,7 @@ export function useRoomSession(input: Inputs) {
       if (detail.type === 'snapshot') setPendingMode((target) => (target === detail.snapshot.mode ? null : target));
     }
     if (detail.type === 'error') setPendingMode(null);
+    if (photos) syncPhotos(photos, client, detail);
     input.onEvent(detail, client);
   });
 
@@ -117,6 +132,14 @@ export function useRoomSession(input: Inputs) {
       roomClient.dispose();
     };
   }, [roomClient, receive, sync, inputError]);
+
+  // Subscribe only once the renderer exists. Photo pages use the same live
+  // client check as every other event, including during a room switch.
+  useEffect(() => {
+    if (!roomClient || !photos) return;
+    roomClient.watchAvatars();
+    return () => photos.retain([]);
+  }, [roomClient, photos]);
 
   const create = useStableEvent(async (source: RoomSource) => {
     if (creatingRef.current || liveClient.current || input.roulette.roundState === 'running') return;

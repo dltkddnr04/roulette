@@ -109,3 +109,58 @@ test('switching sponsor images cancels the old decode and only retains the selec
   manager.dispose();
   assert.equal(live.size, 0);
 });
+
+test('clearing a roster releases active and queued photo jobs without asking for the old next page', (t) => {
+  const { images } = imageEnvironment(t);
+  const photos = new MarblePhotos(() => {});
+  t.after(() => photos.dispose());
+  const members = Array.from({ length: 6 }, (_, index) => ({ participantId: String(index), displayName: `P${index}` }));
+  const frames = members.map(({ participantId }) => ({
+    participantId,
+    image: `data:image/jpeg;base64,old${participantId}`,
+  }));
+  let requests = 0;
+  photos.accept(members, frames, () => requests++);
+  assert.equal(images.length, 3);
+  const late = images.map((image) => image.onload);
+  photos.retain([]);
+  for (const image of images) {
+    assert.equal(image.src, '');
+    assert.equal(image.onload, null);
+    assert.equal(image.onerror, null);
+  }
+  photos.accept(
+    members,
+    frames.map((frame) => ({ ...frame, image: 'data:image/jpeg;base64,new' }))
+  );
+  assert.equal(images.length, 6);
+  for (const callback of late) callback();
+  assert.equal(images.length, 6);
+  for (const image of images.slice(3)) image.onerror();
+  assert.equal(images.length, 9);
+  for (const image of images.slice(6)) image.onerror();
+  assert.equal(requests, 0);
+});
+
+test('removing one avatar starts the next job, and a failed photo can be delivered again', (t) => {
+  const { images } = imageEnvironment(t);
+  const photos = new MarblePhotos(() => {});
+  t.after(() => photos.dispose());
+  const members = ['a', 'b', 'c', 'd'].map((participantId) => ({ participantId, displayName: participantId }));
+  const frames = members.map(({ participantId }) => ({ participantId, image: participantId }));
+  let pages = 0;
+  photos.accept(members, frames, () => pages++);
+  const late = images[0].onerror;
+  photos.retain(members.slice(1));
+  assert.deepEqual(
+    images.map((image) => image.src),
+    ['', 'b', 'c', 'd']
+  );
+  images[1].onerror();
+  photos.accept(members.slice(1), frames.slice(1, 2));
+  assert.equal(images[4].src, 'b');
+  late();
+  assert.equal(pages, 0);
+  for (const image of images.slice(2)) image.onerror();
+  assert.equal(pages, 1);
+});
