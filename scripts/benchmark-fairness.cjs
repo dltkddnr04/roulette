@@ -117,6 +117,100 @@ async function retained() {
   return Math.round(used / live.length);
 }
 
+// Restore a detached roster history. Every draw changes one balance and
+// the physical permutation. The simulated adapter keeps only its wire text.
+function repeatedHistory() {
+  const width = 100;
+  const events = history.slice(0, width + 1);
+  const roster = names.slice(0, width);
+  for (let round = 0; round < 250; round++) {
+    const drawId = `round-${round}`;
+    const winner = round % width;
+    const id = roster[winner];
+    const timestamp = width + round * 2 + 1;
+    events.push(
+      {
+        type: 'drawPrepared',
+        eventId: `pre-${round}`,
+        timestamp,
+        version: 2,
+        drawId,
+        epochId: 'epoch',
+        seed: round,
+        mapIndex: 0,
+        mapTitle: 'bench',
+        rawParticipantInputs: roster,
+        winnerRange: { start: 0, end: 0 },
+        skillsEnabled: true,
+        fairnessEnabledAtDraw: true,
+        policy: { id: 'strict-balance-v1', version: 1 },
+        members: roster.map((name, i) => ({
+          participantId: name,
+          displayName: name,
+          active: true,
+          excluded: false,
+          included: true,
+          effectiveBalance: Math.floor((round + width - i - 1) / width),
+        })),
+        entries: roster.map((name, i) => ({
+          entryId: `e-${i}`,
+          displayName: name,
+          rawInput: name,
+          memberIds: [name],
+          weight: 1,
+          count: 1,
+          marbleIds: [(i + round) % width],
+        })),
+      },
+      {
+        type: 'drawConfirmed',
+        eventId: `end-${round}`,
+        timestamp: timestamp + 1,
+        version: 2,
+        drawId,
+        winners: [
+          {
+            entryId: `e-${winner}`,
+            entryDisplayName: id,
+            marbleId: (winner + round) % width,
+            members: [{ participantId: id, displayName: id }],
+          },
+        ],
+      }
+    );
+  }
+  return JSON.stringify(events);
+}
+
+async function retainedHistory() {
+  if (!global.gc) return null;
+  const wire = repeatedHistory();
+  const store = {
+    load: async () => JSON.parse(wire),
+    loadHistoryStamp: async () => ({ revision: 1, eventCount: 601, tailEventId: 'end-249' }),
+  };
+  const live = [];
+  const collect = async () => {
+    await new Promise(setImmediate);
+    global.gc();
+    return process.memoryUsage().heapUsed;
+  };
+  const before = await collect();
+  for (let i = 0; i < 3; i++) {
+    const session = new FairnessCoordinator({ store });
+    const view = await session.getState({ deferDrawDetails: true });
+    assert.equal(view.participants.length, 100);
+    assert.equal(
+      view.participants.reduce((sum, p) => sum + p.actualWins, 0),
+      250
+    );
+    live.push(session);
+  }
+  const bytes = (await collect()) - before;
+  await Promise.all(live.map((session) => session.dispose?.()));
+  return Math.round(bytes / live.length);
+}
+
 // Exercise the entire claim boundary, including the second read under
 // ownership. The fake IDB implementation includes structured cloning and
 // transactions. It does not measure a particular browser's disk throughput.
@@ -190,6 +284,7 @@ async function benchmark() {
       return elapsed;
     }),
     retainedBytesPerPreparedSession: await retained(),
+    retainedHistoryBytes100x250: await retainedHistory(),
     memory: await lifecycle(false),
     fakeIndexedDB: await lifecycle(true),
     decodePreparedEventMs: await decodeRoster(),

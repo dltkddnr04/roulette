@@ -23,6 +23,7 @@ import type { FairnessDrawOwnership } from './ownership';
 import { type DurableFairnessReservation, getReservationIdentity } from './reservations';
 import type { SearchCandidate } from './searchCache';
 import { settleClaim, strictPolicyStillCurrent } from './settlement';
+import { shareRoster } from './snapshots';
 
 function historyReason(value: string): string {
   const reason = value.slice(0, FAIRNESS_MAX_REASON_LENGTH);
@@ -51,11 +52,12 @@ export class DrawTransactions {
   ) {}
 
   materialize(drawId: string, draft: PreparedDrawDraft): FairnessDrawPreparedEvent {
-    return {
+    const { draws } = this.session.history.projection;
+    return shareRoster(draws[draws.length - 1], {
       ...draft,
       ...createBaseEvent('drawPrepared', this.session.now, this.session.createId),
       drawId,
-    };
+    });
   }
 
   find(

@@ -1,6 +1,7 @@
 import type { FairnessDrawPreparedEvent, FairnessEvent, FairnessProjectedDraw, FairnessProjection } from './model';
 import { IndexedFairnessProjection } from './projection';
 import { matchesPreparation } from './settlement';
+import { shareRoster } from './snapshots';
 import type { FairnessEventStore, FairnessHistoryStamp } from './storage/types';
 
 export type HistorySnapshot = { events: FairnessEvent[]; historyStamp: FairnessHistoryStamp | null };
@@ -113,8 +114,14 @@ export class FairnessJournal {
   install(snapshot: HistorySnapshot): void {
     // The store returns detached, validated events. Read models make their own
     // copies on demand. Do not keep a second deep copy of every large roster.
-    const view = new IndexedFairnessProjection(snapshot.events, { reusePreparedSnapshotArrays: true });
-    this.log = snapshot.events.slice();
+    let previous: FairnessDrawPreparedEvent | undefined;
+    const events = snapshot.events.map((event) => {
+      if (event.type !== 'drawPrepared') return event;
+      previous = shareRoster(previous, event);
+      return previous;
+    });
+    const view = new IndexedFairnessProjection(events, { reusePreparedSnapshotArrays: true });
+    this.log = events;
     for (const id of this.pending.keys()) {
       const current = view.draw(id);
       if (current?.status !== 'prepared') this.pending.delete(id);
