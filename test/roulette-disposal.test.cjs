@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
+const { FrameScheduler } = loadTypeScriptModule('src/roulette/frameScheduler.ts');
 const { Roulette } = loadTypeScriptModule('src/roulette.ts');
 const { RouletteRenderer } = loadTypeScriptModule('src/rouletteRenderer.ts');
 
@@ -8,6 +9,8 @@ test('disposal is idempotent and releases owned resources', (t) => {
   const calls = [];
   global.document = { removeEventListener: (type) => calls.push(type) };
   global.window = {
+    requestAnimationFrame: () => 3,
+    requestIdleCallback: () => 4,
     cancelAnimationFrame: (id) => calls.push(['frame', id]),
     cancelIdleCallback: (id) => calls.push(['idle', id]),
   };
@@ -19,8 +22,7 @@ test('disposal is idempotent and releases owned resources', (t) => {
   const catchUp = new AbortController();
   Object.assign(game, {
     _removeFairnessListener: () => calls.push('fairness listener'),
-    _frameHandle: 3,
-    _idleHandle: 4,
+    _frames: new FrameScheduler(assert.fail, assert.fail),
     _catchUp: catchUp,
     _roundHistory: { drain: () => null },
     _cancelActiveFairnessDraw: () => calls.push('draw'),
@@ -36,6 +38,8 @@ test('disposal is idempotent and releases owned resources', (t) => {
     _fairnessCoordinator: { dispose: () => calls.push('coordinator') },
     _ownsFairnessCoordinator: true,
   });
+  game._frames.request();
+  game._frames.offerPhysics(100, 8, 1000, 1);
   game.dispose();
   game.dispose();
   assert.equal(catchUp.signal.aborted, true);

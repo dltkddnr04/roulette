@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
+const { FrameScheduler } = loadTypeScriptModule('src/roulette/frameScheduler.ts');
 const { Roulette } = loadTypeScriptModule('src/roulette.ts');
 
 function setup(t, count = 6) {
@@ -20,6 +21,12 @@ function setup(t, count = 6) {
     delete global.document;
   });
   const game = Object.create(Roulette.prototype);
+  game._frames = new FrameScheduler(
+    (time) => game._update(time),
+    (generation) => {
+      if (!game._catchUp) game._roundSession.prepareNextStep(generation);
+    }
+  );
   game._roundSession = {
     generation: 31,
     roundState: 'running',
@@ -102,14 +109,64 @@ test('idle preparation is bounded by both browser and display deadlines, visibil
   idle.shift()(available);
   game._catchUp = null;
   frame();
-  game._nextFrameTime = performance.now() - 1;
+  time += 9;
   idle.shift()(available);
   assert.deepEqual(prepared, []);
-  frame();
+  frames.shift()(time);
   game._roundSession.generation++;
   idle.shift()(available);
   assert.deepEqual(prepared, [31]);
   delete window.requestIdleCallback;
   frame();
   assert.equal(idle.length, 0);
+});
+
+test('failed idle scheduling leaves the dense race on synchronous stepping', (t) => {
+  const { frames, deltas, prepared } = setup(t, 1000);
+  let attempts = 0;
+  window.requestIdleCallback = () => {
+    attempts++;
+    throw new Error('optional API disabled');
+  };
+  frames.shift()(0);
+  frames.shift()(8);
+  frames.shift()(16);
+  assert.equal(attempts, 1);
+  assert.equal(frames.length, 1);
+  assert.deepEqual(deltas, [0, 8, 8]);
+  assert.deepEqual(prepared, []);
+});
+
+test('zero-valued handles and queued callbacks cannot restart a disposed frame loop', (t) => {
+  const events = [];
+  const callbacks = [];
+  const request = (callback) => {
+    callbacks.push(callback);
+    return 0;
+  };
+  global.window = {
+    requestAnimationFrame: request,
+    requestIdleCallback: request,
+    cancelAnimationFrame: (id) => events.push(['frame', id]),
+    cancelIdleCallback: (id) => events.push(['idle', id]),
+  };
+  t.after(() => {
+    delete global.window;
+  });
+  const frames = new FrameScheduler(assert.fail, assert.fail);
+  for (let i = 0; i < 2; i++) {
+    frames.request();
+    frames.offerPhysics(1000, 8, 1000, 1);
+  }
+  frames.dispose();
+  frames.dispose();
+  callbacks[0](1008);
+  callbacks[1]({ timeRemaining: () => 10 });
+  frames.request();
+  frames.offerPhysics(1008, 8, 1000, 1);
+  assert.equal(callbacks.length, 2);
+  assert.deepEqual(events, [
+    ['frame', 0],
+    ['idle', 0],
+  ]);
 });

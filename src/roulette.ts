@@ -24,6 +24,7 @@ import { RaceStandings } from './raceStandings';
 import { RankRenderer } from './rankRenderer';
 import { type ReplayDescriptor, type RouletteState, type ThemeName, validateReplayDescriptor } from './replay';
 import { bindCanvasInput } from './roulette/canvasInput';
+import { FrameScheduler } from './roulette/frameScheduler';
 import { RoundHistory } from './roulette/roundHistory';
 import { installRound, roundRequest, spawnZoom } from './roulette/roundSetup';
 import { advanceSharedReplay } from './roulette/sharedReplayCatchUp';
@@ -40,12 +41,6 @@ import type { UIObject } from './UIObject';
 import { bound } from './utils/bound.decorator';
 import type { Seed } from './utils/random';
 import { VideoRecorder } from './utils/videoRecorder';
-
-// The solver is only expensive enough to move off the frame callback in
-// dense races. Leave shorter idle slots for input and browser work.
-const MIN_IDLE_MARBLES = 256;
-const MIN_IDLE_MS = 3;
-const TARGET_FRAME_MS = 1000 / 120;
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
@@ -112,12 +107,13 @@ export class Roulette extends EventTarget {
   private _sharedPreparedRound: SharedPreparedRound | null = null;
 
   private _lastTime?: number;
-  private _idleGeneration?: number;
-  private _nextFrameTime = 0;
   private _catchUp: AbortController | null = null;
-  private _updateFrameScheduled = false;
-  private _frameHandle: number | null = null;
-  private _idleHandle: number | null = null;
+  private readonly _frames = new FrameScheduler(
+    (time) => this._update(time),
+    (generation) => {
+      if (!this._catchUp) this._roundSession.prepareNextStep(generation);
+    }
+  );
   private readonly _stepCallbacks = this._createStepCallbacks();
 
   private _speed = 1;
@@ -213,10 +209,7 @@ export class Roulette extends EventTarget {
     this._disposed = true;
     this._removeFairnessListener();
     document.removeEventListener('visibilitychange', this._handleVisibilityChange);
-    if (this._frameHandle !== null) window.cancelAnimationFrame(this._frameHandle);
-    if (this._idleHandle !== null) window.cancelIdleCallback?.(this._idleHandle);
-    this._frameHandle = this._idleHandle = null;
-    this._updateFrameScheduled = false;
+    this._frames.dispose();
     this._catchUp?.abort();
     this._catchUp = null;
     this._sharedPreparedRound = null;
@@ -266,10 +259,7 @@ export class Roulette extends EventTarget {
     }
   }
 
-  @bound
   private _update(frameTime: number) {
-    this._updateFrameScheduled = false;
-    this._frameHandle = null;
     if (this._disposed) return;
     // Use the browser's presentation clock, including fractions of a millisecond.
     // A reset in another callback may be newer than this frame's timestamp.
@@ -299,36 +289,13 @@ export class Roulette extends EventTarget {
     this._render(alpha, renderStates);
     this._scheduleUpdateFrame();
 
-    // On fast displays a dense collision step can consume most of a frame.
-    // Offer it the post-paint idle slot, with the normal synchronous fallback.
-    if (
-      frameDelta > 0 &&
-      frameDelta <= 1000 / 90 &&
-      renderStates.marbles.length >= MIN_IDLE_MARBLES &&
-      this._roundSession.hasLiveRace &&
-      this._idleGeneration === undefined &&
-      typeof window.requestIdleCallback === 'function'
-    ) {
-      this._idleGeneration = this._roundSession.generation;
-      this._nextFrameTime = frameTime + Math.min(TARGET_FRAME_MS, frameDelta);
-      this._idleHandle = window.requestIdleCallback(this._preparePhysicsStep);
+    if (this._roundSession.hasLiveRace) {
+      this._frames.offerPhysics(frameTime, frameDelta, renderStates.marbles.length, this._roundSession.generation);
     }
   }
 
-  @bound
-  private _preparePhysicsStep(deadline: IdleDeadline): void {
-    this._idleHandle = null;
-    const generation = this._idleGeneration;
-    this._idleGeneration = undefined;
-    if (this._disposed || generation === undefined || this._catchUp || document.hidden) return;
-    if (Math.min(deadline.timeRemaining(), this._nextFrameTime - performance.now()) < MIN_IDLE_MS) return;
-    this._roundSession.prepareNextStep(generation);
-  }
-
   private _scheduleUpdateFrame(): void {
-    if (this._disposed || this._updateFrameScheduled) return;
-    this._updateFrameScheduled = true;
-    this._frameHandle = window.requestAnimationFrame(this._update);
+    this._frames.request();
   }
 
   private _createStepCallbacks(
