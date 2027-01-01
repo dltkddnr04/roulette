@@ -42,6 +42,7 @@ import {
   isFairnessInputError,
 } from './fairness/errors';
 import { createBaseEvent } from './fairness/events';
+import { LocalRosterInputs } from './fairness/inputs';
 import { FairnessJournal, loadHistorySnapshot } from './fairness/journal';
 import { acquireFairnessDrawLock, type FairnessDrawOwnership, supportsFairnessDrawLock } from './fairness/ownership';
 import { isFairnessMode, ProfileDirectory } from './fairness/profiles';
@@ -59,7 +60,6 @@ import {
   participantNameKey,
   RosterBindings,
   type SyncedEntry,
-  sameStrings,
 } from './fairness/roster';
 import { SearchCache, type SearchCandidate } from './fairness/searchCache';
 import { settleClaim, strictPolicyStillCurrent } from './fairness/settlement';
@@ -112,8 +112,7 @@ export class FairnessCoordinator {
   private foreignActiveDraw = false;
 
   private readonly history = new FairnessJournal();
-  private currentInputs: string[] = [];
-  private participantInputsDirty = false;
+  private readonly inputs = new LocalRosterInputs();
   private readonly bindings = new RosterBindings();
   // Origin locks serialize tabs. Keep local lock acquisition ordered
   // separately from in-lock history writes to avoid re-entrant waits.
@@ -164,6 +163,7 @@ export class FairnessCoordinator {
   dispose(): Promise<void> {
     if (this.shutdown) return this.shutdown;
     this.operationToken++;
+    this.inputs.cancel();
     this.search.dispose();
     if (this.recoveryRetryTimer !== null) clearTimeout(this.recoveryRetryTimer);
     this.recoveryRetryTimer = null;
@@ -206,7 +206,12 @@ export class FairnessCoordinator {
     // explicit exception: its earlier sync may have lost a lock race, so
     // retry it once the foreign draw no longer owns the origin.
     const autoPrecompute =
-      !this.foreignActiveDraw && (this.participantInputsDirty || this.currentInputsMatchKnownParticipants());
+      !this.foreignActiveDraw &&
+      this.inputs.mayPrecompute(
+        this.history.projection,
+        this.history.manualRenames,
+        this.enabled || this.history.events.length > 0
+      );
     this.notifications.notify({ external: true, foreignActiveDraw: this.foreignActiveDraw, autoPrecompute });
   }
 
@@ -508,62 +513,20 @@ export class FairnessCoordinator {
     this.reservations.clear(discardReservations);
   }
 
-  private currentInputsMatchKnownParticipants(): boolean {
-    try {
-      const rows = parseFairnessEntries(this.currentInputs, this.enabled || this.history.events.length > 0);
-      // parseFairnessEntries skips malformed rows, so make that invalid-input
-      // case explicit instead of treating it as an empty participant set.
-      if (rows.length !== this.currentInputs.length) return false;
-
-      const known = new Set<string>();
-      for (const participant of this.history.projection.participants) {
-        known.add(participantNameKey(participant.displayName));
-        const pinned = this.history.manualRenames.get(participant.id);
-        if (pinned) known.add(participantNameKey(pinned));
-      }
-      return rows.every((row) => row.memberNames.every((name) => known.has(participantNameKey(name))));
-    } catch {
-      return false;
-    }
+  setCurrentParticipantInputs(inputs: readonly string[], suppressSync = false, skipInvalidation = false): void {
+    if (this.shutdown || !this.inputs.update(inputs, suppressSync) || suppressSync) return;
+    if (!skipInvalidation) this.invalidateStart();
+    if (this.enabled) this.syncInputEdit();
   }
 
-  setCurrentParticipantInputs(inputs: readonly string[], suppressSync = false, skipInvalidation = false): void {
-    const nextInputs = [...inputs];
-    const changed = !sameStrings(this.currentInputs, nextInputs);
-    this.currentInputs = nextInputs;
-    if (suppressSync) {
-      // Replay/bootstrap restoration is an authoritative caller-owned
-      // snapshot, not a user mutation that should be retried after a peer
-      // notification.
-      if (changed) this.participantInputsDirty = false;
-      return;
-    }
-    if (changed) {
-      this.participantInputsDirty = true;
-      if (!skipInvalidation) this.invalidateStart();
-    }
-    if (!this.enabled) return;
-
-    if (!changed) return;
-
-    const generation = this.search.generation;
-    const inputSnapshot = nextInputs;
-
-    void this.syncCurrentParticipants(
-      false,
-      inputSnapshot,
-      undefined,
-      this.enabled || this.history.events.length > 0,
-      generation
-    )
-      .then(() => {
-        if (sameStrings(this.currentInputs, inputSnapshot)) this.participantInputsDirty = false;
-      })
-      .catch((error) => {
-        if (error instanceof FairnessCancelledError) return;
+  private syncInputEdit() {
+    this.inputs.syncEdit(
+      (snapshot) => this.syncCurrentParticipants(false, snapshot, undefined, true, this.search.generation),
+      (error) => {
         if (isFairnessInputError(error)) this.error = getErrorMessage(error);
         else this.markUnavailable(error);
-      });
+      }
+    );
   }
 
   async setEnabled(enabled: boolean): Promise<void> {
@@ -573,6 +536,7 @@ export class FairnessCoordinator {
     if (enabled === this.enabled && (!enabled || this.available)) return;
     const notificationSequence = this.notifications.revision;
     if (!enabled) {
+      this.inputs.cancel();
       this.invalidateSearchState();
       this.enabled = false;
       writeLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY, 'false');
@@ -592,11 +556,15 @@ export class FairnessCoordinator {
       // enabled state.
       writeLocalStorage(FAIRNESS_ENABLED_STORAGE_KEY, 'true');
       const generation = this.search.generation;
-      await this.syncCurrentParticipants(false, this.currentInputs, undefined, true, generation);
+      const snapshot = this.inputs.values;
+      await this.syncCurrentParticipants(false, snapshot, undefined, true, generation);
+      this.inputs.synced(snapshot);
       if (!this.enabled || this.shutdown) return;
       this.search.executor.warmUp();
       if (this.notifications.revision === notificationSequence) this.notifyStateChanged();
     } catch (error) {
+      if (error instanceof FairnessStateBusyError && this.enabled && !this.shutdown && request === this.enableRequest)
+        this.syncInputEdit();
       if (error instanceof FairnessCancelledError || this.shutdown || (!this.enabled && request !== this.enableRequest))
         return;
       if (isFairnessInputError(error)) {
@@ -710,7 +678,7 @@ export class FairnessCoordinator {
     this.invalidateSearchState(false);
     this.history.reset();
     this.bindings.reset();
-    this.participantInputsDirty = true;
+    this.inputs.changedProfile();
     this.reservations.claimed.clear();
     this.loaded = false;
     this.available = false;
@@ -812,7 +780,7 @@ export class FairnessCoordinator {
       await this.ensureOperational();
       await this.syncCurrentParticipants(
         false,
-        this.currentInputs,
+        this.inputs.values,
         undefined,
         this.enabled || this.history.events.length > 0,
         undefined,
@@ -875,6 +843,7 @@ export class FairnessCoordinator {
   }
 
   async clearData(): Promise<void> {
+    this.inputs.cancel();
     this.invalidateStart();
     await this.ensureLoaded();
     if (!this.available) throw new Error(this.error ?? DEFAULT_RECENT_ERROR);
@@ -1208,7 +1177,7 @@ export class FairnessCoordinator {
 
   private async syncCurrentParticipants(
     force = false,
-    inputs: readonly string[] = this.currentInputs,
+    inputs: readonly string[] = this.inputs.values,
     token?: number,
     parseGroups = this.enabled || this.history.events.length > 0,
     generation?: number,
@@ -1271,7 +1240,7 @@ export class FairnessCoordinator {
       undefined,
       generation
     );
-    if (sameStrings(this.currentInputs, request.participantInputs)) this.participantInputsDirty = false;
+    this.inputs.synced(request.participantInputs);
     this.search.assertCurrent(generation);
     if (token !== undefined) this.assertCurrent(token);
 
@@ -1728,6 +1697,7 @@ export class FairnessCoordinator {
   }
 
   private markUnavailable(error: unknown): void {
+    this.inputs.cancel();
     this.available = false;
     this.enabled = false;
     this.error = getErrorMessage(error);

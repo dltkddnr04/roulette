@@ -261,3 +261,75 @@ test('concurrent identical callers share one physical reservation write', async 
   assert.equal(new Set(plans.map((plan) => plan.reservationId)).size, 1);
   await coordinator.dispose();
 });
+
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+async function contendedInputs(t) {
+  const { coordinator, store } = await setup({}, 'none');
+  t.after(() => coordinator.dispose());
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const original = coordinator.acquireFairnessDrawOwnership.bind(coordinator);
+  let busy = true;
+  let attempts = 0;
+  coordinator.acquireFairnessDrawOwnership = async (...args) => {
+    attempts++;
+    return busy ? null : original(...args);
+  };
+  return {
+    coordinator,
+    store,
+    attempts: () => attempts,
+    release: () => {
+      busy = false;
+    },
+  };
+}
+
+test('a busy peer that publishes no change does not lose the latest input edit', async (t) => {
+  const { coordinator, attempts, release } = await contendedInputs(t);
+  coordinator.setCurrentParticipantInputs(['A', 'B', 'C']);
+  await flush();
+  assert.equal(attempts(), 1);
+  release();
+  t.mock.timers.tick(100);
+  await flush();
+  assert.deepEqual(
+    (await coordinator.getState()).participants.map((p) => p.displayName),
+    ['A', 'B', 'C']
+  );
+  assert.equal(attempts(), 2);
+});
+
+for (const action of ['edit', 'restore', 'same-restore', 'clear', 'disable', 'dispose']) {
+  test(`a pending busy retry cannot outlive ${action}`, async (t) => {
+    const { coordinator, store, release, attempts } = await contendedInputs(t);
+    coordinator.setCurrentParticipantInputs(['A', 'B', 'Stale']);
+    await flush();
+    release();
+    if (action === 'edit') coordinator.setCurrentParticipantInputs(['A', 'B', 'New']);
+    if (action === 'restore') coordinator.setCurrentParticipantInputs(['A', 'B', 'Replay'], true);
+    if (action === 'clear') await coordinator.clearData();
+    if (action === 'same-restore') coordinator.setCurrentParticipantInputs(['A', 'B', 'Stale'], true);
+    if (action === 'disable') await coordinator.setEnabled(false);
+    if (action === 'dispose') await coordinator.dispose();
+    await flush();
+    const calls = attempts();
+    t.mock.timers.tick(20000);
+    await flush();
+    assert.equal(attempts(), calls);
+    const discoveries = (await store.load())
+      .filter((event) => event.type === 'participantDiscovered')
+      .map((event) => event.displayName);
+    assert.deepEqual(discoveries, action === 'clear' ? [] : action === 'edit' ? ['A', 'B', 'New'] : ['A', 'B']);
+  });
+}
+
+test('persistent contention bounds retries and never disables Fair mode', async (t) => {
+  const { coordinator, attempts } = await contendedInputs(t);
+  coordinator.setCurrentParticipantInputs(['A', 'B', 'C']);
+  for (let i = 0; i < 12; i++) {
+    await flush();
+    t.mock.timers.tick(60000);
+  }
+  assert.ok(attempts() > 1 && attempts() <= 5);
+  assert.equal((await coordinator.getState()).enabled, true);
+});
