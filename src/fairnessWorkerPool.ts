@@ -4,6 +4,9 @@ import type { Seed } from './utils/random';
 export const MAX_FAIRNESS_WORKERS = 4;
 export const DEFAULT_FAIRNESS_WORKERS = 3;
 const FAIRNESS_WORKER_WARMUP_DELAY_MS = 16;
+// Only protocol acknowledgements have a deadline. A simulation is bounded
+// by physics steps, never by wall time or device speed.
+const CONTROL_RESPONSE_TIMEOUT_MS = 30_000;
 
 export type FairnessWorkerPlan = Readonly<{
   planId: string;
@@ -34,6 +37,7 @@ export type FairnessWorkerPoolLike = Readonly<{
   configurePlan?: (plan: FairnessWorkerPlan) => Promise<string>;
   runPlan?: (planId: string, seed: Seed, options: FairnessWorkerPoolPlanRunOptions) => Promise<readonly number[]>;
   dropPlan?: (planId: string) => void;
+  dispose?: () => void;
 }>;
 
 export class WorkerPoolUnavailableError extends Error {
@@ -80,6 +84,7 @@ type Job = {
   id: string;
   request?: HeadlessSimulationRequest;
   planId?: string;
+  planVersion?: number;
   seed?: Seed;
   attemptIndex?: number;
   stepLimit: number;
@@ -89,6 +94,7 @@ type Job = {
   slot: WorkerSlot | null;
   removeAbortListener: (() => void) | null;
   settled: boolean;
+  dispatched: boolean;
 };
 
 type RegisteredPlan = {
@@ -117,6 +123,7 @@ type WorkerSlot = {
   ready: boolean;
   alive: boolean;
   job: Job | null;
+  controlTimeout: ReturnType<typeof setTimeout> | null;
   initialization: Promise<void>;
   resolveInitialization: (() => void) | null;
   rejectInitialization: ((error: unknown) => void) | null;
@@ -179,6 +186,7 @@ export class FairnessWorkerPool {
   private rejectReady: ((error: unknown) => void) | null = null;
   private failure: WorkerPoolUnavailableError | null = null;
   private workerSpawnScheduled = false;
+  private cancelScheduledSpawn: (() => void) | null = null;
   private planEpoch = 0;
 
   constructor() {
@@ -191,6 +199,11 @@ export class FairnessWorkerPool {
 
   async warmUp(): Promise<void> {
     await this.ensureReady();
+  }
+
+  /** Release workers and reject outstanding work. Safe to call more than once. */
+  dispose(): void {
+    this.failPool(new WorkerPoolUnavailableError('Fairness worker pool is disposed'));
   }
 
   waitForReadyConcurrency(minimum: number, signal?: AbortSignal): Promise<void> {
@@ -258,6 +271,8 @@ export class FairnessWorkerPool {
     await this.ensureReady();
     if (this.failure) throw this.failure;
     await Promise.all(this.slots.filter((slot) => slot.ready && slot.alive).map((slot) => this.startPlanSync(slot)));
+    if (this.failure) throw this.failure;
+    if (this.plans.get(plan.planId) !== registered) throw new HeadlessSimulationCancelledError();
     return plan.planId;
   }
 
@@ -267,13 +282,15 @@ export class FairnessWorkerPool {
     if (!this.supported) {
       throw this.failPool(new WorkerPoolUnavailableError('Web Workers are unavailable'));
     }
-    if (!this.plans.has(planId)) throw new Error(`Fairness plan is not configured: ${planId}`);
-    await this.ensureReady();
-    if (options.signal?.aborted) throw new HeadlessSimulationCancelledError();
-    if (!this.plans.has(planId)) throw new Error(`Fairness plan is not configured: ${planId}`);
+    const registration = this.plans.get(planId);
+    if (!registration) throw new Error(`Fairness plan is not configured: ${planId}`);
+    await this.waitForInitialization(options.signal);
+    if (options.signal?.aborted || registration !== this.plans.get(planId))
+      throw new HeadlessSimulationCancelledError();
 
     return this.enqueueJob({
       planId,
+      planVersion: registration.version,
       seed,
       attemptIndex: options.attemptIndex,
       stepLimit: options.stepLimit,
@@ -287,13 +304,8 @@ export class FairnessWorkerPool {
     this.slots.forEach((slot) => {
       if (!slot.alive) return;
       slot.configuredPlans.delete(planId);
-      const pendingConfiguration = slot.pendingPlans.get(planId);
-      if (pendingConfiguration) {
-        slot.pendingPlans.delete(planId);
-        // A drop is an intentional invalidation. Resolve the transport wait so
-        // its caller can observe the missing plan and settle its job normally.
-        pendingConfiguration.resolve();
-      }
+      // Keep an in-flight acknowledgement until it arrives. The wire response
+      // contains only the plan ID, so a replacement must wait for this ack.
       if (slot.ready) {
         slot.plansSynchronized = false;
         try {
@@ -311,7 +323,7 @@ export class FairnessWorkerPool {
   async run(request: HeadlessSimulationRequest, options: FairnessWorkerPoolRunOptions): Promise<readonly number[]> {
     const signal = options.signal;
     if (signal?.aborted) throw new HeadlessSimulationCancelledError();
-    await this.ensureReady();
+    await this.waitForInitialization(signal);
     if (signal?.aborted) throw new HeadlessSimulationCancelledError();
 
     return this.enqueueJob({ request, stepLimit: options.stepLimit, signal });
@@ -320,6 +332,7 @@ export class FairnessWorkerPool {
   private enqueueJob(input: {
     request?: HeadlessSimulationRequest;
     planId?: string;
+    planVersion?: number;
     seed?: Seed;
     attemptIndex?: number;
     stepLimit: number;
@@ -330,6 +343,7 @@ export class FairnessWorkerPool {
         id: `fairness-job-${this.nextJobId++}`,
         request: input.request,
         planId: input.planId,
+        planVersion: input.planVersion,
         seed: input.seed,
         attemptIndex: input.attemptIndex,
         stepLimit: input.stepLimit,
@@ -339,6 +353,7 @@ export class FairnessWorkerPool {
         slot: null,
         removeAbortListener: null,
         settled: false,
+        dispatched: false,
       };
       if (input.signal) {
         const onAbort = () => this.cancel(job);
@@ -378,6 +393,26 @@ export class FairnessWorkerPool {
     return this.readyPromise;
   }
 
+  private waitForInitialization(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return Promise.reject(new HeadlessSimulationCancelledError());
+    const ready = this.ensureReady();
+    if (!signal || this.readyConcurrency > 0) return ready;
+    return new Promise<void>((resolve, reject) => {
+      const onAbort = () => reject(new HeadlessSimulationCancelledError());
+      signal?.addEventListener('abort', onAbort, { once: true });
+      void ready.then(
+        () => {
+          signal?.removeEventListener('abort', onAbort);
+          resolve();
+        },
+        (error: unknown) => {
+          signal?.removeEventListener('abort', onAbort);
+          reject(error);
+        }
+      );
+    });
+  }
+
   private createWorkerSlot(): void {
     if (this.failure || this.slots.length >= this.concurrency) return;
 
@@ -405,6 +440,7 @@ export class FairnessWorkerPool {
       alive: true,
       job: null,
       initialization,
+      controlTimeout: null,
       resolveInitialization,
       rejectInitialization,
       configuredPlans: new Map(),
@@ -413,6 +449,7 @@ export class FairnessWorkerPool {
       planSyncPromise: null,
     };
     this.slots.push(slot);
+    this.updateControlTimeout(slot);
     worker.onmessage = (event: MessageEvent<unknown>) => this.handleMessage(slot, event.data);
     worker.onerror = () => {
       this.handleWorkerFailure(
@@ -420,6 +457,25 @@ export class FairnessWorkerPool {
         new WorkerPoolUnavailableError(slot.ready ? 'Fairness worker failed' : 'Fairness worker could not initialize')
       );
     };
+    worker.onmessageerror = () => {
+      this.handleWorkerFailure(slot, new WorkerPoolUnavailableError('Fairness worker message could not be read'));
+    };
+  }
+
+  private updateControlTimeout(slot: WorkerSlot): void {
+    const waiting = slot.alive && (!slot.ready || slot.pendingPlans.size > 0 || slot.job?.settled);
+    if (!waiting && slot.controlTimeout !== null) {
+      clearTimeout(slot.controlTimeout);
+      slot.controlTimeout = null;
+    }
+    if (waiting && slot.controlTimeout === null) {
+      slot.controlTimeout = setTimeout(() => {
+        this.handleWorkerFailure(
+          slot,
+          new WorkerPoolUnavailableError('Fairness worker stopped acknowledging commands')
+        );
+      }, CONTROL_RESPONSE_TIMEOUT_MS);
+    }
   }
 
   private scheduleAdditionalWorker(): void {
@@ -429,16 +485,23 @@ export class FairnessWorkerPool {
 
     const spawn = () => {
       this.workerSpawnScheduled = false;
+      this.cancelScheduledSpawn = null;
       if (this.failure || this.slots.length >= this.concurrency) return;
       if (this.slots.some((slot) => !slot.alive || !slot.ready)) return;
       this.createWorkerSlot();
     };
 
-    const idleScheduler = (globalThis as unknown as { requestIdleCallback?: (callback: () => void) => unknown })
-      .requestIdleCallback;
-    if (typeof idleScheduler === 'function') idleScheduler(spawn);
-    else if (typeof setTimeout === 'function') setTimeout(spawn, FAIRNESS_WORKER_WARMUP_DELAY_MS);
-    else void Promise.resolve().then(spawn);
+    const idle = globalThis as unknown as {
+      requestIdleCallback?: (callback: () => void) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof idle.requestIdleCallback === 'function') {
+      const id = idle.requestIdleCallback(spawn);
+      this.cancelScheduledSpawn = () => idle.cancelIdleCallback?.(id);
+    } else if (typeof setTimeout === 'function') {
+      const id = setTimeout(spawn, FAIRNESS_WORKER_WARMUP_DELAY_MS);
+      this.cancelScheduledSpawn = () => clearTimeout(id);
+    } else void Promise.resolve().then(spawn);
   }
 
   private startPlanSync(slot: WorkerSlot): Promise<void> {
@@ -503,6 +566,7 @@ export class FairnessWorkerPool {
     });
     void promise.catch(() => undefined);
     slot.pendingPlans.set(registered.plan.planId, { version: registered.version, promise, resolve, reject });
+    this.updateControlTimeout(slot);
     try {
       slot.worker.postMessage({
         type: 'configurePlan',
@@ -518,50 +582,19 @@ export class FairnessWorkerPool {
   private async dispatchJob(slot: WorkerSlot, job: Job): Promise<void> {
     try {
       if (job.planId !== undefined) {
-        const registered = this.plans.get(job.planId);
-        if (!registered) {
-          this.releaseJob(slot, job);
-          this.finishJob(
-            job,
-            job.signal?.aborted
-              ? new HeadlessSimulationCancelledError()
-              : new Error(`Fairness plan is not configured: ${job.planId}`)
-          );
-          this.pump();
-          return;
+        // The plan registry may change at any await. Only send a seed once
+        // this slot has acknowledged the exact version bound at enqueue.
+        while (!slot.plansSynchronized || slot.configuredPlans.get(job.planId) !== job.planVersion) {
+          if (this.plans.get(job.planId)?.version !== job.planVersion) {
+            this.releaseJob(slot, job);
+            this.finishJob(job, new HeadlessSimulationCancelledError());
+            this.pump();
+            return;
+          }
+          await this.startPlanSync(slot);
+          if (this.failure || job.settled || slot.job !== job) return;
         }
-        await this.startPlanSync(slot);
-        if (this.failure || job.settled || slot.job !== job) return;
-        const current = this.plans.get(job.planId);
-        if (!current) {
-          this.releaseJob(slot, job);
-          this.finishJob(
-            job,
-            job.signal?.aborted
-              ? new HeadlessSimulationCancelledError()
-              : new Error(`Fairness plan is not configured: ${job.planId}`)
-          );
-          this.pump();
-          return;
-        }
-        await this.ensurePlanForSlot(slot, current);
-        if (this.failure || job.settled || slot.job !== job) return;
-        // A plan may have been registered while the slot was waiting for its
-        // requested plan. Re-check the full registry immediately before the
-        // run so late registrations are also acknowledged first.
-        await this.startPlanSync(slot);
-        if (this.failure || job.settled || slot.job !== job) return;
-        if (!this.plans.has(job.planId)) {
-          this.releaseJob(slot, job);
-          this.finishJob(
-            job,
-            job.signal?.aborted
-              ? new HeadlessSimulationCancelledError()
-              : new Error(`Fairness plan is not configured: ${job.planId}`)
-          );
-          this.pump();
-          return;
-        }
+        job.dispatched = true;
         slot.worker.postMessage({
           type: 'run',
           jobId: job.id,
@@ -579,6 +612,7 @@ export class FairnessWorkerPool {
         this.pump();
         return;
       }
+      job.dispatched = true;
       slot.worker.postMessage({ type: 'run', jobId: job.id, request: job.request, stepLimit: job.stepLimit });
     } catch (error) {
       if (this.failure || job.settled) return;
@@ -599,8 +633,8 @@ export class FairnessWorkerPool {
           this.finishJob(candidate, new HeadlessSimulationCancelledError());
           continue;
         }
-        if (candidate.planId !== undefined && !this.plans.has(candidate.planId)) {
-          this.finishJob(candidate, new Error(`Fairness plan is not configured: ${candidate.planId}`));
+        if (candidate.planId !== undefined && this.plans.get(candidate.planId)?.version !== candidate.planVersion) {
+          this.finishJob(candidate, new HeadlessSimulationCancelledError());
           continue;
         }
         job = candidate;
@@ -617,10 +651,20 @@ export class FairnessWorkerPool {
   private cancel(job: Job): void {
     if (job.settled) return;
     if (job.slot) {
+      const slot = job.slot;
+      if (!job.dispatched) {
+        this.releaseJob(slot, job);
+        this.finishJob(job, new HeadlessSimulationCancelledError());
+        this.pump();
+        return;
+      }
       try {
-        job.slot.worker.postMessage({ type: 'cancel', jobId: job.id });
+        slot.worker.postMessage({ type: 'cancel', jobId: job.id });
+        // Keep the slot occupied until the worker acknowledges the cancellation.
+        this.finishJob(job, new HeadlessSimulationCancelledError());
+        this.updateControlTimeout(slot);
       } catch {
-        this.handleWorkerFailure(job.slot, new WorkerPoolUnavailableError('Fairness worker rejected cancellation'));
+        this.handleWorkerFailure(slot, new WorkerPoolUnavailableError('Fairness worker rejected cancellation'));
       }
       return;
     }
@@ -638,6 +682,7 @@ export class FairnessWorkerPool {
     if (message.type === 'ready') {
       if (slot.ready) return;
       slot.ready = true;
+      this.updateControlTimeout(slot);
       slot.resolveInitialization?.();
       slot.resolveInitialization = null;
       slot.rejectInitialization = null;
@@ -659,6 +704,7 @@ export class FairnessWorkerPool {
       return;
     }
     if (message.type === 'fatal') {
+      if (message.jobId && slot.job?.id !== message.jobId) return;
       const staleJob = message.jobId ? (slot.job?.id === message.jobId ? slot.job : null) : null;
       if (staleJob?.signal?.aborted) {
         this.releaseJob(slot, staleJob);
@@ -680,6 +726,7 @@ export class FairnessWorkerPool {
       const pending = slot.pendingPlans.get(message.planId);
       if (!pending) return;
       slot.pendingPlans.delete(message.planId);
+      this.updateControlTimeout(slot);
       const registered = this.plans.get(message.planId);
       if (registered && registered.version === pending.version) {
         slot.configuredPlans.set(message.planId, pending.version);
@@ -696,8 +743,7 @@ export class FairnessWorkerPool {
     }
     if (!slot.job || slot.job.id !== message.jobId) return;
     const job = slot.job;
-    slot.job = null;
-    job.slot = null;
+    this.releaseJob(slot, job);
     if (job.signal?.aborted || message.type === 'cancelled') {
       this.finishJob(job, new HeadlessSimulationCancelledError());
     } else if (message.type === 'result') {
@@ -738,6 +784,11 @@ export class FairnessWorkerPool {
   private failPool(error: unknown): WorkerPoolUnavailableError {
     if (this.failure) return this.failure;
     this.failure = error instanceof WorkerPoolUnavailableError ? error : new WorkerPoolUnavailableError();
+    this.cancelScheduledSpawn?.();
+    this.cancelScheduledSpawn = null;
+    this.workerSpawnScheduled = false;
+    this.plans.clear();
+    this.planEpoch++;
     this.rejectReady?.(this.failure);
     this.resolveReady = null;
     this.rejectReady = null;
@@ -745,6 +796,7 @@ export class FairnessWorkerPool {
 
     this.slots.forEach((currentSlot) => {
       currentSlot.alive = false;
+      this.updateControlTimeout(currentSlot);
       currentSlot.rejectInitialization?.(this.failure);
       currentSlot.resolveInitialization = null;
       currentSlot.rejectInitialization = null;
@@ -759,12 +811,14 @@ export class FairnessWorkerPool {
       }
       currentSlot.worker.onmessage = null;
       currentSlot.worker.onerror = null;
+      currentSlot.worker.onmessageerror = null;
       try {
         currentSlot.worker.terminate();
       } catch {
         // The worker is already unusable; termination is best effort.
       }
     });
+    this.slots.length = 0;
     while (this.pending.length) {
       const job = this.pending.shift()!;
       this.finishJob(job, job.signal?.aborted ? new HeadlessSimulationCancelledError() : this.failure);
@@ -775,6 +829,7 @@ export class FairnessWorkerPool {
   private releaseJob(slot: WorkerSlot, job: Job): void {
     if (slot.job === job) slot.job = null;
     if (job.slot === slot) job.slot = null;
+    if (slot.controlTimeout !== null) this.updateControlTimeout(slot);
   }
 
   private finishJob(job: Job, error: unknown, result?: readonly number[]): void {
