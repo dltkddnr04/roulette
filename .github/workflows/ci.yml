@@ -57,9 +57,11 @@ jobs:
         run: |
           pnpm run check:bundle
           ROOM_WORKER_BUNDLE=.wrangler/ci-bundle/cloudflare.js pnpm run test:worker
-      - name: Verify browser history read bounds and serial simulation
+      - name: Verify bounded history reads, replay and ordered seed search
         if: matrix.node == '26.x'
         run: |
+          pnpm run benchmark:search --runs 3
+          pnpm run benchmark:search --profile mobile --runs 3
           pnpm run benchmark:history --max-rows 128
           pnpm run benchmark:history --profile mobile --max-rows 128
           pnpm run benchmark:headless --count 10,100,256,500,1000 --runs 2 --advances 30000 --check-reference

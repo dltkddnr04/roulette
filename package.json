@@ -47,6 +47,7 @@
     "benchmark:history": "node scripts/benchmark-history.cjs",
     "benchmark:fairness": "node --expose-gc scripts/benchmark-fairness.cjs",
     "benchmark:room": "node scripts/benchmark-room.cjs",
+    "benchmark:search": "node scripts/benchmark-search.cjs",
     "benchmark:browser": "node scripts/benchmark-render.cjs",
     "benchmark:refresh": "node scripts/benchmark-refresh.cjs",
     "test": "node --test test/*.test.cjs",
