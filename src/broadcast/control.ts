@@ -48,9 +48,8 @@ const statuses: readonly StreamStatus[] = [
   'limited',
 ];
 
-export function parseSettings(source: Platform, input: unknown): StreamSettings | null {
-  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
-  const { chat, donation, multiply, step, wonPerUnit, cap, commands, participation, notifications } = input as Fields;
+function parseEntryRules(source: Platform, input: Fields): EntryRules | null {
+  const { chat, donation, multiply, step, wonPerUnit, cap } = input;
   if (
     typeof chat !== 'boolean' ||
     (chat && !platforms[source].chat) ||
@@ -66,34 +65,57 @@ export function parseSettings(source: Platform, input: unknown): StreamSettings 
     typeof cap !== 'number' ||
     !Number.isSafeInteger(cap) ||
     cap < 1 ||
-    cap > 1000 ||
-    (notifications !== undefined && typeof notifications !== 'boolean') ||
-    typeof commands !== 'string' ||
-    commands.length > 120 ||
-    /\p{Cc}/u.test(commands)
+    cap > 1000
   )
     return null;
-  const settings = {
+  return {
     chat,
     donation,
     multiply,
     step,
     cap,
-    commands,
     ...(wonPerUnit !== undefined && { wonPerUnit }),
-    ...(notifications !== undefined && { notifications }),
   };
-  if (participation === undefined) return settings;
+}
+
+function parseParticipation(
+  participation: unknown,
+  rules: EntryRules
+): Pick<EntryRules, 'chat' | 'donation'> | null | undefined {
+  if (participation === undefined) return undefined;
   if (!participation || typeof participation !== 'object' || Array.isArray(participation)) return null;
   const { chat: useChat, donation: useDonation } = participation as Fields;
   if (
     typeof useChat !== 'boolean' ||
     typeof useDonation !== 'boolean' ||
-    (useChat && !chat) ||
-    (useDonation && !donation)
+    (useChat && !rules.chat) ||
+    (useDonation && !rules.donation)
   )
     return null;
-  return { ...settings, participation: { chat: useChat, donation: useDonation } };
+  return { chat: useChat, donation: useDonation };
+}
+
+export function parseSettings(source: Platform, input: unknown): StreamSettings | null {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return null;
+  const fields = input as Fields;
+  const rules = parseEntryRules(source, fields);
+  const { commands, notifications } = fields;
+  if (
+    !rules ||
+    typeof commands !== 'string' ||
+    commands.length > 120 ||
+    /\p{Cc}/u.test(commands) ||
+    (notifications !== undefined && typeof notifications !== 'boolean')
+  )
+    return null;
+  const participation = parseParticipation(fields.participation, rules);
+  if (participation === null) return null;
+  return {
+    ...rules,
+    commands,
+    ...(notifications !== undefined && { notifications }),
+    ...(participation !== undefined && { participation }),
+  };
 }
 
 export function parseControl(value: Fields): StreamControl | null {
