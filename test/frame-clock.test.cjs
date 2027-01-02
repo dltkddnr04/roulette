@@ -71,6 +71,8 @@ test('high-refresh frames keep fractional time and schedule exactly one successo
 });
 
 test('reset, visibility and replay catch-up cannot charge a frame twice', (t) => {
+  // Use exactly representable frame timestamps across the visibility boundary.
+  t.mock.method(performance, 'now', () => 1000);
   const { game, frames, deltas } = setup(t);
   game._handleVisibilityChange();
   const reset = game._lastTime;
