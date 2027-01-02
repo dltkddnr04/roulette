@@ -1542,3 +1542,74 @@ test('a delayed platform logout cannot close a room resumed for QR entry', async
   await expectRoster(page, 'AfterLogout');
   await expect(page.locator('.shared-room-code')).toHaveText(code);
 });
+
+for (const source of ['chzzk', 'toonation']) {
+  test(`${source} filters video, test and replay before registration and donation caps`, async ({
+    page,
+    context,
+    baseURL,
+  }) => {
+    await fakeLogins(context, baseURL);
+    await openSettings(page);
+    await setBroadcast(page, true);
+    await link(page, source);
+    const dialog = page.locator('dialog.broadcast');
+    const video = dialog.getByRole('checkbox', { name: '영상 후원 포함' });
+    await expect(video).not.toBeChecked();
+    const cap = dialog.locator('#broadcast-cap');
+    await cap.fill('5');
+    await cap.press('Enter');
+    const frame = (id, media, flags = {}, name = 'Guest') => {
+      if (source === 'chzzk')
+        return (
+          '42' +
+          JSON.stringify([
+            'DONATION',
+            JSON.stringify({
+              channelId: 'owner',
+              donatorChannelId: name,
+              donatorNickname: name,
+              payAmount: '2000',
+              donationType: media ? 'VIDEO' : 'CHAT',
+              donationId: id,
+              ...flags,
+            }),
+          ])
+        );
+      const packet = JSON.parse(events.gift(id, name, 2000));
+      if (media) packet.content.video_info = { title: 'clip' };
+      return JSON.stringify({ ...packet, ...flags });
+    };
+    await provider(page, source, [
+      frame('v', true),
+      frame('fake', false, { isTest: true }, 'Never'),
+      frame('old', false, { replay: 1 }),
+      frame('normal', false),
+      frame('normal', false),
+    ]);
+    await expectRoster(page, 'Guest*2');
+    const cards = page.locator('.room-notification[data-kind=donation]');
+    await expect(cards).toHaveCount(1);
+    await video.check();
+    await expect
+      .poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('mbr_broadcast_rules_v1')).includeVideo))
+      .toBe(true);
+    await provider(page, source, [
+      frame('test', true, { test: true }, 'Never'),
+      frame('rerun', true, { isReplay: true }),
+      frame('v', true),
+      frame('v', true),
+    ]);
+    await expectRoster(page, 'Guest*4');
+    await expect(cards).toHaveCount(2);
+    await dialog.locator('#broadcast-donation').uncheck();
+    await expect(video).toBeDisabled();
+    await expect(video).toBeChecked();
+    await dialog.locator('#broadcast-donation').check();
+    await video.uncheck();
+    await provider(page, source, [frame('off', true, {}, 'Never'), frame('last', false)]);
+    await expectRoster(page, 'Guest*5');
+    await dialog.locator('.broadcast-stop').click();
+    await expect(video).toBeDisabled();
+  });
+}

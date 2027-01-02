@@ -24,6 +24,7 @@ function normalize(input: Partial<BroadcastPreferences>): BroadcastPreferences {
   return {
     chat: input.chat !== false,
     donation: input.donation !== false,
+    includeVideo: input.includeVideo === true,
     multiply: input.multiply === true,
     step: positive(input.step, 1_000_000_000, 1000),
     cap: positive(input.cap, 1000, 100),

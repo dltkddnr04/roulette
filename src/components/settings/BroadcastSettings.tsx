@@ -366,6 +366,13 @@ function EntrySettings({ host, state, snapshot }: ConnectedProps & { snapshot: R
           onChange={(donation) => host.configure({ donation })}
         />
         <div className="broadcast-gifts" aria-disabled={!donationEnabled}>
+          <SettingsToggle
+            id="broadcast-video"
+            label={t('Include video donations')}
+            checked={rules.includeVideo === true}
+            disabled={!donationEnabled || !live.some((id) => id === 'chzzk' || id === 'toonation')}
+            onChange={(includeVideo) => host.configure({ includeVideo })}
+          />
           <SettingsRow className="broadcast-basis" label={t('Marble allocation')}>
             <SegmentedControl
               label={t('Marble allocation')}

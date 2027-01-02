@@ -10,6 +10,7 @@ const { platformStatus, readBadgeHints, rememberBadge } = loadTypeScriptModule('
 const defaults = {
   chat: true,
   donation: true,
+  includeVideo: false,
   multiply: false,
   step: 1000,
   cap: 100,
@@ -34,9 +35,12 @@ test('broadcast defaults use the registered KRW rates and recover from malformed
   assert.equal(platforms.toonation.wonPerUnit, 1);
   assert.deepEqual(readBroadcastPreferences(), defaults);
   for (raw of ['{', 'null', '[]', '"text"', 'false']) assert.deepEqual(readBroadcastPreferences(), defaults);
+  raw = JSON.stringify({ cap: 14, multiply: true });
+  assert.deepEqual(readBroadcastPreferences(), { ...defaults, cap: 14, multiply: true });
   raw = JSON.stringify({
     chat: false,
     donation: 'false',
+    includeVideo: 'true',
     multiply: 'true',
     step: -1,
     cap: 1001,
@@ -57,6 +61,7 @@ test('customized rules round-trip through storage with an explicit credential-fr
   const input = {
     chat: false,
     donation: true,
+    includeVideo: true,
     multiply: true,
     step: 2500,
     cap: 42,
@@ -70,6 +75,7 @@ test('customized rules round-trip through storage with an explicit credential-fr
   const expected = {
     chat: false,
     donation: true,
+    includeVideo: true,
     multiply: true,
     step: 2500,
     cap: 42,
@@ -130,4 +136,14 @@ test('badge expiry is bounded and a delayed status check cannot undo a later cha
   assert.deepEqual(readBadgeHints(), ['twitch']);
   clock.mock.mockImplementation(() => expiry + 1000);
   assert.deepEqual(readBadgeHints(), []);
+});
+
+test('stream settings accept legacy rules but require an explicit boolean for video donations', () => {
+  const { parseSettings } = loadTypeScriptModule('src/broadcast/control.ts');
+  const legacy = { chat: false, donation: true, multiply: false, step: 1000, cap: 4, commands: '' };
+  for (const source of ['chzzk', 'toonation']) {
+    assert.deepEqual(parseSettings(source, legacy), legacy);
+    assert.equal(parseSettings(source, { ...legacy, includeVideo: true }).includeVideo, true);
+    assert.equal(parseSettings(source, { ...legacy, includeVideo: 'true' }), null);
+  }
 });
