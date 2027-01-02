@@ -1826,3 +1826,61 @@ test('a delayed scheduling alarm never publishes a scheduled round after cancell
     false
   );
 });
+
+test('a live browser receipt survives two room wakes without reauth or leaking the vault proof to QR', async (t) => {
+  const site = 'https://example.test';
+  let proof;
+  const vault = {
+    async remember(secret) {
+      proof = secret;
+    },
+  };
+  const fixture = makeRoom({ BROADCAST_ORIGIN: site, BROADCAST_VAULT: { getByName: () => vault } });
+  await fixture.create();
+  const host = fixture.socket(),
+    guest = fixture.socket();
+  const tab = 'd'.repeat(32),
+    id = 'a'.repeat(32);
+  await fixture.hello(host, { role: 'host', hostToken: 'host-secret', broadcastSession: tab });
+  await fixture.hello(guest, { role: 'guest', displayName: 'QR' });
+  const base = { type: 'host.broadcast', source: 'toonation', id };
+  const settings = { chat: false, donation: true, multiply: true, step: 1000, cap: 4, commands: '!join' };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('{"payload":"sample-session"}'));
+  await sendRoom(fixture, host, {
+    ...base,
+    action: 'start',
+    settings,
+    overlay: 'https://toon.at/widget/alertbox/sample',
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  const { epoch } = host.messages.find((m) => m.op === 'open');
+  const direct = (packet) => ({ ...base, action: 'direct', epoch, packet });
+  await sendRoom(fixture, host, direct({ op: 'rpc', method: 'socket', seq: 1, data: {} }));
+  await new Promise((resolve) => setImmediate(resolve));
+  await sendRoom(fixture, host, direct({ op: 'ready' }));
+  const response = await fixture.room.fetch(
+    new Request(`${site}/internal/broadcast/toonation/remember`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer host-secret', 'X-Room-Session': tab },
+      body: JSON.stringify({ id }),
+    })
+  );
+  assert.equal(response.status, 204);
+  assert.equal(proof.length, 43);
+  assert.ok(host.attachment.privateStreams.includes(proof));
+  const event = direct({
+    op: 'event',
+    event: { type: 'donation', userId: 'viewer', eventId: 'receipt:123', displayName: 'Viewer', amount: 2000 },
+  });
+  for (let i = 0; i < 2; i++) {
+    const room = fixture.wake();
+    await sendRoom({ room }, guest, event);
+    assert.equal(guest.messages.at(-1).code, 'not_authenticated');
+    await sendRoom({ room }, host, event);
+    await room.streams.flush();
+    assert.equal(fixture.state().participants.find((p) => p.source === 'toonation')?.marbles, 2);
+    assert.equal(fetch.mock.callCount(), 1);
+  }
+  assert.ok(!JSON.stringify([fixture.state(), guest.attachment, guest.messages, host.messages]).includes(proof));
+  assert.ok(!JSON.stringify(guest.messages).includes('sample-session'));
+});
