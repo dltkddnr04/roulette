@@ -313,6 +313,7 @@ export class BroadcastHost {
       chat,
       donation,
       includeVideo: rules.includeVideo === true,
+      includeAdBalloon: rules.includeAdBalloon === true,
       multiply: rules.multiply,
       cap: rules.cap,
       step: rules.step,

@@ -49,7 +49,7 @@ const statuses: readonly StreamStatus[] = [
 ];
 
 function parseEntryRules(source: Platform, input: Fields): EntryRules | null {
-  const { chat, donation, includeVideo, multiply, step, wonPerUnit, cap } = input;
+  const { chat, donation, includeVideo, includeAdBalloon, multiply, step, wonPerUnit, cap } = input;
   if (
     typeof chat !== 'boolean' ||
     (chat && !platforms[source].chat) ||
@@ -57,6 +57,7 @@ function parseEntryRules(source: Platform, input: Fields): EntryRules | null {
     (donation && !platforms[source].donation) ||
     !(chat || donation) ||
     (includeVideo !== undefined && typeof includeVideo !== 'boolean') ||
+    (includeAdBalloon !== undefined && typeof includeAdBalloon !== 'boolean') ||
     typeof multiply !== 'boolean' ||
     typeof step !== 'number' ||
     !Number.isSafeInteger(step) ||
@@ -73,6 +74,7 @@ function parseEntryRules(source: Platform, input: Fields): EntryRules | null {
     chat,
     donation,
     ...(includeVideo !== undefined && { includeVideo }),
+    ...(includeAdBalloon !== undefined && { includeAdBalloon }),
     multiply,
     step,
     cap,

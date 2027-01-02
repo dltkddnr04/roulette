@@ -20,6 +20,16 @@ export const platforms = {
     auth: 'oauth',
     publicClient: false,
   },
+  soop: {
+    label: 'SOOP',
+    badgeColor: '#1673e6',
+    chat: true,
+    donation: true,
+    unit: 'Star Balloon',
+    wonPerUnit: 100,
+    auth: 'oauth',
+    publicClient: false,
+  },
   toonation: {
     label: 'Toonation',
     badgeColor: '#519cff',

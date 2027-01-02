@@ -373,6 +373,13 @@ function EntrySettings({ host, state, snapshot }: ConnectedProps & { snapshot: R
             disabled={!donationEnabled || !live.some((id) => id === 'chzzk' || id === 'toonation')}
             onChange={(includeVideo) => host.configure({ includeVideo })}
           />
+          <SettingsToggle
+            id="broadcast-ad-balloon"
+            label={t('Include ad balloons')}
+            checked={rules.includeAdBalloon === true}
+            disabled={!donationEnabled || !live.includes('soop')}
+            onChange={(includeAdBalloon) => host.configure({ includeAdBalloon })}
+          />
           <SettingsRow className="broadcast-basis" label={t('Marble allocation')}>
             <SegmentedControl
               label={t('Marble allocation')}
@@ -540,7 +547,7 @@ function RateDialog({
         <small>{t('Set the value of each unit in won. Changes apply to new donations.')}</small>
         {donationUnits.map((id) => {
           const { label, unit } = platforms[id];
-          const field = `broadcast-rate-${unit.toLowerCase()}`;
+          const field = `broadcast-rate-${unit.toLowerCase().replace(/ /g, '-')}`;
           return (
             <SettingsRow key={unit} htmlFor={field} label={`${t(label)} · ${t(unit)}`}>
               <input

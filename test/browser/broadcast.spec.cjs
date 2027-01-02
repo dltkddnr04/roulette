@@ -5,6 +5,11 @@ function platformNames(lang) {
   return lang === 'ko' ? ['치지직', '트위치', '투네이션'] : ['CHZZK', 'Twitch', 'Toonation'];
 }
 
+function platformTabNames(lang) {
+  const names = platformNames(lang);
+  return [names[0], names[1], lang === 'ko' ? '숲' : 'SOOP', names[2]];
+}
+
 async function openSettings(page) {
   await page.goto('/');
   await expandSettings(page);
@@ -338,7 +343,7 @@ test('activity rises from below, fades on overflow and expires after five second
   expect(await page.evaluate(() => window.fades.length)).toBe(8);
 });
 
-test('settings tabs and the three platforms fit on narrow screens in every language', async ({ page }) => {
+test('settings tabs and the platforms fit on narrow screens in every language', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 });
   await createHost(page);
   for (const lang of ['ko', 'en', 'ja']) {
@@ -352,8 +357,8 @@ test('settings tabs and the three platforms fit on narrow screens in every langu
     }
     await page.locator('.broadcast-open').click();
     const sources = page.locator('dialog.broadcast .broadcast-sources button');
-    await expect(sources).toHaveText(platformNames(lang));
-    for (const [index, name] of platformNames(lang).entries()) {
+    await expect(sources).toHaveText(platformTabNames(lang));
+    for (const [index, name] of platformTabNames(lang).entries()) {
       await sources.nth(index).click();
       await expect(page.locator('.broadcast-connection strong')).toHaveText(name);
     }
@@ -434,7 +439,7 @@ test('entry settings stay shared across tabs and use the capabilities of all liv
   const step = dialog.locator('#broadcast-step');
   const cap = dialog.locator('#broadcast-cap');
   const overlay = dialog.locator('input[type=password]');
-  for (const id of ['chzzk', 'twitch', 'toonation']) {
+  for (const id of ['chzzk', 'twitch', 'soop', 'toonation']) {
     const tab = dialog.locator(`[data-provider=${id}]`);
     await expect(tab).toHaveAttribute('aria-selected', 'true');
     for (const field of [chat, donation, commands, perGift, byAmount, step, cap]) {
@@ -608,9 +613,10 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   expect(await sources.evaluateAll((buttons) => buttons.map((b) => b.dataset.provider))).toEqual([
     'chzzk',
     'twitch',
+    'soop',
     'toonation',
   ]);
-  await expect(page.locator('dialog.broadcast')).not.toContainText(/SOOP|아프리카|별풍선|Browser Run/i);
+  await expect(page.locator('dialog.broadcast')).not.toContainText(/아프리카|Browser Run/i);
   for (const id of ['twitch', 'chzzk', 'toonation']) await link(page, id);
   await expect(page.locator('dialog.broadcast input[type=password]')).toHaveCount(0);
   const linked = await provider(page);
@@ -877,12 +883,17 @@ test('missing app keys leave the overlay usable, and clearing stream entries pre
   await expectRoster(page, 'QR');
   await page.locator('.broadcast-open').click();
   const dialog = page.locator('dialog.broadcast');
-  for (const id of ['twitch', 'chzzk']) {
+  for (const id of ['twitch', 'chzzk', 'soop']) {
     await dialog.locator(`[data-provider=${id}]`).click();
     await expect(dialog.locator('.broadcast-connect')).toBeDisabled();
     await expect(dialog.locator('output')).toHaveText('방송 앱 설정 필요');
     await dialog.locator('summary').click();
     await expect(dialog.locator('.broadcast-setup')).toContainText(`/api/broadcast/${id}/callback`);
+    if (id === 'soop') {
+      await expect(dialog.locator('.broadcast-setup')).toContainText('SOOP_CLIENT_SECRET');
+      await expect(dialog.locator('#broadcast-ad-balloon')).toBeDisabled();
+      await expect(dialog.locator('#broadcast-ad-balloon')).not.toBeChecked();
+    }
   }
   await link(page, 'toonation');
   await gift(page, 'first', 'Runner', 2500);
@@ -1292,9 +1303,11 @@ test('remembered providers reconnect only on switch-on and use one shared KRW po
   const bits = rates.locator('#broadcast-rate-bits');
   const cheese = rates.locator('#broadcast-rate-cheese');
   const cash = rates.locator('#broadcast-rate-cash');
+  const balloons = rates.locator('#broadcast-rate-star-balloon');
   await expect(bits).toHaveValue('10');
   await expect(cheese).toHaveValue('1');
   await expect(cash).toHaveValue('1');
+  await expect(balloons).toHaveValue('100');
   await bits.fill('50');
   await rates.getByRole('button', { name: '취소' }).click();
   await expect(dialog).toBeVisible();
@@ -1303,6 +1316,7 @@ test('remembered providers reconnect only on switch-on and use one shared KRW po
   await bits.fill('19.99');
   await cheese.fill('2');
   await cash.fill('0.5');
+  await balloons.fill('120');
   await rates.locator('[type=submit]').click();
   await expect(rates).toHaveCount(0);
   await dialog.locator('[data-provider=toonation]').click();
@@ -1351,6 +1365,7 @@ test('remembered providers reconnect only on switch-on and use one shared KRW po
   await expect(next.locator('#broadcast-rate-bits')).toHaveValue('19.99');
   await expect(next.locator('#broadcast-rate-cheese')).toHaveValue('2');
   await expect(next.locator('#broadcast-rate-cash')).toHaveValue('0.5');
+  await expect(next.locator('#broadcast-rate-star-balloon')).toHaveValue('120');
   await next.locator('.broadcast-rate-reset').click();
   await expect(next.locator('#broadcast-rate-bits')).toHaveValue('10');
   await next.locator('.broadcast-rate-dialog .broadcast-x').click();

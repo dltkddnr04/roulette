@@ -11,11 +11,12 @@ const defaults = {
   chat: true,
   donation: true,
   includeVideo: false,
+  includeAdBalloon: false,
   multiply: false,
   step: 1000,
   cap: 100,
   commands: DEFAULT_COMMANDS,
-  rates: { Bits: 10, Cheese: 1, Cash: 1 },
+  rates: { Bits: 10, Cheese: 1, 'Star Balloon': 100, Cash: 1 },
 };
 
 function installWindow(t, window) {
@@ -32,6 +33,7 @@ test('broadcast defaults use the registered KRW rates and recover from malformed
   installWindow(t, { localStorage: { getItem: () => raw } });
   assert.equal(platforms.twitch.wonPerUnit, 10);
   assert.equal(platforms.chzzk.wonPerUnit, 1);
+  assert.equal(platforms.soop.wonPerUnit, 100);
   assert.equal(platforms.toonation.wonPerUnit, 1);
   assert.deepEqual(readBroadcastPreferences(), defaults);
   for (raw of ['{', 'null', '[]', '"text"', 'false']) assert.deepEqual(readBroadcastPreferences(), defaults);
@@ -41,6 +43,7 @@ test('broadcast defaults use the registered KRW rates and recover from malformed
     chat: false,
     donation: 'false',
     includeVideo: 'true',
+    includeAdBalloon: 'true',
     multiply: 'true',
     step: -1,
     cap: 1001,
@@ -62,11 +65,12 @@ test('customized rules round-trip through storage with an explicit credential-fr
     chat: false,
     donation: true,
     includeVideo: true,
+    includeAdBalloon: true,
     multiply: true,
     step: 2500,
     cap: 42,
     commands: '/join, !play',
-    rates: { Bits: 12.25, Cheese: 0.01, Cash: 3.5, token: 'nested-secret' },
+    rates: { Bits: 12.25, Cheese: 0.01, 'Star Balloon': 120, Cash: 3.5, token: 'nested-secret' },
     accessToken: 'access-secret',
     overlay: 'https://example.test/private-secret',
     ticket: 'ticket-secret',
@@ -76,11 +80,12 @@ test('customized rules round-trip through storage with an explicit credential-fr
     chat: false,
     donation: true,
     includeVideo: true,
+    includeAdBalloon: true,
     multiply: true,
     step: 2500,
     cap: 42,
     commands: '/join, !play',
-    rates: { Bits: 12.25, Cheese: 0.01, Cash: 3.5 },
+    rates: { Bits: 12.25, Cheese: 0.01, 'Star Balloon': 120, Cash: 3.5 },
   };
   assert.deepEqual(saveBroadcastPreferences(input), expected);
   assert.deepEqual(readBroadcastPreferences(), expected);
@@ -146,4 +151,6 @@ test('stream settings accept legacy rules but require an explicit boolean for vi
     assert.equal(parseSettings(source, { ...legacy, includeVideo: true }).includeVideo, true);
     assert.equal(parseSettings(source, { ...legacy, includeVideo: 'true' }), null);
   }
+  assert.equal(parseSettings('soop', { ...legacy, includeAdBalloon: true }).includeAdBalloon, true);
+  assert.equal(parseSettings('soop', { ...legacy, includeAdBalloon: 'true' }), null);
 });

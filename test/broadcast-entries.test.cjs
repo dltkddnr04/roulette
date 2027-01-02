@@ -34,7 +34,21 @@ test('join commands are exact, case insensitive, configurable and disabled for o
 });
 
 test('retired providers cannot issue either chat or donation entries', () => {
-  for (const event of [chat, gift]) assert.equal(normalizeEntry('ABC', 'soop', event, rules, commands), null);
+  for (const event of [chat, gift]) assert.equal(normalizeEntry('ABC', 'afreeca', event, rules, commands), null);
+});
+
+test('SOOP accepts chat and donation entries at its registered star balloon rate', async () => {
+  const { platforms } = loadTypeScriptModule('src/broadcast/platforms.ts');
+  const joined = await normalizeEntry('ABC', 'soop', chat, rules, commands);
+  const donated = await normalizeEntry(
+    'ABC',
+    'soop',
+    gift,
+    { ...rules, cap: 1000, wonPerUnit: platforms.soop.wonPerUnit },
+    commands
+  );
+  assert.equal(joined.kind, 'chat');
+  assert.equal(donated.count, 430);
 });
 
 test('each donation uses the configured native unit and is floored before the limited grant', () => {
