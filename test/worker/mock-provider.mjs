@@ -6,9 +6,9 @@ const denied = () => Response.json({ error: 'private-provider-error' }, { status
 
 function soopFrame(code, fields = [], retCode = 0) {
   const encoder = new TextEncoder();
-  const body = encoder.encode(fields.length ? '\x0c' + fields.join('\x0c') + '\x0c' : '\x0c');
+  const body = encoder.encode(fields.length ? `\x0c${fields.join('\x0c')}\x0c` : '\x0c');
   const header = encoder.encode(
-    '\x1b\t' + String(code).padStart(4, '0') + String(body.length).padStart(6, '0') + String(retCode).padStart(2, '0')
+    `\x1b\t${String(code).padStart(4, '0')}${String(body.length).padStart(6, '0')}${String(retCode).padStart(2, '0')}`
   );
   const bytes = new Uint8Array(header.length + body.length);
   bytes.set(header);
@@ -23,7 +23,7 @@ function soopDecode(data) {
   if (!/^\d{12}$/.test(header) || Number(header.slice(4, 10)) !== bytes.length - 14) return null;
   return {
     code: Number(header.slice(0, 4)),
-    fields: new TextDecoder().decode(bytes.subarray(15)).replace(/\x0c$/, '').split('\x0c')
+    fields: new TextDecoder().decode(bytes.subarray(15)).replace(/\f$/, '').split('\x0c'),
   };
 }
 
@@ -54,8 +54,9 @@ export class MockProvider {
     });
     for (const frame of handshake) provider.send(frame);
     return new Response(null, {
-      status: 101, webSocket: client,
-      ...(protocol && { headers: { 'Sec-WebSocket-Protocol': protocol } })
+      status: 101,
+      webSocket: client,
+      ...(protocol && { headers: { 'Sec-WebSocket-Protocol': protocol } }),
     });
   }
 
@@ -100,10 +101,12 @@ export class MockProvider {
       const socket = this.sockets.get(source);
       if (!socket) return new Response(null, { status: 409 });
       if (disconnect) socket.close(1000, 'fixture disconnect');
-      else for (const frame of frames) {
-        if (typeof frame === 'string') socket.send(frame);
-        else if (source === 'soop' && Number.isInteger(frame?.code)) socket.send(soopFrame(frame.code, frame.fields, frame.retCode));
-      }
+      else
+        for (const frame of frames) {
+          if (typeof frame === 'string') socket.send(frame);
+          else if (source === 'soop' && Number.isInteger(frame?.code))
+            socket.send(soopFrame(frame.code, frame.fields, frame.retCode));
+        }
       return done();
     }
     if (url.href === 'https://toon.at/widget/alertbox/fixture-key' && req.method === 'GET')
@@ -117,26 +120,37 @@ export class MockProvider {
       const form = await req.formData();
       if (form.get('access_token') !== 'test-access-soop' || req.method !== 'POST') return denied();
       return Response.json({
-        result: 1, data: [{ chat_ip: '1.2.3.4', chat_port: 8000, chat_no: 123, id: 'owner', key: 'ticket', broad_no: 456 }]
+        result: 1,
+        data: [{ chat_ip: '1.2.3.4', chat_port: 8000, chat_no: 123, id: 'owner', key: 'ticket', broad_no: 456 }],
       });
     }
     if (url.href === 'https://chat-01020304.sooplive.com:8001/Websocket/owner' && upgrade) {
       if (req.headers.get('sec-websocket-protocol') !== 'chat') return denied();
       let phase = 0;
-      return this.socket('soop', [], (data, socket) => {
-        const frame = soopDecode(data);
-        if (phase === 0 && frame?.code === 16 && frame.fields[0] === 'test-access-soop') {
-          phase = 1;
-          // A gift delivered before the room join must never reach the roster.
-          socket.send(soopFrame(18, ['owner', 'ignored', 'Ignored', '900', 'fan']));
-          socket.send(soopFrame(1));
-        } else if (phase === 1 && frame?.code === 2 && frame.fields[0] === '123' &&
-                   frame.fields[1] === 'ticket' && frame.fields[4]?.includes('soopMockSecret')) {
-          phase = 2;
-          socket.send(soopFrame(2));
-        } else if (phase === 2 && frame?.code === 0) socket.send(soopFrame(0));
-        else socket.close(1008, 'invalid fixture handshake');
-      }, 'chat');
+      return this.socket(
+        'soop',
+        [],
+        (data, socket) => {
+          const frame = soopDecode(data);
+          if (phase === 0 && frame?.code === 16 && frame.fields[0] === 'test-access-soop' && frame.fields[1] === '16') {
+            phase = 1;
+            // A gift delivered before the room join must never reach the roster.
+            socket.send(soopFrame(18, ['owner', 'ignored', 'Ignored', '900', 'fan']));
+            socket.send(soopFrame(1));
+          } else if (
+            phase === 1 &&
+            frame?.code === 2 &&
+            frame.fields[0] === '123' &&
+            frame.fields[1] === 'ticket' &&
+            frame.fields[4]?.includes('soopMockSecret')
+          ) {
+            phase = 2;
+            socket.send(soopFrame(2, ['123', 'owner']));
+          } else if (phase === 2 && frame?.code === 0) socket.send(soopFrame(0));
+          else socket.close(1008, 'invalid fixture handshake');
+        },
+        'chat'
+      );
     }
     if (url.href === 'https://id.twitch.tv/oauth2/validate' && /^OAuth test-access-twitch(-renewed)?$/.test(auth)) {
       return Response.json({

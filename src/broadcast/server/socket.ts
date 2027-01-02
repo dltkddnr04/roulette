@@ -30,6 +30,19 @@ export async function upgradeSocket(url: string, signal: AbortSignal): Promise<W
   if (target.protocol !== 'wss:' || target.username || target.password || target.port || target.hash) {
     throw new Error('Invalid socket URL');
   }
+  return openSocket(target, signal);
+}
+
+// Only SDK-derived, first-party chat endpoints may use a non-default port.
+export async function upgradeSoopSocket(url: string, signal: AbortSignal) {
+  if (!/^wss:\/\/chat-[a-f0-9]{8}\.sooplive\.com:[1-9]\d{3,4}\/Websocket\/[A-Za-z0-9_-]{1,128}$/i.test(url))
+    throw new Error('Invalid SOOP destination');
+  const target = new URL(url);
+  if (Number(target.port) < 1024) throw new Error('Invalid chat port');
+  return openSocket(target, signal, 'chat');
+}
+
+async function openSocket(target: URL, signal: AbortSignal, protocol?: 'chat'): Promise<WorkerSocket> {
   target.protocol = 'https:';
   const controller = new AbortController();
   const abort = () => controller.abort();
@@ -39,7 +52,7 @@ export async function upgradeSocket(url: string, signal: AbortSignal): Promise<W
   let response: Response;
   try {
     response = await fetch(target.toString(), {
-      headers: { Upgrade: 'websocket' },
+      headers: { Upgrade: 'websocket', ...(protocol && { 'Sec-WebSocket-Protocol': protocol }) },
       redirect: 'manual',
       signal: controller.signal,
     });
@@ -48,7 +61,8 @@ export async function upgradeSocket(url: string, signal: AbortSignal): Promise<W
     signal.removeEventListener('abort', abort);
   }
   const socket = (response as Response & { webSocket?: WorkerSocket }).webSocket;
-  if (response.status !== 101 || !socket) {
+  if (response.status !== 101 || !socket || (protocol && response.headers.get('Sec-WebSocket-Protocol') !== protocol)) {
+    void response.body?.cancel().catch(() => {});
     if (socket) closeSocket(socket);
     throw new Error('Socket upgrade failed');
   }

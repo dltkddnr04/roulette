@@ -16,8 +16,17 @@ test('SOOP exchanges and rotates grants using form-encoded server requests', asy
   assert.equal(soop.registered(env), true);
   assert.equal(soop.registered({ SOOP_CLIENT_ID: 'app-id' }), false);
   const redirect = 'https://roulette.example/api/broadcast/soop/callback';
-  const credentials = await soop.exchange(env, { code: 'one+time', state: 'state', verifier: 'unused', redirect }, signal());
-  assert.deepEqual(credentials, { clientId: 'app-id', accessToken: 'access', refreshToken: 'rotated', expiresIn: 28800 });
+  const credentials = await soop.exchange(
+    env,
+    { code: 'one+time', state: 'state', verifier: 'unused', redirect },
+    signal()
+  );
+  assert.deepEqual(credentials, {
+    clientId: 'app-id',
+    accessToken: 'access',
+    refreshToken: 'rotated',
+    expiresIn: 28800,
+  });
   const first = calls[0];
   assert.equal(first.url, 'https://openapi.sooplive.com/auth/token');
   assert.equal(first.init.method, 'POST');
@@ -40,11 +49,17 @@ test('SOOP exchanges and rotates grants using form-encoded server requests', asy
 test('SOOP rejects missing credentials and failed or malformed token responses', async (t) => {
   let response = new Response(null, { status: 401 });
   const fetch = t.mock.method(global, 'fetch', async () => response);
-  await assert.rejects(soop.exchange({}, { refreshToken: 'refresh' }, signal()), (error) => error instanceof GrantError && error.reason === 'unconfigured');
+  await assert.rejects(
+    soop.exchange({}, { refreshToken: 'refresh' }, signal()),
+    (error) => error instanceof GrantError && error.reason === 'unconfigured'
+  );
   assert.equal(fetch.mock.callCount(), 0);
   await assert.rejects(soop.exchange(env, { refreshToken: 'refresh' }, signal()), (error) => error.reason === 'auth');
   response = Response.json({ access_token: 'invalid token' });
   await assert.rejects(soop.exchange(env, { refreshToken: 'refresh' }, signal()), (error) => error.reason === 'auth');
   response = new Response(null, { status: 503 });
-  await assert.rejects(soop.exchange(env, { refreshToken: 'refresh' }, signal()), (error) => error.reason === 'network');
+  await assert.rejects(
+    soop.exchange(env, { refreshToken: 'refresh' }, signal()),
+    (error) => error.reason === 'network'
+  );
 });

@@ -14,6 +14,7 @@ export type BroadcastConnection = {
   donation: boolean;
   /** Read the current setting without reopening the provider socket. */
   includeVideo?: () => boolean;
+  includeAdBalloon?: () => boolean;
   signal: AbortSignal;
   onEvent: (event: BroadcastEvent) => void;
   onReady: () => void;

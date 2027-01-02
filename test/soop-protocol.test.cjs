@@ -17,7 +17,7 @@ const packet = (code, fields, ret) => decodeSoopPacket(wire(code, fields, ret));
 const event = (code, fields, video = false, ad = false) => soopEvent(packet(code, fields), 'bj', video, ad);
 
 test('SDK login, join and keepalive use byte lengths and exact separators', () => {
-  assert.deepEqual(Buffer.from(soopLogin('access')), wire(16, ['access', '0']));
+  assert.deepEqual(Buffer.from(soopLogin('access')), wire(16, ['access', '16']));
   const log =
     'log\x11\x06&\x06is_chat_sdk\x06=\x06true\x06&\x06sdk_client_id\x06=\x06client\x06&\x06sdk_client_secret\x06=\x06secret\x12access_system\x11html5\x12';
   assert.deepEqual(

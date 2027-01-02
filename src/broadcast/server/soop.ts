@@ -9,6 +9,6 @@ export const soop = oauthService('soop', {
   endpoint: 'https://openapi.sooplive.com/auth/code',
   token: 'https://openapi.sooplive.com/auth/token',
   params({ clientId, state }) {
-    return { client_id: clientId, scope: 'broad_access_chatinfo', state };
+    return { response_type: 'code', client_id: clientId, scope: 'broad_access_chatinfo', state };
   },
 });

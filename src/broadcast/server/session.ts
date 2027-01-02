@@ -3,6 +3,7 @@ import { type Credentials, GrantError } from './authorization';
 import type { BroadcastConnection, BroadcastEvent } from './types';
 
 type Session = {
+  waitForBroadcast?: boolean;
   chat: boolean;
   donation: boolean;
   signal: AbortSignal;
@@ -70,6 +71,12 @@ export function startSession(session: Session): SessionControl | undefined {
   }
   function fail(reason: BroadcastError) {
     if (stopped || paused || attempt?.signal.aborted) return;
+    if (reason === 'ended' && session.waitForBroadcast) {
+      endAttempt();
+      change('retrying');
+      retry = setTimeout(connect, 60_000);
+      return;
+    }
     if (reason === 'auth' && token?.refreshToken && !refreshedOnce) {
       refreshedOnce = true;
       void renew();

@@ -11,7 +11,7 @@ export type StoredMember = Readonly<
   Omit<RoomParticipant, 'source'> &
     (
       | { source?: undefined; resumeTokenHash: string }
-      | { source: Platform | 'soop'; marbles: number; identity: string; chatJoined: boolean; donationCredit?: number }
+      | { source: Platform; marbles: number; identity: string; chatJoined: boolean; donationCredit?: number }
     )
 >;
 
@@ -63,7 +63,7 @@ export function admitEntries(
 ) {
   // Receipt and account hashes are already strings. Rebuilding a source-prefixed
   // copy of every existing hash for every batch dominates large bursts.
-  const accounts: Partial<Record<Platform | 'soop', Map<string, number>>> = Object.create(null);
+  const accounts: Partial<Record<Platform, Map<string, number>>> = Object.create(null);
   const taken = new Set<string>();
   const cursors = new Map<string, number>();
   const ids = { chat: state.chatIds, donation: state.donationIds };

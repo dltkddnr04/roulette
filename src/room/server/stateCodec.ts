@@ -78,7 +78,7 @@ function parseParticipant(participant: unknown): StoredMember | null {
     return { ...base, resumeTokenHash: participant.resumeTokenHash };
   }
   if (
-    (participant.source === 'soop' || isPlatform(participant.source)) &&
+    isPlatform(participant.source) &&
     isValidHash(participant.identity) &&
     isSafeInteger(participant.marbles) &&
     participant.marbles > 0 &&

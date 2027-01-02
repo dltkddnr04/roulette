@@ -58,7 +58,7 @@ function token(value: string): string {
 }
 
 export function soopLogin(accessToken: string): ArrayBuffer {
-  return encodeSoopPacket(16, [token(accessToken), '0']);
+  return encodeSoopPacket(16, [token(accessToken), '16']);
 }
 
 export function soopJoin(chatNo: string, ticket: string, clientId: string, secret: string): ArrayBuffer {

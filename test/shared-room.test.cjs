@@ -703,7 +703,7 @@ test('QR and stream entries share names and capacity, persist counts and hide ac
   assert.equal(state.participants[1].marbles, 3);
 });
 
-test('saved SOOP entries survive a v4 upgrade but cannot reconnect or earn more marbles', async () => {
+test('saved SOOP entries migrate to active accounts without losing the existing balance', async () => {
   const { applyRosterUpdate, parseRoomServerMessage, roomRoster } = loadTypeScriptModule('src/sharedRoomProtocol.ts');
   const fixture = makeRoom();
   await fixture.create();
@@ -726,41 +726,15 @@ test('saved SOOP entries survive a v4 upgrade but cannot reconnect or earn more 
   const snapshot = parseRoomServerMessage(host.messages.find((m) => m.type === 'snapshot')).snapshot;
   assert.deepEqual(roomRoster(snapshot.participants), ['QR', 'Former viewer*3']);
   assert.equal(snapshot.participants[1].identity, undefined);
-  assert.equal(snapshot.participants[1].source, 'legacy');
-  const update = {
-    type: 'roster.update',
-    roomCode: snapshot.roomCode,
-    revision: snapshot.revision + 1,
-    updatedAt: snapshot.updatedAt,
-    expiresAt: snapshot.expiresAt,
-    people: 2,
-    marbles: 5,
-    members: [{ ...snapshot.participants[1], marbles: 4 }],
-  };
-  assert.equal(parseRoomServerMessage(update), null);
-  assert.equal(applyRosterUpdate(snapshot, update), null);
-  assert.equal(parseRoomServerMessage({ ...update, members: [{ ...update.members[0], source: 'soop' }] }), null);
-  const control = {
-    type: 'host.broadcast',
-    source: 'soop',
-    id: 'a'.repeat(32),
-    ticket: 'x'.repeat(43),
-    settings: { chat: true, donation: true, multiply: true, step: 10, cap: 100, commands: '!join' },
-  };
-  for (const action of ['start', 'resume', 'configure', 'stop']) {
-    await sendRoom(fixture, host, { ...control, action });
-    assert.equal(host.messages.at(-1).code, 'invalid_message');
-  }
+  assert.equal(snapshot.participants[1].source, 'soop');
   assert.deepEqual(await entries(fixture, [entry(1, 31, 'donation', 2, 10, 'Former viewer', 'soop')]), {
-    added: 0,
-    skipped: 1,
+    added: 2,
+    skipped: 0,
     limited: 0,
   });
-  assert.equal((await entries(fixture, [entry(2, 32)])).added, 1);
-  assert.deepEqual(roomRoster(fixture.state().participants), ['QR', 'Former viewer*3', 'Alice']);
-  assert.equal(fixture.state().participants[1].source, 'soop');
   const next = applyRosterUpdate(snapshot, parseRoomServerMessage(host.messages.at(-1)));
-  assert.deepEqual(roomRoster(next.participants), ['QR', 'Former viewer*3', 'Alice']);
+  assert.deepEqual(roomRoster(next.participants), ['QR', 'Former viewer*5']);
+  assert.equal((await entries(fixture, [entry(1, 31, 'donation', 2, 10, 'Former viewer', 'soop')])).added, 0);
   await roster(fixture, host, 'clear-broadcast');
   assert.deepEqual(roomRoster(fixture.state().participants), ['QR']);
 });

@@ -18,15 +18,10 @@ import { getProfilePhotos, originalResponse } from './profilePhotos';
 import { isOAuth, oauth } from './routes';
 import { savedCookie, vaultFor } from './saved';
 import { startSession } from './session';
+import { connectSoop, SoopReceipts } from './soopStream';
 import { alertboxUrl, connectToonation } from './toonation';
 import { connectTwitch } from './twitchStream';
 import type { BroadcastConnection } from './types';
-
-const connectors: Record<Platform, (options: BroadcastConnection) => void | Promise<void>> = {
-  twitch: connectTwitch,
-  chzzk: (options) => connectChzzk(options, chzzkSession),
-  toonation: connectToonation,
-};
 
 type Link = {
   id: string;
@@ -55,6 +50,13 @@ export class RoomStreams {
   private idle: ReturnType<typeof setTimeout> | undefined;
   private retired = false;
   private paused = false;
+  private readonly soopReceipts = new SoopReceipts();
+  private readonly connectors: Record<Platform, (options: BroadcastConnection) => void | Promise<void>> = {
+    twitch: connectTwitch,
+    chzzk: (options) => connectChzzk(options, chzzkSession),
+    toonation: connectToonation,
+    soop: (options) => connectSoop(options, this.env.SOOP_CLIENT_SECRET, this.soopReceipts),
+  };
   private readonly originals = new Map<string, { source: string; url: string }>();
   private winner?: { id: string; roundId: string };
 
@@ -63,7 +65,7 @@ export class RoomStreams {
   authorizeWinner(roundId: string, id: string) {
     this.winner = { roundId, id };
   }
-  private readonly photos = new Map<string, { source: 'twitch' | 'chzzk'; userId: string }>();
+  private readonly photos = new Map<string, { source: 'twitch' | 'chzzk' | 'soop'; userId: string }>();
   private photoTimer?: ReturnType<typeof setTimeout>;
   private photoBatch?: AbortController;
   private warning?: ReturnType<typeof setTimeout>;
@@ -292,6 +294,7 @@ export class RoomStreams {
     this.heartbeat();
     link.session = startSession({
       signal: link.controller.signal,
+      waitForBroadcast: source === 'soop',
       chat: settings.chat,
       donation: settings.donation,
       login: async (signal) => {
@@ -319,7 +322,11 @@ export class RoomStreams {
             { once: true }
           );
         }
-        return connectors[source]({ ...options, includeVideo: () => link.settings.includeVideo === true });
+        return this.connectors[source]({
+          ...options,
+          includeVideo: () => link.settings.includeVideo === true,
+          includeAdBalloon: () => link.settings.includeAdBalloon === true,
+        });
       },
       change: (status) => {
         if (this.links.get(source) !== link) return;
