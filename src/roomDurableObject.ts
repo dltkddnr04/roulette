@@ -1,8 +1,10 @@
+import type { DurableObjectStorage } from '@cloudflare/workers-types';
 import type { BroadcastBindings } from './broadcast/server/authorization';
 import { admitEntries, type StoredMember } from './broadcast/server/enrollment';
 import type { BroadcastEntry, EntryAward, EntryTarget } from './broadcast/server/entries';
 import { RoomStreams } from './broadcast/server/room';
 import { allowedOrigin } from './broadcast/server/routes';
+import { TransientGrants } from './broadcast/server/transient';
 import { isBoundedString, isFiniteNumber } from './room/protocol/guards';
 import { type Admission, admitConnection, resolveCredentials } from './room/server/admission';
 import { type AlarmStorage, RoomAlarms, refreshRoomExpiry } from './room/server/alarms';
@@ -31,6 +33,8 @@ import {
 } from './sharedRoomProtocol';
 
 const HOST_DISCONNECT_GRACE_MS = 2500;
+const BROADCAST_WATCHDOG_MS = 75_000;
+const BROADCAST_STOP_MS = 5 * 60_000;
 const MAX_INTERNAL_CREATE_BODY_BYTES = 16 * 1024;
 interface DurableObjectStateLike extends RoomConnections {
   storage: AlarmStorage & RoomDatabase;
@@ -40,6 +44,9 @@ export class RoomDurableObject {
   private readonly storage: RoomStorage;
   private readonly peers: RoomPeers;
   private readonly alarms: RoomAlarms;
+  private readonly grants: TransientGrants;
+  private readonly grantStorageAvailable: boolean;
+  private expiration?: Promise<void>;
 
   private streams?: RoomStreams;
   private admission: EntryTarget['currentSnapshot'] = null;
@@ -51,7 +58,9 @@ export class RoomDurableObject {
   ) {
     this.storage = new RoomStorage(state.storage);
     this.peers = new RoomPeers(state);
-    this.alarms = new RoomAlarms(state.storage);
+    this.grants = new TransientGrants(state.storage as unknown as DurableObjectStorage);
+    this.grantStorageAvailable = 'transaction' in state.storage && 'list' in state.storage;
+    this.alarms = new RoomAlarms(state.storage, () => this.broadcastDeadline());
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -100,6 +109,8 @@ export class RoomDurableObject {
       return;
     }
 
+    if (this.grantStorageAvailable) await this.grants.purgeExpired();
+    this.checkBroadcastWatchdog(state, now);
     if (state.preparation && now >= state.preparation.expiresAt) this.releasePreparation(state);
     const overdueSyncRequests = state.pendingSyncRequests.filter((pending) => now >= pending.expiresAt);
     if (overdueSyncRequests.length > 0) {
@@ -316,6 +327,18 @@ export class RoomDurableObject {
     // A hibernating room socket can outlive in-memory OAuth sessions.
     // Reconcile only the owner's link handles on the existing clock ping.
     const includeLinks = owner.authenticated && owner.role === 'host' && owner.broadcastSession;
+    if (includeLinks && owner.privateStreams) {
+      const recovering = owner.broadcastWatchdog !== undefined || owner.lastBroadcastPingAt === undefined;
+      this.peers.setAttachment(socket, {
+        ...owner,
+        lastBroadcastPingAt: Date.now(),
+        broadcastWatchdog: undefined,
+      });
+      if (recovering) {
+        const state = this.storage.read();
+        if (state) void this.alarms.schedule(state).catch(() => {});
+      }
+    }
     if (includeLinks && owner.privateStreams && !this.streams) {
       const state = this.storage.read();
       if (state) this.streamsFor(includeLinks, state);
@@ -327,6 +350,53 @@ export class RoomDurableObject {
       serverTime: Date.now(),
       ...(includeLinks && { streamIds: this.streams?.activeIds() ?? [] }),
     });
+  }
+
+  private broadcastDeadline(): number | undefined {
+    const state = this.storage.read();
+    if (!state || state.status !== 'open' || !hasRoomSource(state.mode, 'broadcast')) return undefined;
+    let deadline: number | undefined;
+    for (const socket of this.peers.liveSockets()) {
+      const a = this.peers.getAttachment(socket);
+      if (
+        !a.authenticated ||
+        a.role !== 'host' ||
+        !a.privateStreams ||
+        !a.lastBroadcastPingAt ||
+        a.broadcastWatchdog === 'stopped'
+      )
+        continue;
+      const at =
+        a.lastBroadcastPingAt + (a.broadcastWatchdog === 'running' ? BROADCAST_STOP_MS : BROADCAST_WATCHDOG_MS);
+      deadline = deadline === undefined ? at : Math.min(deadline, at);
+    }
+    return deadline;
+  }
+
+  private checkBroadcastWatchdog(state: PersistedRoomState, now: number): void {
+    if (state.status !== 'open' || !hasRoomSource(state.mode, 'broadcast')) return;
+    for (const socket of this.peers.liveSockets()) {
+      const a = this.peers.getAttachment(socket);
+      if (
+        !a.authenticated ||
+        a.role !== 'host' ||
+        !a.broadcastSession ||
+        !a.privateStreams ||
+        a.broadcastWatchdog === 'stopped'
+      )
+        continue;
+      const lastPing = a.lastBroadcastPingAt ?? now;
+      if (a.lastBroadcastPingAt === undefined) {
+        this.peers.setAttachment(socket, { ...a, lastBroadcastPingAt: lastPing });
+        continue;
+      }
+      const elapsed = now - lastPing;
+      if (elapsed < BROADCAST_WATCHDOG_MS) continue;
+      const running = elapsed < BROADCAST_STOP_MS;
+      if (running && a.broadcastWatchdog === 'running') continue;
+      if (!this.peers.setAttachment(socket, { ...a, broadcastWatchdog: running ? 'running' : 'stopped' })) continue;
+      this.streamsFor(a.broadcastSession, state).watchdog(running);
+    }
   }
 
   private handleBroadcast(
@@ -633,9 +703,17 @@ export class RoomDurableObject {
         for (const socket of this.peers.liveSockets()) {
           const a = this.peers.getAttachment(socket);
           if (a.authenticated && a.role === 'host' && a.broadcastSession === tab && a.privateStreams !== privateStreams)
-            this.peers.setAttachment(socket, { ...a, privateStreams });
+            this.peers.setAttachment(socket, {
+              ...a,
+              privateStreams,
+              lastBroadcastPingAt: privateStreams ? (a.lastBroadcastPingAt ?? Date.now()) : undefined,
+              broadcastWatchdog: privateStreams ? a.broadcastWatchdog : undefined,
+            });
         }
-      }
+        const current = this.storage.read();
+        if (current) void this.alarms.schedule(current).catch(() => {});
+      },
+      this.grantStorageAvailable ? this.grants : undefined
     );
     for (const socket of this.peers.liveSockets()) {
       const a = this.peers.getAttachment(socket);
@@ -943,13 +1021,22 @@ export class RoomDurableObject {
     await this.alarms.schedule(state);
   }
 
-  private async expireRoom(state: PersistedRoomState): Promise<void> {
+  private expireRoom(state: PersistedRoomState): Promise<void> {
+    if (this.expiration) return this.expiration;
+    this.expiration = this.finishExpiration(state).finally(() => {
+      this.expiration = undefined;
+    });
+    return this.expiration;
+  }
+
+  private async finishExpiration(state: PersistedRoomState): Promise<void> {
     if (state.status !== 'expired') {
       this.closeRoomState(state, 'expired');
       this.notifyClosed(state, 'expired');
     }
     // A failed alarm deletion must not write an expired snapshot back over
     // a new room created while the deletion was pending. A retry is safe.
+    if (this.grantStorageAvailable) await this.grants.clear();
     this.storage.delete();
     await this.alarms.clear();
   }

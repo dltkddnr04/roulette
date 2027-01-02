@@ -13,8 +13,9 @@ export interface AlarmStorage {
   deleteAlarm?: () => Promise<void> | void;
 }
 
-export function nextRoomDeadline(state: PersistedRoomState): number {
+export function nextRoomDeadline(state: PersistedRoomState, extraDeadline?: number): number {
   let at = state.expiresAt;
+  if (extraDeadline !== undefined) at = Math.min(at, extraDeadline);
   if (state.preparation) at = Math.min(at, state.preparation.expiresAt);
   if (state.scheduledRound?.status === 'scheduled') at = Math.min(at, state.scheduledRound.startAt);
   if (state.hostDisconnectCheckAt !== undefined) at = Math.min(at, state.hostDisconnectCheckAt);
@@ -28,14 +29,17 @@ type AlarmRequest = { at: number | null; writing?: Promise<void> };
 // identical writes only within this instance and never delay an earlier task.
 export class RoomAlarms {
   private current?: AlarmRequest;
-  constructor(private readonly storage: AlarmStorage) {}
+  constructor(
+    private readonly storage: AlarmStorage,
+    private readonly extraDeadline: () => number | undefined = () => undefined
+  ) {}
 
   fired() {
     this.current = undefined;
   }
 
   schedule(state: PersistedRoomState): Promise<void> {
-    const at = Math.max(Date.now() + 1, nextRoomDeadline(state));
+    const at = Math.max(Date.now() + 1, nextRoomDeadline(state, this.extraDeadline()));
     if (this.current?.at === at) return this.current.writing ?? Promise.resolve();
     return this.request(at);
   }

@@ -14,6 +14,8 @@ export type SocketAttachment = Readonly<{
   role: RoomRole;
   broadcastSession?: string;
   privateStreams?: string;
+  lastBroadcastPingAt?: number;
+  broadcastWatchdog?: 'running' | 'stopped';
   authenticated: boolean;
   // Undefined until this socket subscribes. -1 marks a completed initial sync.
   avatarCursor?: number;
@@ -52,6 +54,15 @@ function attachmentRole(value: unknown): SocketAttachment {
     ...(role === 'host' &&
       value.authenticated &&
       typeof value.privateStreams === 'string' && { privateStreams: value.privateStreams }),
+    ...(role === 'host' &&
+      value.authenticated &&
+      isSafeInteger(value.lastBroadcastPingAt) &&
+      value.lastBroadcastPingAt > 0 && { lastBroadcastPingAt: value.lastBroadcastPingAt }),
+    ...(role === 'host' &&
+      value.authenticated &&
+      (value.broadcastWatchdog === 'running' || value.broadcastWatchdog === 'stopped') && {
+        broadcastWatchdog: value.broadcastWatchdog,
+      }),
     ...(role === 'host' && validLinkId(value.broadcastSession) && { broadcastSession: value.broadcastSession }),
     ...(typeof participantId === 'string' ? { participantId } : {}),
     ...(supportsPhysicsTickCatchUp === true ? { supportsPhysicsTickCatchUp: true as const } : {}),
@@ -187,6 +198,12 @@ export class RoomPeers {
       ...(attachment.role === 'host' &&
         attachment.authenticated &&
         attachment.privateStreams && { privateStreams: attachment.privateStreams }),
+      ...(attachment.role === 'host' &&
+        attachment.authenticated &&
+        attachment.lastBroadcastPingAt !== undefined && { lastBroadcastPingAt: attachment.lastBroadcastPingAt }),
+      ...(attachment.role === 'host' &&
+        attachment.authenticated &&
+        attachment.broadcastWatchdog && { broadcastWatchdog: attachment.broadcastWatchdog }),
       ...(attachment.broadcastSession && { broadcastSession: attachment.broadcastSession }),
       ...(attachment.participantId ? { participantId: attachment.participantId } : {}),
       ...(attachment.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
