@@ -8,7 +8,8 @@ type Session = {
   signal: AbortSignal;
   login(signal: AbortSignal): Promise<Credentials>;
   refresh(value: string, signal: AbortSignal): Promise<Credentials>;
-  open(options: BroadcastConnection): void | Promise<void>;
+  browserRefresh?: boolean;
+  open(options: BroadcastConnection, refreshAfter?: number): void | Promise<void>;
   change(status: StreamStatus): void;
   receive(event: BroadcastEvent): void;
 };
@@ -78,7 +79,7 @@ export function startSession(session: Session): SessionControl | undefined {
   }
   function scheduleRefresh(now: number) {
     clearTimeout(refresh);
-    if (stopped || paused || expiresAt === undefined) return;
+    if (session.browserRefresh || stopped || paused || expiresAt === undefined) return;
     const deadline = token?.refreshToken ? refreshAt : expiresAt;
     if (deadline === undefined) return;
     refresh = setTimeout(token?.refreshToken ? renew : () => finish('auth'), Math.max(1, deadline - now));
@@ -129,26 +130,29 @@ export function startSession(session: Session): SessionControl | undefined {
       if (valid()) fail('network');
     }, 30000);
     try {
-      await open({
-        clientId: token.clientId,
-        accessToken: token.accessToken,
-        chat,
-        donation,
-        signal: current.signal,
-        onEvent: (event) => {
-          if (valid()) receive(event);
+      await open(
+        {
+          clientId: token.clientId,
+          accessToken: token.accessToken,
+          chat,
+          donation,
+          signal: current.signal,
+          onEvent: (event) => {
+            if (valid()) receive(event);
+          },
+          onError: (reason) => {
+            if (valid()) fail(reason);
+          },
+          onReady: () => {
+            if (!valid()) return;
+            clearTimeout(timeout);
+            refreshedOnce = false;
+            retries = 0;
+            change('live');
+          },
         },
-        onError: (reason) => {
-          if (valid()) fail(reason);
-        },
-        onReady: () => {
-          if (!valid()) return;
-          clearTimeout(timeout);
-          refreshedOnce = false;
-          retries = 0;
-          change('live');
-        },
-      });
+        session.browserRefresh && refreshAt ? Math.max(1, refreshAt - Date.now()) : undefined
+      );
     } catch {
       if (valid()) fail('network');
     }

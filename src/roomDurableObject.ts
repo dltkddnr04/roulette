@@ -135,6 +135,16 @@ export class RoomDurableObject {
   async webSocketClose(webSocket: WebSocket, code = 1000): Promise<void> {
     const socket = webSocket as RoomWebSocket;
     const attachment = this.peers.getAttachment(socket);
+    if (
+      attachment.authenticated &&
+      attachment.role === 'host' &&
+      attachment.broadcastSession &&
+      attachment.privateStreams &&
+      !this.streams
+    ) {
+      const state = this.storage.read();
+      if (state) this.streamsFor(attachment.broadcastSession, state);
+    }
     // Complete the close handshake even when the peer initiated it. The
     // disconnect of a replaced host must not invalidate its successor's work.
     this.peers.setAttachment(socket, { role: 'unknown', authenticated: false });
@@ -278,6 +288,10 @@ export class RoomDurableObject {
 
     const requestId = 'requestId' in message ? message.requestId : undefined;
     if (!this.peers.requireHost(socket, attachment, requestId)) return;
+    if (attachment.broadcastSession && attachment.privateStreams && !this.streams) {
+      const state = this.storage.read();
+      if (state) this.streamsFor(attachment.broadcastSession, state);
+    }
     switch (message.type) {
       case 'host.broadcast':
         return this.handleBroadcast(socket, attachment, message);
@@ -302,7 +316,10 @@ export class RoomDurableObject {
     // A hibernating room socket can outlive in-memory OAuth sessions.
     // Reconcile only the owner's link handles on the existing clock ping.
     const includeLinks = owner.authenticated && owner.role === 'host' && owner.broadcastSession;
-    if (includeLinks && this.streams?.tab === owner.broadcastSession) this.streams?.heartbeat();
+    if (includeLinks && owner.privateStreams && !this.streams) {
+      const state = this.storage.read();
+      if (state) this.streamsFor(includeLinks, state);
+    }
     this.peers.send(socket, {
       type: 'pong',
       id: message.id,
@@ -609,8 +626,23 @@ export class RoomDurableObject {
           const a = this.peers.getAttachment(socket);
           if (a.authenticated && a.role === 'host' && a.broadcastSession === tab) this.peers.send(socket, notice);
         }
+      },
+      () => {
+        if (this.streams?.tab !== tab) return;
+        const privateStreams = this.streams.snapshot();
+        for (const socket of this.peers.liveSockets()) {
+          const a = this.peers.getAttachment(socket);
+          if (a.authenticated && a.role === 'host' && a.broadcastSession === tab && a.privateStreams !== privateStreams)
+            this.peers.setAttachment(socket, { ...a, privateStreams });
+        }
       }
     );
+    for (const socket of this.peers.liveSockets()) {
+      const a = this.peers.getAttachment(socket);
+      if (a.authenticated && a.role === 'host' && a.broadcastSession === tab && a.privateStreams)
+        this.streams.wake(a.privateStreams);
+    }
+    if (!hasRoomSource(state.mode, 'broadcast')) this.streams.pause();
     return this.streams;
   }
 
@@ -677,8 +709,7 @@ export class RoomDurableObject {
   private applyRosterEffect(effect: RosterEffect): void {
     switch (effect.type) {
       case 'mode':
-        if (hasRoomSource(effect.mode, 'broadcast')) this.streams?.resume();
-        else this.streams?.pause();
+        if (!hasRoomSource(effect.mode, 'broadcast')) this.streams?.pause();
         if (!hasRoomSource(effect.mode, 'sharing')) this.peers.revokeGuests('sharing_disabled');
         break;
       case 'remove':
@@ -727,6 +758,8 @@ export class RoomDurableObject {
     this.saveRevision(state, now, decision.type === 'remove' || decision.type === 'reset' ? decision : undefined);
     this.applyRosterEffect(decision);
     this.peers.broadcast({ type: 'snapshot', snapshot: roomSnapshot(state) });
+    // The browser rejects opens while its latest snapshot still disables broadcasting.
+    if (decision.type === 'mode' && hasRoomSource(decision.mode, 'broadcast')) this.streams?.resume();
     await this.alarms.schedule(state);
   }
 

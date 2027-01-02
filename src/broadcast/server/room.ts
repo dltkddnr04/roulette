@@ -10,25 +10,21 @@ import { isPlatform, type Platform, platforms } from '../platforms';
 import { parseCommands } from '../rules';
 import { active } from '../session';
 import { type BroadcastBindings, type Credentials, GrantError, nonce, PendingGrants } from './authorization';
-import { chzzkSession } from './chzzk';
-import { connectChzzk } from './chzzkStream';
+import { DirectAttempt } from './direct';
 import { EntryQueue, type EntryTarget } from './entries';
 import { type Json, reply } from './http';
 import { getProfilePhotos } from './profilePhotos';
 import { isOAuth, oauth } from './routes';
 import { savedCookie, vaultFor } from './saved';
 import { startSession } from './session';
-import { alertboxUrl, connectToonation } from './toonation';
-import { connectTwitch } from './twitchStream';
-import type { BroadcastConnection } from './types';
+import { alertboxUrl } from './toonation';
 
-const connectors: Record<Platform, (options: BroadcastConnection) => void | Promise<void>> = {
-  twitch: connectTwitch,
-  chzzk: (options) => connectChzzk(options, chzzkSession),
-  toonation: connectToonation,
-};
+import type { BroadcastConnection, BroadcastEvent } from './types';
 
 type Link = {
+  attempt?: DirectAttempt;
+  sleepingEpoch?: string;
+  fetchingPhotoGrant?: boolean;
   id: string;
   controller: AbortController;
   status: StreamStatus;
@@ -52,7 +48,7 @@ export class RoomStreams {
   private readonly queue: EntryQueue;
   private readonly starts: number[] = [];
   private grace: ReturnType<typeof setTimeout> | undefined;
-  private idle: ReturnType<typeof setTimeout> | undefined;
+
   private retired = false;
   private paused = false;
   private readonly photos = new Map<string, { source: 'twitch' | 'chzzk'; userId: string }>();
@@ -66,7 +62,8 @@ export class RoomStreams {
     readonly tab: string,
     private readonly env: BroadcastBindings,
     private readonly room: EntryTarget,
-    private readonly notify: (notice: StreamNotice) => void
+    private readonly notify: (notice: StreamNotice) => void,
+    private readonly checkpoint: () => void = () => {}
   ) {
     this.queue = new EntryQueue(
       room,
@@ -98,6 +95,58 @@ export class RoomStreams {
 
   activeIds() {
     return Array.from(this.links.values(), (link) => link.id);
+  }
+
+  // Serialized only into the authenticated host's private hibernating socket
+  // attachment. Never put vault proofs into room storage, snapshots or pongs.
+  snapshot() {
+    const entries = [];
+    const commands: string[] = [];
+    for (const [source, link] of this.links) {
+      const epoch = link.sleepingEpoch ?? link.attempt?.epoch;
+      if (!epoch || link.status !== 'live' || !link.savedKey) continue;
+      const { commands: text, ...settings } = link.settings;
+      if (!commands.includes(text)) commands.push(text);
+      entries.push([source, link.id, epoch, link.savedKey, commands.indexOf(text), settings]);
+    }
+    return entries.length ? JSON.stringify([commands, entries]) : undefined;
+  }
+  wake(serialized: string) {
+    if (this.links.size) return;
+    try {
+      const [commands, entries] = JSON.parse(serialized);
+      for (const [source, id, epoch, savedKey, index, raw] of entries) {
+        if (
+          !isPlatform(source) ||
+          !validLinkId(id) ||
+          !validLinkId(epoch) ||
+          typeof savedKey !== 'string' ||
+          !/^[\w-]{43}$/.test(savedKey)
+        )
+          continue;
+        const settings = parseSettings(source, { ...raw, commands: commands[index] });
+        if (!settings) continue;
+        this.links.set(source, {
+          id,
+          settings,
+          savedKey,
+          sleepingEpoch: epoch,
+          status: 'live',
+          commands: parseCommands(settings.commands),
+          controller: new AbortController(),
+        });
+      }
+    } catch {
+      this.links.clear();
+    }
+  }
+  private restart(source: Platform, link: Link) {
+    const key = link.savedKey;
+    if (key) this.start(source, link.id, link.settings, () => this.redeem(source, key), key);
+  }
+  private onWakePacket(source: Platform, link: Link, packet: import('../directProtocol').DirectPacket) {
+    if (packet.op === 'event') this.receive(source, link, packet.event);
+    else if (packet.op === 'error' || packet.op === 'rpc') this.restart(source, link);
   }
 
   private allowStart() {
@@ -187,6 +236,7 @@ export class RoomStreams {
       if (previous && current()) await (await vaultFor(this.env, source, previous)).forget();
       if (!current()) return reply(409);
       link.savedKey = secret;
+      this.checkpoint();
       link.pendingGrant = undefined;
       return reply(204, undefined, savedCookie(source, origin.startsWith('https:'), secret));
     } finally {
@@ -209,7 +259,7 @@ export class RoomStreams {
       this.links.delete(source);
       for (const [id, photo] of this.photos) if (photo.source === source) this.photos.delete(id);
       current.controller.abort();
-      if (!this.links.size) clearTimeout(this.idle);
+      this.checkpoint();
     }
   }
 
@@ -222,8 +272,14 @@ export class RoomStreams {
       return this.stop(source, id);
     }
     if (this.paused) return;
-    const { settings } = message;
     const current = this.links.get(source);
+    if (message.action === 'direct') {
+      if (!current || current.id !== id) return;
+      if (current.attempt?.epoch === message.epoch) current.attempt.receive(message.packet);
+      else if (current.sleepingEpoch === message.epoch) this.onWakePacket(source, current, message.packet);
+      return;
+    }
+    const { settings } = message;
     if (message.action !== 'start') {
       if (!current || current.id !== id) return notify('network');
       if (settings.chat !== current.settings.chat || settings.donation !== current.settings.donation) {
@@ -232,6 +288,7 @@ export class RoomStreams {
       }
       current.settings = settings;
       current.commands = parseCommands(settings.commands);
+      this.checkpoint();
       if (action === 'resume') notify(current.status);
       return;
     }
@@ -268,8 +325,8 @@ export class RoomStreams {
       controller: new AbortController(),
     };
     this.links.set(source, link);
-    this.heartbeat();
     link.session = startSession({
+      browserRefresh: true,
       signal: link.controller.signal,
       chat: settings.chat,
       donation: settings.donation,
@@ -286,7 +343,7 @@ export class RoomStreams {
         if (this.env.BROADCAST_VAULT && !signal.aborted) link.pendingGrant = grant.refreshToken ?? refreshToken;
         return grant;
       },
-      open: (options) => {
+      open: (options, refreshAfter) => {
         if (isOAuth(source)) {
           const { clientId, accessToken, signal } = options;
           link.profile = { clientId, accessToken, signal };
@@ -298,34 +355,53 @@ export class RoomStreams {
             { once: true }
           );
         }
-        return connectors[source]({ ...options, includeVideo: () => link.settings.includeVideo === true });
+        link.attempt = new DirectAttempt(source, id, options, this.notify);
+        link.attempt.open(refreshAfter);
       },
       change: (status) => {
         if (this.links.get(source) !== link) return;
         link.status = status;
+        this.checkpoint();
         if (status === 'live') this.schedulePhotos();
         if (!active(status)) this.stop(source, id);
         this.notify({ type: 'broadcast.status', source, id, status });
       },
-      receive: (event) => {
-        if (this.paused || this.links.get(source) !== link || link.settings.participation?.[event.type] === false)
-          return;
-        const { userId } = event;
-        this.queue.receive(
-          source,
-          event,
-          link.settings,
-          link.commands,
-          isOAuth(source) && this.room.saveProfile
-            ? (participantId) => {
-                if (this.links.get(source) !== link || this.paused) return;
-                this.photos.set(participantId, { source, userId });
-                this.schedulePhotos();
-              }
-            : undefined
-        );
-      },
+      receive: (event) => this.receive(source, link, event),
     });
+  }
+
+  private receive(source: Platform, link: Link, event: BroadcastEvent) {
+    if (this.paused || this.links.get(source) !== link || link.settings.participation?.[event.type] === false) return;
+    const { userId } = event;
+    this.queue.receive(
+      source,
+      event,
+      link.settings,
+      link.commands,
+      isOAuth(source) && this.room.saveProfile
+        ? (participantId) => {
+            if (this.links.get(source) !== link || this.paused) return;
+            this.photos.set(participantId, { source, userId });
+            // CHZZK channel photos use app credentials, never rotate a viewer grant for them.
+            if (link.sleepingEpoch && source === 'chzzk' && this.env.CHZZK_CLIENT_ID)
+              link.profile = { clientId: this.env.CHZZK_CLIENT_ID, accessToken: '', signal: link.controller.signal };
+            if (link.sleepingEpoch && link.savedKey && !link.profile && !link.fetchingPhotoGrant) {
+              link.fetchingPhotoGrant = true;
+              void this.redeem(source, link.savedKey)
+                .then(({ clientId, accessToken }) => {
+                  if (link.controller.signal.aborted) return;
+                  link.profile = { clientId, accessToken, signal: link.controller.signal };
+                  this.schedulePhotos();
+                })
+                .catch(() => {})
+                .finally(() => {
+                  link.fetchingPhotoGrant = false;
+                });
+            }
+            this.schedulePhotos();
+          }
+        : undefined
+    );
   }
 
   // Profile requests never hold up admissions, a round start or another
@@ -399,7 +475,10 @@ export class RoomStreams {
   resume() {
     if (this.retired || !this.paused) return;
     this.paused = false;
-    for (const link of this.links.values()) link.session?.resume();
+    for (const [source, link] of [...this.links]) {
+      if (link.sleepingEpoch && link.savedKey) this.restart(source, link);
+      else link.session?.resume();
+    }
   }
 
   flush() {
@@ -412,22 +491,8 @@ export class RoomStreams {
     this.queue.discard();
   }
 
-  // Stale TCP connections may not get a close event promptly. Only the
-  // authenticated host's 15 s clock pings can keep credentials alive.
-  heartbeat() {
-    if (!this.links.size || this.retired) return;
-    clearTimeout(this.idle);
-    this.idle = setTimeout(() => {
-      this.grants.clear();
-      for (const [source, { id }] of this.links) {
-        this.stop(source, id);
-        this.notify({ type: 'broadcast.status', source, id, status: 'network' });
-      }
-    }, 300_000);
-  }
-
   connected() {
-    this.heartbeat();
+    this.checkpoint();
     clearTimeout(this.grace);
     this.grace = undefined;
   }
@@ -436,7 +501,6 @@ export class RoomStreams {
   // tab, a reload, closing the room or a deploy always retires the old grants.
   disconnected(expired: () => void) {
     this.grants.clear();
-    clearTimeout(this.idle);
     if (!this.links.size) {
       expired();
       return;
@@ -447,7 +511,6 @@ export class RoomStreams {
 
   dispose() {
     this.retired = true;
-    clearTimeout(this.idle);
     clearTimeout(this.grace);
     this.grants.clear();
     this.cancelledRestores.clear();

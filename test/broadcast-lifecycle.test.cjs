@@ -326,55 +326,57 @@ test('queue saturation coalesces host warnings and clearing drops all pending ca
   assert.equal(clock.timers.size, 0);
 });
 
-test('a missing host heartbeat or elapsed reconnect grace shuts down the remote session', async (t) => {
+test('idle direct links leave no server timer and expire only after disconnect grace', async (t) => {
   const { streams, clock, notices } = server(t);
-  let released = 0;
-  t.mock.method(
-    global,
-    'fetch',
-    (_url, { signal }) =>
-      new Promise((_, reject) => {
-        signal.addEventListener(
-          'abort',
-          () => {
-            released++;
-            reject(new Error('cancelled'));
-          },
-          { once: true }
-        );
-      })
-  );
-  const start = async () => {
-    streams.control({
-      type: 'host.broadcast',
-      action: 'start',
-      id: tab,
-      source: 'toonation',
-      overlay,
-      settings: { ...rules, commands: '' },
-    });
-    await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(streams.activeIds(), [tab]);
-    assert.equal(clock.count(300000), 1);
-  };
-  await start();
-  streams.heartbeat();
-  assert.equal(clock.count(300000), 1);
-  clock.run(300000);
-  assert.deepEqual(streams.activeIds(), []);
-  assert.equal(notices.at(-1).status, 'network');
-  assert.equal(released, 1);
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('{"payload":"fake-session"}'));
+  const base = { type: 'host.broadcast', source: 'toonation', id: tab };
+  streams.control({ ...base, action: 'start', overlay, settings: { ...rules, commands: '' } });
+  await new Promise((resolve) => setImmediate(resolve));
+  const open = notices.at(-1);
+  assert.equal(open.op, 'open');
+  assert.deepEqual(parseRoomServerMessage(open), open);
+  const ready = { ...base, action: 'direct', epoch: open.epoch, packet: { op: 'ready' } };
+  streams.control({ ...ready, epoch: 'a'.repeat(32) });
+  assert.equal(notices.at(-1).op, 'open');
+  streams.control(parseRoomClientMessage(ready));
+  assert.equal(notices.at(-1).op, 'open');
+  assert.equal(fetch.mock.callCount(), 0);
+  streams.control({ ...ready, packet: { op: 'rpc', method: 'socket', seq: 1, data: {} } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(notices.at(-1).status, 200);
+  streams.control(ready);
+  assert.equal(notices.at(-1).status, 'live');
+  assert.equal(fetch.mock.callCount(), 1);
   assert.equal(clock.timers.size, 0);
-  await start();
   const retire = () => streams.dispose();
   streams.disconnected(retire);
   assert.equal(clock.count(10000), 1);
   streams.connected();
-  assert.equal(clock.count(10000), 0);
-  assert.equal(clock.count(300000), 1);
+  assert.equal(clock.timers.size, 0);
   streams.disconnected(retire);
   clock.run(10000);
-  assert.equal(released, 2);
   assert.deepEqual(streams.activeIds(), []);
   assert.equal(clock.timers.size, 0);
+});
+
+test('a sleeping room accepts only the previous live receiver without opening another socket', (t) => {
+  const { streams, clock, notices } = server(t);
+  const source = 'toonation',
+    epoch = 'a'.repeat(32);
+  const saved = JSON.stringify([['!join'], [[source, tab, epoch, 'x'.repeat(43), 0, rules]]]);
+  streams.wake(saved);
+  assert.deepEqual(streams.activeIds(), [tab]);
+  assert.equal(streams.snapshot(), saved);
+  const received = [];
+  t.mock.method(streams.queue, 'receive', (...args) => received.push(args));
+  const event = { type: 'donation', userId: '123', displayName: 'User', eventId: 'receipt:1', amount: 1000 };
+  const frame = { type: 'host.broadcast', id: tab, source, action: 'direct', epoch, packet: { op: 'event', event } };
+  streams.control({ ...frame, epoch: tab });
+  assert.equal(received.length, 0);
+  streams.control(parseRoomClientMessage(frame));
+  assert.deepEqual(received[0][1], event);
+  assert.equal(clock.timers.size, 0);
+  assert.deepEqual(notices, []);
+  for (const amount of [0, NaN, 1.5, '100', 1e10])
+    assert.equal(parseRoomClientMessage({ ...frame, packet: { op: 'event', event: { ...event, amount } } }), null);
 });

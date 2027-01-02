@@ -1280,6 +1280,19 @@ test('room writes and hibernation attachments exclude live grants, token pairs a
     overlay: 'https://toon.at/widget/alertbox/private-widget',
   });
   await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(signals.length, 0);
+  const opens = host.messages.filter((m) => m.type === 'broadcast.direct' && m.op === 'open');
+  assert.equal(opens.length, 2);
+  for (const { source, id, epoch } of opens) {
+    await sendRoom(fixture, host, {
+      type: 'host.broadcast',
+      action: 'direct',
+      source,
+      id,
+      epoch,
+      packet: { op: 'rpc', seq: 1, method: source === 'chzzk' ? 'session' : 'socket', data: {} },
+    });
+  }
   assert.equal(signals.length, 2);
   await roster(fixture, host, 'close-qr');
   const stored = JSON.stringify(fixture.state());

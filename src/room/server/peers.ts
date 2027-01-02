@@ -13,6 +13,7 @@ type RoomRole = 'unknown' | 'host' | 'guest';
 export type SocketAttachment = Readonly<{
   role: RoomRole;
   broadcastSession?: string;
+  privateStreams?: string;
   authenticated: boolean;
   // Undefined until this socket subscribes. -1 marks a completed initial sync.
   avatarCursor?: number;
@@ -48,6 +49,9 @@ function attachmentRole(value: unknown): SocketAttachment {
     role,
     authenticated: value.authenticated,
     ...(isSafeInteger(value.avatarCursor) && value.avatarCursor >= -1 && { avatarCursor: value.avatarCursor }),
+    ...(role === 'host' &&
+      value.authenticated &&
+      typeof value.privateStreams === 'string' && { privateStreams: value.privateStreams }),
     ...(role === 'host' && validLinkId(value.broadcastSession) && { broadcastSession: value.broadcastSession }),
     ...(typeof participantId === 'string' ? { participantId } : {}),
     ...(supportsPhysicsTickCatchUp === true ? { supportsPhysicsTickCatchUp: true as const } : {}),
@@ -180,6 +184,9 @@ export class RoomPeers {
       role: attachment.role,
       authenticated: attachment.authenticated,
       ...(attachment.avatarCursor !== undefined && { avatarCursor: attachment.avatarCursor }),
+      ...(attachment.role === 'host' &&
+        attachment.authenticated &&
+        attachment.privateStreams && { privateStreams: attachment.privateStreams }),
       ...(attachment.broadcastSession && { broadcastSession: attachment.broadcastSession }),
       ...(attachment.participantId ? { participantId: attachment.participantId } : {}),
       ...(attachment.supportsPhysicsTickCatchUp ? { supportsPhysicsTickCatchUp: true } : {}),
