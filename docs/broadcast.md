@@ -132,7 +132,7 @@ pnpm exec wrangler secret put CHZZK_CLIENT_SECRET
 2. 로그인 리디렉션에는 일시적으로 인가 코드가 들어갑니다. Worker가 두 플랫폼 모두에서 콜백 전용 `HttpOnly`·`SameSite=Lax` 쿠키와 로그인 요청의 `state` 값을 확인합니다. HTTPS에서는 `Secure`를 적용합니다. 팝업은 주소에서 쿼리를 지우고 해당 로그인에만 유효한 일회용 티켓을 돌려줍니다. 로그인 대기는 최대 5분, 티켓은 최대 30초간 유효합니다.
 3. 진행자는 공유방 소켓으로 티켓과 접수 규칙을 보냅니다. 방 서버는 방·탭·플랫폼·연결 ID와 선택한 권한이 일치할 때만 인가 코드를 교환합니다. OAuth 액세스·갱신 토큰은 서버에만 둡니다.
 4. 진행자 브라우저의 전용 워커가 [Twitch EventSub](https://dev.twitch.tv/docs/eventsub/handling-websocket-events/)와 치지직 Socket.IO에 직접 연결하고 서버가 해당 세션의 이벤트 구독을 요청합니다. 투네이션은 서버가 통합 알림창을 읽고 진행자에게만 연결 주소를 보냅니다. 워커가 해당 주소로 직접 연결합니다. [투네이션 호환 방식](https://github.com/bbobbogi/stream4j/blob/main/src/main/java/io/github/bbobbogi/stream4j/toonation/ToonationChat.java)은 비공식이며 변경될 수 있습니다.
-5. 워커가 참여 명령과 허용된 후원을 선별해 진행자 소켓으로 보고합니다. 방 서버가 권한, 연결 세대, 참여 설정, 중복과 한도를 확인하고 구슬 수를 계산합니다. 참가자는 이벤트를 제출할 수 없습니다. 진행자가 변조한 보고를 플랫폼 원본과 독립적으로 대조할 수 없으므로 정산 증빙으로 사용하지 마세요. [구조와 비용 비교](browser-broadcast.md)를 참고하세요.
+5. 워커가 참여 명령과 허용된 후원을 선별해 진행자 소켓으로 보고합니다. 방 서버가 권한, 연결 세대, 참여 설정, 중복과 한도를 확인하고 구슬 수를 계산합니다. 참가자는 이벤트를 제출할 수 없습니다. 진행자가 변조한 보고를 플랫폼 원본과 독립적으로 대조할 수 없으므로 정산 증빙으로 사용하지 마세요. [구조와 비용 비교](hybrid-broadcast.md)를 참고하세요.
 
 **보관과 종료**
 
@@ -148,7 +148,9 @@ pnpm exec wrangler secret put CHZZK_CLIENT_SECRET
 
 로그인 쿠키, 인가 코드, 알림창 URL, 공유방 제어 메시지는 비공개 정보로 취급합니다. [Workers 로그 설정](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)에서 자동 요청 기록과 추적을 끄고 쿼리 문자열을 가립니다. 별도의 실시간 로그·프록시·분석 도구에서도 요청 주소, 헤더와 본문을 수집하지 않도록 확인하세요. 외부에 노출된 키는 재발급하고 플랫폼 승인을 철회하세요.
 
-방송 수신용 서버 소켓과 상시 타이머를 제거했습니다. 요청 처리와 임시 작업이 끝나면 [Durable Object가 절전 상태에 들어갈 수 있습니다](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/). 진행자별 연결 시도는 현재 방 세션에서 1분에 12회로 제한합니다. 같은 이벤트 ID의 재전송을 구분하기 위해 최근 후원 식별값을 최대 2,000개 보관합니다. 플랫폼이 고유 ID를 제공하지 않으면 재전송을 완벽히 구분할 수 없습니다. 단절 기간의 후원은 소급 보장되지 않으므로 지급·정산은 플랫폼 기록으로 확인하세요.
+진행자 탭을 다른 탭 뒤에 두면 서버가 같은 플랫폼에 보조 연결을 엽니다. 브라우저 연결은 그대로 두고 보조 구독이 완료되면 서버 수신분만 명단에 반영합니다. 복귀 시 브라우저에서 유효한 신호가 도착하고 명단 동기화가 끝나면 보조 연결이 닫힙니다. 탭이 숨김을 알렸고 방 소켓이 유지되면 마지막 통신 확인 후 최대 1시간까지 기다립니다. 사전 통지 없이 응답이 멎으면 75초 후 보조 연결을 시도하고 마지막 통신 확인에서 5분이 지나면 정리합니다. 장시간 기기 절전이나 두 경로가 동시에 끊긴 구간은 복원할 수 없습니다. [하이브리드 수신 검증과 한계](hybrid-broadcast.md)를 참고하세요.
+
+진행자 탭이 보이고 정상 수신 중일 때 서버는 플랫폼 소켓을 유지하지 않습니다. 요청 처리와 임시 작업이 끝나면 [Durable Object가 절전 상태에 들어갈 수 있습니다](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/). 진행자별 연결 시도는 현재 방 세션에서 1분에 12회로 제한합니다. 같은 이벤트 ID의 재전송을 구분하기 위해 최근 후원 식별값을 최대 2,000개 보관합니다. 플랫폼이 고유 ID를 제공하지 않으면 재전송을 완벽히 구분할 수 없습니다. 단절 기간의 후원은 소급 보장되지 않으므로 지급·정산은 플랫폼 기록으로 확인하세요.
 
 ## 검증과 플랫폼 확장
 
@@ -156,4 +158,4 @@ pnpm exec wrangler secret put CHZZK_CLIENT_SECRET
 
 실제 계정은 테스트 방에서 QR 참가자 한 명과 채팅 참여 한 명부터 확인합니다. 지원하는 플랫폼은 테스트 알림을 사용하세요. 테스트 알림은 계정 정보와 무관하게 지급되지 않는지 확인하세요.
 
-새 플랫폼은 [플랫폼 목록](../src/broadcast/platforms.ts)에 이름·단위·기본값을 추가합니다. [DirectConnection](../src/broadcast/providers/types.ts)을 받는 수신기와 파서를 구현하고 [브라우저 연결](../src/broadcast/directConnect.ts)과 [서버의 일회성 요청](../src/broadcast/server/direct.ts)에 등록합니다. OAuth 방식이면 [인증 레지스트리](../src/broadcast/server/routes.ts)에 제공자를 추가합니다. [접수 대기열](../src/broadcast/server/entries.ts)과 [명단 정책](../src/broadcast/server/enrollment.ts)은 공유합니다. 브라우저 빌드는 서버 전용 모듈이 포함되면 실패합니다.
+새 플랫폼은 [플랫폼 목록](../src/broadcast/platforms.ts)에 이름·단위·기본값을 추가합니다. [DirectConnection](../src/broadcast/providers/types.ts)을 받는 수신기와 파서를 구현하고 [브라우저 연결](../src/broadcast/directConnect.ts)과 [서버의 일회성 요청](../src/broadcast/server/direct.ts), [서버 보조 연결과 허용 호스트](../src/broadcast/server/auxiliary.ts)에 등록합니다. OAuth 방식이면 [인증 레지스트리](../src/broadcast/server/routes.ts)에 제공자를 추가합니다. [접수 대기열](../src/broadcast/server/entries.ts)과 [명단 정책](../src/broadcast/server/enrollment.ts)은 공유합니다. 브라우저 빌드는 서버 전용 모듈이 포함되면 실패합니다.
