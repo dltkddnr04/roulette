@@ -30,7 +30,7 @@ function buildWorker(config) {
   return bundle.outputFiles[0].text;
 }
 
-function runtime(port) {
+function runtime(port, { soop = false } = {}) {
   const configPath = 'wrangler.jsonc';
   const { config } = parseConfigFileTextToJson(configPath, readFileSync(configPath, 'utf8'));
   // CI also exercises the exact artifact emitted by Wrangler's dry run.
@@ -73,6 +73,7 @@ function runtime(port) {
             TWITCH_CLIENT_ID: 'twitchExample',
             CHZZK_CLIENT_ID: 'chzzkExample',
             CHZZK_CLIENT_SECRET: 'chzzkMockSecret',
+            ...(soop && { SOOP_CLIENT_ID: 'soopExample', SOOP_CLIENT_SECRET: 'soopMockSecret' }),
           },
         },
         {

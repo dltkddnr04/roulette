@@ -18,8 +18,8 @@ async function until(read, description) {
   assert.fail(`Timeout waiting for ${description}`);
 }
 
-async function setup(t, mode = 'both') {
-  const mf = runtime();
+async function setup(t, mode = 'both', options = {}) {
+  const mf = runtime(undefined, options);
   const clients = [];
   t.after(async () => {
     for (const client of clients) {
@@ -541,4 +541,46 @@ test('a first CHZZK donation resolves the donor photo without a previous chat me
   assert.equal((await mock()).originals.length, 0);
   assert.match(photo.image, /^data:image\/png;base64,/);
   assert.doesNotMatch(JSON.stringify(host.messages), /private-c-id|nng-phinf/);
+});
+
+test('SOOP OAuth, binary join and scoped gifts coexist with QR and Twitch', { timeout: 20000 }, async (t) => {
+  const { connect, authorize, mock, post } = await setup(t, 'both', { soop: true });
+  const host = await connect();
+  const guest = await connect(null);
+  const soopId = linkId();
+  host.send({
+    ...start('soop', soopId, { ticket: await authorize('soop', soopId) }),
+    settings: { ...start('soop', soopId, {}).settings, step: 10 },
+  });
+  await host.wait('live', 'soop');
+  const twitchId = linkId();
+  host.send(start('twitch', twitchId, { ticket: await authorize('twitch', twitchId) }));
+  await host.wait('live', 'twitch');
+  await mock('twitch', events.twitch);
+  const chat = ['!join', 'private-soop-user', '', '', '', 'SoopViewer', '', 'chat-time'];
+  const gift = { code: 18, fields: ['owner', 'private-soop-user', 'SoopViewer', '29', 'fan'] };
+  await mock('soop', [
+    { code: 5, fields: chat },
+    { code: 5, fields: ['!join other', 'ignored', '', '', '', 'Ignored'] },
+    { code: 18, fields: ['other-owner', 'ignored', 'Ignored', '900', 'fan'] },
+    { code: 19, fields: ['owner', 'ignored', 'Ignored', '900', 'fan'] },
+    { code: 105, fields: ['', 'owner', 'ignored', 'Ignored', '900', 'fan'] },
+    { code: 87, fields: ['', 'owner', 'ignored', 'Ignored', '', '', '', '', '', '900', 'fan'] },
+    gift,
+    gift,
+  ]);
+  for (const client of [host, guest]) {
+    await until(
+      () => client.messages.some((m) => m.type === 'roster.update' && m.marbles === 8 && m.people === 3),
+      'QR, Twitch and SOOP roster'
+    );
+    assert.doesNotMatch(JSON.stringify(client.messages), providerSecret);
+  }
+  const info = await mock();
+  assert.deepEqual(info.active, ['soop', 'twitch']);
+  assert.equal(info.exchanges, 2);
+  assert.equal((await post('soop/refresh', linkId())).status, 404);
+  host.send({ type: 'host.broadcast', action: 'stop', source: 'soop', id: soopId });
+  await until(async () => !(await mock()).active.includes('soop'), 'SOOP socket closed');
+  assert.ok((await mock()).active.includes('twitch'));
 });
