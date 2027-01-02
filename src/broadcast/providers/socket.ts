@@ -1,5 +1,5 @@
-/** A Cloudflare socket returned by a successful fetch upgrade. */
-export type WorkerSocket = WebSocket & { accept(): void };
+/** Native sockets are already open. Test transports can defer delivery until listeners attach. */
+export type WorkerSocket = WebSocket & { accept?(): void };
 export type SocketUpgrade = (url: string, signal: AbortSignal) => Promise<WorkerSocket>;
 
 /** Open a native browser socket after the caller has checked the destination. */
@@ -14,8 +14,7 @@ export const browserSocket: SocketUpgrade = (url, signal) => {
       fixture && /^ws:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/[^?#]*$/.test(fixture)
         ? `${fixture}?url=${encodeURIComponent(url)}`
         : url;
-    const socket = new WebSocket(destination) as WorkerSocket;
-    socket.accept = () => {};
+    const socket = new WebSocket(destination);
     const deadline = setTimeout(() => fail(), 15_000);
     const cleanup = () => {
       clearTimeout(deadline);

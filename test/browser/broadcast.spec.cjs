@@ -128,6 +128,7 @@ test('sharing and broadcasting can be enabled independently and switched in the 
     if (request.method() === 'POST' && url.pathname === '/api/rooms') creations.push(url.searchParams.get('mode'));
   });
   page.on('websocket', (socket) => {
+    if (!socket.url().includes('/api/rooms/')) return;
     sockets.push(socket);
     socket.on('framesent', (event) => controls.push(JSON.parse(event.payload)));
   });
@@ -591,6 +592,7 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   page.on('request', (req) => requests.push(req.url()));
   page.on('websocket', (socket) => {
     sockets.push(socket.url());
+    if (!socket.url().includes('/api/rooms/')) return;
     socket.on('framesent', (ev) => sent.push(ev.payload));
     socket.on('framereceived', (ev) => received.push(ev.payload));
   });
@@ -620,7 +622,16 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   expect(names).toContain('Moon*4');
   expect(names.filter((name) => name.startsWith('June'))).toHaveLength(2);
   expect(names).toHaveLength(3);
-  expect(sockets).toEqual([`${baseURL.replace('http', 'ws')}/api/rooms/${code}/ws`]);
+  expect(sockets.filter((s) => s.includes('/api/rooms/'))).toEqual([
+    `${baseURL.replace('http', 'ws')}/api/rooms/${code}/ws`,
+  ]);
+  // WebKit may not surface dedicated worker sockets to Playwright.
+  const destinations = sockets
+    .filter((s) => s.includes('/__fixture__/socket'))
+    .map((s) => new URL(new URL(s).searchParams.get('url')).hostname);
+  if (destinations.length)
+    expect(destinations.sort()).toEqual(['eventsub.wss.twitch.tv', 'ssio08.nchat.naver.com', 'ws.toon.at']);
+  expect(page.workers().filter((w) => w.url().includes('directWorker'))).toHaveLength(3);
   expect(requests.join(' ')).not.toMatch(
     /\/broadcast\/\w+\/(exchange|refresh|listen|session|subscribe)|twitch\.tv|sooplive\.com|nchat\.naver\.com|toon\.at/
   );
@@ -630,11 +641,17 @@ test('account logins and an alert URL feed one multiplayer roster without leakin
   expect(controls).toHaveLength(3);
   expect(controls.filter((m) => m.overlay === events.overlay)).toHaveLength(1);
   expect(controls.filter((m) => m.ticket?.length === 43)).toHaveLength(2);
-  expect(sent.join('')).not.toMatch(/host\.entries|test-access|test-refresh|private-|"amount"|MockSecret|[a-z]+-code"/);
+  expect(sent.join('')).not.toMatch(
+    /host\.entries|test-access|test-refresh|MockSecret|[a-z]+-code"|private-auth|private-overlay-payload/
+  );
+  expect(JSON.stringify(sent.map((f) => JSON.parse(f)).filter((m) => m.action !== 'direct'))).not.toMatch(
+    /private-|"amount"/
+  );
   expect(received.join('')).not.toMatch(
-    /test-access|test-refresh|fixture-key|private-|!참가|!참여|!join|Bearer|MockSecret|"ticket"/
+    /test-access|test-refresh|fixture-key|!참가|!참여|!join|Bearer|MockSecret|"ticket"/
   );
   const messages = received.map((frame) => JSON.parse(frame));
+  expect(JSON.stringify(messages.filter((m) => m.type !== 'broadcast.direct'))).not.toContain('private-');
   expect(JSON.stringify(messages.filter((m) => m.type !== 'broadcast.activity'))).not.toContain('"amount"');
   const items = messages.filter((m) => m.type === 'broadcast.activity').flatMap((m) => m.items);
   expect(items.filter((item) => item.source === 'toonation')).toEqual([
@@ -1196,6 +1213,7 @@ test('a returning host receives paged photos once and resumes saved links only b
   const pages = [];
   page.on('websocket', (socket) =>
     socket.on('framereceived', ({ payload }) => {
+      if (!socket.url().includes('/api/rooms/')) return;
       const message = JSON.parse(payload.toString());
       if (message.type === 'room.avatars') pages.push(message.images.length);
     })

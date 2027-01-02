@@ -312,7 +312,7 @@ export function connectChzzk(
         (message) => receive(message.data),
         () => fail('network')
       );
-      socket.accept();
+      socket.accept?.();
     } catch {
       fail('network');
     }

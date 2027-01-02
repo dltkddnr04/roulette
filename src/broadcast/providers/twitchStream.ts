@@ -321,7 +321,7 @@ export function connectTwitch(connection: DirectConnection, request: TwitchReque
         socket,
         listenSocket(socket, receive, () => fail('network'))
       );
-      socket.accept();
+      socket.accept?.();
     } catch {
       fail('network');
     }

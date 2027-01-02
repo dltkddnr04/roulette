@@ -39,6 +39,10 @@ function initial(): HostState {
 }
 
 type Link = {
+  receiver?: import('./receiver').Receiver;
+  epoch?: string;
+  refresh?: ReturnType<typeof setTimeout>;
+  pending?: import('./directProtocol').DirectPacket[];
   id: string;
   controller: AbortController;
   acknowledged: boolean;
@@ -49,8 +53,7 @@ type Link = {
   timeout?: ReturnType<typeof setTimeout>;
 };
 
-/** A host sends control messages only. Credentials, sockets and event parsing
- * belong to the room server, independently of this panel's visibility. */
+/** The authenticated tab owns receivers independently of the settings panel. */
 export class BroadcastHost {
   private state = initial();
   private readonly listeners = new Set<() => void>();
@@ -217,8 +220,47 @@ export class BroadcastHost {
       for (const [source, link] of this.links) {
         // An unfinished authorization is not a login we can resume.
         if (this.state.connections[source].status === 'authorizing') this.drop(source);
-        else if (link.acknowledged) clearTimeout(link.timeout);
+        else {
+          this.closeReceiver(link);
+          if (link.acknowledged) clearTimeout(link.timeout);
+        }
       }
+    }
+  }
+
+  private closeReceiver(link: Link) {
+    clearTimeout(link.refresh);
+    link.receiver?.close();
+    link.receiver = undefined;
+    link.epoch = undefined;
+    link.pending = undefined;
+  }
+  private async direct(detail: import('./directProtocol').DirectNotice) {
+    const { source, id, epoch } = detail;
+    const link = this.links.get(source);
+    if (!link || link.id !== id || !hasRoomSource(this.room.currentSnapshot?.mode, 'broadcast')) return;
+    if (detail.op === 'result') {
+      if (link.epoch === epoch) link.receiver?.result(detail);
+      return;
+    }
+    this.closeReceiver(link);
+    link.epoch = epoch;
+    const send = (packet: import('./directProtocol').DirectPacket) => {
+      if (link.epoch !== epoch || link.controller.signal.aborted) return;
+      if (!this.room.controlStream({ type: 'host.broadcast', action: 'direct', source, id, epoch, packet })) {
+        const pending = (link.pending ??= []);
+        if (pending.length < 256) pending.push(packet);
+        else this.update({ failed: true });
+      }
+    };
+    try {
+      const { Receiver } = await import('./receiver');
+      if (link.epoch !== epoch || link.controller.signal.aborted) return;
+      link.receiver = new Receiver(source, this.settings(source), send);
+      if (detail.refreshAfter)
+        link.refresh = setTimeout(() => send({ op: 'error', reason: 'auth' }), detail.refreshAfter);
+    } catch {
+      send({ op: 'error', reason: 'unavailable' });
     }
   }
 
@@ -227,7 +269,20 @@ export class BroadcastHost {
     if (link?.id !== detail.id) return;
     link.acknowledged = true;
     clearTimeout(link.timeout);
+    if (detail.status !== 'live' && detail.status !== 'connecting') this.closeReceiver(link);
     this.status(detail.source, detail.id, detail.status);
+    if (detail.status === 'live' && link.epoch && link.pending) {
+      for (const packet of link.pending)
+        this.room.controlStream({
+          type: 'host.broadcast',
+          action: 'direct',
+          source: detail.source,
+          id: detail.id,
+          epoch: link.epoch,
+          packet,
+        });
+      link.pending = undefined;
+    }
     if (link.pendingSync && active(detail.status)) {
       this.sync(detail.source, link, link.pendingSync);
       link.pendingSync = undefined;
@@ -271,6 +326,8 @@ export class BroadcastHost {
           limited: this.state.limited + detail.limited,
           failed: this.state.failed || detail.failed,
         });
+      case 'broadcast.direct':
+        return void this.direct(detail);
       case 'broadcast.status':
         return this.onStatus(detail);
       case 'broadcast.sync':
@@ -330,6 +387,7 @@ export class BroadcastHost {
       link.pendingSync = action;
       return;
     }
+    link.receiver?.configure(this.settings(source));
     this.room.controlStream({ type: 'host.broadcast', action, source, id: link.id, settings: this.settings(source) });
   }
   configure(change: Partial<BroadcastPreferences>) {
@@ -350,7 +408,14 @@ export class BroadcastHost {
     const controller = new AbortController();
     const link: Link = { id, controller, acknowledged: false, restored: restore };
     this.links.set(source, link);
-    controller.signal.addEventListener('abort', () => clearTimeout(link.timeout), { once: true });
+    controller.signal.addEventListener(
+      'abort',
+      () => {
+        this.closeReceiver(link);
+        clearTimeout(link.timeout);
+      },
+      { once: true }
+    );
     const start = (payload: { ticket: string } | { overlay: string } | null) => {
       if (controller.signal.aborted) return;
       this.change(source, { status: 'connecting' });

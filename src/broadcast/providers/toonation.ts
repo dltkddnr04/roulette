@@ -7,7 +7,7 @@ import type { BroadcastConnection, BroadcastEvent, DirectConnection } from './ty
 
 // Interoperability with the integrated alert box, not a public webhook API.
 // Keep both destinations fixed. A supplied URL must never become an arbitrary
-// fetch/redirect target, and neither the widget key nor its payload leaves here.
+// fetch/redirect target, the browser receives the resolved socket path only.
 export function alertboxUrl(input: unknown): string | null {
   if (!field(input, 1024)) return null;
   const key = /^https:\/\/toon\.at\/widget\/alertbox\/([A-Za-z0-9_-]{1,512})\/?(?:[?#].*)?$/.exec(input)?.[1];
@@ -177,7 +177,7 @@ export async function connectToonation(
         },
         () => stop('network')
       );
-      socket.accept();
+      socket.accept?.();
       if (stopped) return;
       if (deadline !== undefined) clearTimeout(deadline);
       heartbeat = setInterval(() => {

@@ -4,26 +4,31 @@ import { object, type TwitchRequest } from './providers/http';
 import { browserSocket, type SocketUpgrade } from './providers/socket';
 import { connectToonation } from './providers/toonation';
 import { connectTwitch } from './providers/twitchStream';
-import type { BroadcastConnection } from './providers/types';
+import type { DirectConnection } from './providers/types';
 
 export type BroadcastRpc = (action: string, data: Record<string, unknown>) => Promise<Response>;
+type Connector = (options: DirectConnection, rpc: BroadcastRpc, upgrade: SocketUpgrade) => void | Promise<void>;
 
-/** Connect from the host browser. Provider credentials remain on the server. */
+const receivers: Record<Platform, Connector> = {
+  chzzk: (options, rpc, upgrade) => connectChzzk(options, (action, data) => rpc(action, data), upgrade),
+  toonation: (options, rpc, upgrade) => connectToonation(options, upgrade, () => rpc('socket', {})),
+  twitch: (options, rpc, upgrade) => {
+    const request: TwitchRequest = async (action, data, signal) => {
+      if (signal.aborted) throw new Error('Cancelled');
+      const response = await rpc(action, data);
+      if (!response.ok || action !== 'validate') return { status: response.status, data: {} };
+      return { status: response.status, data: object(await response.json()) };
+    };
+    return connectTwitch(options, request, upgrade);
+  },
+};
+
+/** Provider credentials remain on the server. Only short-lived connection data crosses this boundary. */
 export function connectDirect(
   source: Platform,
-  options: Omit<BroadcastConnection, 'clientId' | 'accessToken'>,
+  options: DirectConnection,
   rpc: BroadcastRpc,
   upgrade: SocketUpgrade = browserSocket
 ): void | Promise<void> {
-  if (source === 'chzzk') {
-    return connectChzzk(options, (action, data) => rpc(action, data), upgrade);
-  }
-  if (source === 'toonation') return connectToonation(options, upgrade, () => rpc('socket', {}));
-  const request: TwitchRequest = async (action, data, signal) => {
-    if (signal.aborted) throw new Error('Cancelled');
-    const response = await rpc(action, data);
-    if (!response.ok || action !== 'validate') return { status: response.status, data: {} };
-    return { status: response.status, data: object(await response.json()) };
-  };
-  return connectTwitch(options, request, upgrade);
+  return receivers[source](options, rpc, upgrade);
 }

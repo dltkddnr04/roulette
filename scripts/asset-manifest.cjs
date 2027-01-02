@@ -28,7 +28,8 @@ function securityHeaders(html) {
     "img-src 'self' data: blob:",
     "media-src 'self' blob:",
     "worker-src 'self'",
-    "connect-src 'self'",
+    "connect-src 'self' wss://eventsub.wss.twitch.tv wss://*.nchat.naver.com wss://ws.toon.at" +
+      (process.argv.includes('--test-provider-ws') ? ' ws://127.0.0.1:8789' : ''),
   ].join('; ');
   return [
     '/*',
