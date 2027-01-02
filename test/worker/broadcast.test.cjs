@@ -51,7 +51,7 @@ async function setup(t, mode = 'both') {
     stop(source);
     const controller = new AbortController();
     const results = new Map();
-    const attempt = { abort: () => controller.abort(), results };
+    const attempt = { send, abort: () => controller.abort(), results };
     attempts.set(source, attempt);
     let seq = 0;
     const rpc = (_method, _data) =>
@@ -177,15 +177,15 @@ async function setup(t, mode = 'both') {
     assert.ok(ticket);
     return ticket;
   }
-  async function mock(source, frames) {
+  async function mock(source, frames, leg) {
     const res = await mf.dispatchFetch('http://127.0.0.1/api/__fixture__/events', {
       method: 'POST',
-      body: JSON.stringify({ source, frames }),
+      body: JSON.stringify({ source, frames, leg }),
     });
     assert.equal(res.status, source ? 204 : 200);
     if (!source) return res.json();
   }
-  return { tab, connect, authorize, post, mock, mf };
+  return { tab, connect, authorize, post, mock, mf, report: (source, packet) => attempts.get(source).send(packet) };
 }
 
 function start(source, id, credential) {
@@ -590,5 +590,63 @@ test(
     assert.ok(!guest.messages.some((m) => m.type === 'broadcast.activity'));
     assert.doesNotMatch(JSON.stringify(guest.messages), providerSecret);
     assert.doesNotMatch(JSON.stringify(host.messages.filter((m) => m.type !== 'broadcast.activity')), providerSecret);
+  }
+);
+
+test(
+  'all three server legs admit while browser delivery is suspended and release after a matching probe',
+  { timeout: 30000 },
+  async (t) => {
+    const { connect, authorize, mock, report } = await setup(t);
+    const host = await connect(),
+      guest = await connect(null);
+    const sources = ['chzzk', 'twitch', 'toonation'];
+    for (const source of sources) {
+      const id = linkId();
+      host.send(
+        start(
+          source,
+          id,
+          source === 'toonation' ? { overlay: events.overlay } : { ticket: await authorize(source, id) }
+        )
+      );
+      await host.wait('live', source);
+      report(source, { op: 'visibility', hidden: true, serial: 1 });
+    }
+    await until(async () => {
+      const info = await mock();
+      return sources.every((s) => info.legs[s]?.length === 2);
+    }, 'parallel provider sockets');
+    // A WebSocket upgrade can precede confirmation of both subscriptions.
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    await mock('chzzk', events.chzzk, 2);
+    await mock('twitch', events.twitch, 2);
+    await mock('toonation', [events.gift('aux', 'Night', 4200)], 2);
+    await until(
+      () => guest.messages.some((m) => m.type === 'roster.update' && m.marbles === 12),
+      'QR guest receives server-only roster'
+    );
+    for (const source of sources) {
+      report(source, { op: 'visibility', hidden: false, serial: 2 });
+      report(source, { op: 'healthy', serial: 1 });
+    }
+    host.send({ type: 'ping', id: 'watch', clientSentAt: Date.now() });
+    const pong = await until(() => host.messages.find((m) => m.id === 'watch'), 'watchdog confirmation');
+    assert.equal(pong.auxiliaryIds.length, 3);
+    for (const source of sources) report(source, { op: 'healthy', serial: 2 });
+    await until(async () => {
+      const info = await mock();
+      return sources.every((s) => info.legs[s]?.join(',') === '1');
+    }, 'only original browser legs');
+    await until(
+      () =>
+        host.messages.some(
+          (m) =>
+            m.type === 'snapshot' &&
+            m.snapshot.participants.reduce((sum, person) => sum + (person.marbles ?? 1), 0) === 12
+        ),
+      'host resynchronized'
+    );
+    assert.ok(!guest.messages.some((m) => m.auxiliaryIds || m.type.startsWith('broadcast.')));
   }
 );

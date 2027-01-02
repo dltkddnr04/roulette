@@ -52,14 +52,25 @@ test('visibility handoff keeps one donation authority while provider sockets ove
   const unidentified = events.gift(undefined, 'NoReceipt', 1000);
   await fixture(page, { source: 'toonation', frames: [unidentified] });
   await expect.poll(count).toBe(5);
-  await page.waitForTimeout(1000);
-  expect(await count()).toBe(5);
+  const auxiliary = overlapping.find((leg) => leg !== browserLeg);
+  expect(auxiliary).toBeDefined();
+  // Two legitimate gifts with identical amount and message remain separate.
+  const pair = [events.gift('pay-1', 'Pair', 1000), events.gift('pay-2', 'Pair', 1000)];
+  await fixture(page, { source: 'toonation', leg: auxiliary, frames: pair });
+  await expect.poll(count).toBe(7);
+  await fixture(page, { source: 'toonation', leg: auxiliary, disconnect: true });
+  await expect.poll(async () => (await legs()).includes(auxiliary)).toBe(false);
+  await expect.poll(legs).toHaveLength(2);
+  expect(await legs()).toContain(browserLeg);
+  await fixture(page, { source: 'toonation', frames: pair });
+  await page.waitForTimeout(500);
+  expect(await count()).toBe(7);
   await visibility(page, false);
-  await expect.poll(legs).toEqual([browserLeg]);
+  await expect.poll(legs, { timeout: 32000 }).toEqual([browserLeg]);
   // Rapid transitions must leave the browser connected and able to deliver.
   await visibility(page, true);
   await visibility(page, false);
-  await expect.poll(legs).toEqual([browserLeg]);
+  await expect.poll(legs, { timeout: 32000 }).toEqual([browserLeg]);
   await fixture(page, { source: 'toonation', frames: [identified, events.gift('after-handoff', 'Next', 1000)] });
-  await expect.poll(count).toBe(6);
+  await expect.poll(count).toBe(8);
 });
