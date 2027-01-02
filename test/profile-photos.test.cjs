@@ -156,3 +156,59 @@ test('image failures are isolated and downloads have at most three concurrent re
   assert.equal(result.length, 7);
   assert.equal(maximum, 3);
 });
+
+test('CHZZK requests a small image before the multi-megabyte original and sends no credentials to the CDN', async (t) => {
+  const requests = mock(t, (url) => {
+    if (url.hostname === 'openapi.chzzk.naver.com')
+      return Response.json({
+        content: {
+          data: [
+            {
+              channelId: 'user1',
+              channelImageUrl: 'https://nng-phinf.pstatic.net/upload.png?revision=2&type=original',
+            },
+            { channelId: 'user2', channelImageUrl: 'https://nng-phinf.pstatic.net.evil.test/upload.png' },
+            { channelId: 'user3', channelImageUrl: 'https://nng-phinf.pstatic.net:443/upload.png' },
+          ],
+        },
+      });
+    return url.searchParams.get('type') === 'f120_120'
+      ? new Response(png)
+      : new Response('oversized', { headers: { 'content-length': '3894029' } });
+  });
+  const result = [];
+  await getProfilePhotos('chzzk', ['user1', 'user2', 'user3'], env, connection(), (...args) => result.push(args));
+  assert.deepEqual(result, [['user1', `data:image/png;base64,${png.toString('base64')}`]]);
+  assert.equal(requests.length, 2);
+  const { url, init } = requests[1];
+  assert.equal(url.href, 'https://nng-phinf.pstatic.net/upload.png?revision=2&type=f120_120');
+  assert.equal(init.credentials, 'omit');
+  assert.equal(init.redirect, 'error');
+  assert.equal(init.headers, undefined);
+});
+
+test('CHZZK fallback and thumbnail must independently pass the original raster limits', async (t) => {
+  const large = Buffer.from(png);
+  large.writeUInt32BE(1025, 16);
+  const requests = mock(t, (url) => {
+    if (url.hostname === 'openapi.chzzk.naver.com')
+      return Response.json({
+        content: {
+          data: ['small', 'unsafe', 'excess'].map((channelId) => ({
+            channelId,
+            channelImageUrl: `https://nng-phinf.pstatic.net/${channelId}`,
+          })),
+        },
+      });
+    if (url.searchParams.has('type'))
+      return new Response(url.pathname === '/small' ? 'unavailable' : large, {
+        status: url.pathname === '/small' ? 404 : 200,
+      });
+    if (url.pathname === '/small') return new Response(jpeg);
+    return new Response(url.pathname === '/unsafe' ? '<svg/>' : new Uint8Array(65537));
+  });
+  const result = [];
+  await getProfilePhotos('chzzk', ['small', 'unsafe', 'excess'], env, connection(), (id) => result.push(id));
+  assert.deepEqual(result, ['small']);
+  assert.equal(requests.length, 7);
+});

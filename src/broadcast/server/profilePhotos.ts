@@ -37,6 +37,21 @@ function imageUrl(source: Source, input: unknown): string | null {
   }
 }
 
+// CHZZK returns the original upload, which can exceed both room limits.
+// Only transform an already allowlisted Naver image URL. Keep the bounded
+// original as a fallback for CDN objects that do not support this preset.
+async function profileImage(source: Source, url: string, signal: AbortSignal) {
+  const thumbnail = new URL(url);
+  if (source === 'chzzk' && thumbnail.hostname === 'nng-phinf.pstatic.net') {
+    thumbnail.searchParams.set('type', 'f120_120');
+    if (thumbnail.href !== url) {
+      const image = await download(thumbnail.href, signal).catch(() => null);
+      if (image || signal.aborted) return image;
+    }
+  }
+  return download(url, signal);
+}
+
 async function download(url: string, signal: AbortSignal): Promise<string | null> {
   const response = await fetch(url, {
     signal,
@@ -138,7 +153,7 @@ export async function getProfilePhotos(
     while (!operation.aborted && next < photos.length) {
       const photo = photos[next++];
       try {
-        const dataUrl = await download(photo.url, operation);
+        const dataUrl = await profileImage(source, photo.url, operation);
         if (dataUrl && !operation.aborted) emit(photo.id, dataUrl);
       } catch {
         // A failed image must not affect the other participants.

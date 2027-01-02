@@ -507,3 +507,27 @@ test(
     assert.doesNotMatch(JSON.stringify(host.messages.filter((m) => m.type !== 'broadcast.activity')), providerSecret);
   }
 );
+
+test('a first CHZZK donation resolves the donor photo without a previous chat message', async (t) => {
+  const { connect, authorize, mock } = await setup(t, 'broadcast');
+  const host = await connect();
+  const id = linkId();
+  host.send(start('chzzk', id, { ticket: await authorize('chzzk', id) }));
+  await host.wait('live', 'chzzk');
+  host.send({ type: 'avatar.sync' });
+  await mock('chzzk', [events.chzzk[1]]);
+  const member = await until(
+    () => host.messages.find((m) => m.type === 'roster.update')?.members.find((m) => m.source === 'chzzk'),
+    'donor admission'
+  );
+  const photo = await until(
+    () =>
+      host.messages
+        .filter((m) => m.type === 'room.avatars')
+        .flatMap((m) => m.images)
+        .find((img) => img.participantId === member.participantId),
+    'donor thumbnail'
+  );
+  assert.match(photo.image, /^data:image\/png;base64,/);
+  assert.doesNotMatch(JSON.stringify(host.messages), /private-c-id|nng-phinf/);
+});
