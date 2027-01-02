@@ -22,6 +22,9 @@ function fixture(t) {
     watchdog(value) {
       calls.push(value);
     }
+    auxiliaryIds() {
+      return [];
+    }
     activeIds() {
       return [];
     }

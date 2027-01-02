@@ -60,7 +60,7 @@ export class RoomDurableObject {
     this.peers = new RoomPeers(state);
     this.grants = new TransientGrants(state.storage as unknown as DurableObjectStorage);
     this.grantStorageAvailable = 'transaction' in state.storage && 'list' in state.storage;
-    this.alarms = new RoomAlarms(state.storage, () => this.broadcastDeadline());
+    this.alarms = new RoomAlarms(state.storage, (room) => this.broadcastDeadline(room));
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -100,6 +100,7 @@ export class RoomDurableObject {
 
   async alarm(): Promise<void> {
     this.alarms.fired();
+    if (this.grantStorageAvailable) await this.grants.purgeExpired();
     const state = this.storage.read();
     if (!state) return;
 
@@ -109,7 +110,6 @@ export class RoomDurableObject {
       return;
     }
 
-    if (this.grantStorageAvailable) await this.grants.purgeExpired();
     this.checkBroadcastWatchdog(state, now);
     if (state.preparation && now >= state.preparation.expiresAt) this.releasePreparation(state);
     const overdueSyncRequests = state.pendingSyncRequests.filter((pending) => now >= pending.expiresAt);
@@ -348,13 +348,15 @@ export class RoomDurableObject {
       id: message.id,
       clientSentAt: message.clientSentAt,
       serverTime: Date.now(),
-      ...(includeLinks && { streamIds: this.streams?.activeIds() ?? [] }),
+      ...(includeLinks && {
+        streamIds: this.streams?.activeIds() ?? [],
+        auxiliaryIds: this.streams?.auxiliaryIds() ?? [],
+      }),
     });
   }
 
-  private broadcastDeadline(): number | undefined {
-    const state = this.storage.read();
-    if (!state || state.status !== 'open' || !hasRoomSource(state.mode, 'broadcast')) return undefined;
+  private broadcastDeadline(state: PersistedRoomState): number | undefined {
+    if (state.status !== 'open' || !hasRoomSource(state.mode, 'broadcast')) return undefined;
     let deadline: number | undefined;
     for (const socket of this.peers.liveSockets()) {
       const a = this.peers.getAttachment(socket);
@@ -713,7 +715,17 @@ export class RoomDurableObject {
         const current = this.storage.read();
         if (current) void this.alarms.schedule(current).catch(() => {});
       },
-      this.grantStorageAvailable ? this.grants : undefined
+      this.grantStorageAvailable ? this.grants : undefined,
+      () => {
+        if (this.streams?.tab !== tab) return;
+        const current = this.storage.read();
+        if (!current || current.status !== 'open') return;
+        for (const socket of this.peers.liveSockets()) {
+          const a = this.peers.getAttachment(socket);
+          if (a.authenticated && a.role === 'host' && a.broadcastSession === tab)
+            this.peers.send(socket, { type: 'snapshot', snapshot: roomSnapshot(current) });
+        }
+      }
     );
     for (const socket of this.peers.liveSockets()) {
       const a = this.peers.getAttachment(socket);

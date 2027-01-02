@@ -34,7 +34,7 @@ export type SharedRoomClientEvent =
   | (Extract<RoomServerMessage, { type: 'room.avatars' }> & { nextPage?: () => void })
   | StreamNotice
   | Readonly<{ type: 'qr.join'; displayName: string }>
-  | Readonly<{ type: 'broadcast.sync'; ids: readonly string[] }>
+  | Readonly<{ type: 'broadcast.sync'; ids: readonly string[]; auxiliaryIds?: readonly string[] }>
   | Readonly<{ type: 'snapshot'; snapshot: RoomSnapshot }>
   | Readonly<{ type: 'joined'; participantId: string; snapshot: RoomSnapshot }>
   | Readonly<{ type: 'scheduled'; requestId: string; round: ScheduledRound }>

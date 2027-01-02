@@ -36,6 +36,7 @@ export interface RoomConnections {
 function attachmentRole(value: unknown): SocketAttachment {
   if (!isRecord(value)) return { role: 'unknown', authenticated: false };
   const role = value.role;
+  const privateHost = role === 'host' && value.authenticated === true;
   const participantId = value.participantId;
   const supportsPhysicsTickCatchUp = value.supportsPhysicsTickCatchUp;
   if (
@@ -51,15 +52,11 @@ function attachmentRole(value: unknown): SocketAttachment {
     role,
     authenticated: value.authenticated,
     ...(isSafeInteger(value.avatarCursor) && value.avatarCursor >= -1 && { avatarCursor: value.avatarCursor }),
-    ...(role === 'host' &&
-      value.authenticated &&
-      typeof value.privateStreams === 'string' && { privateStreams: value.privateStreams }),
-    ...(role === 'host' &&
-      value.authenticated &&
+    ...(privateHost && typeof value.privateStreams === 'string' && { privateStreams: value.privateStreams }),
+    ...(privateHost &&
       isSafeInteger(value.lastBroadcastPingAt) &&
       value.lastBroadcastPingAt > 0 && { lastBroadcastPingAt: value.lastBroadcastPingAt }),
-    ...(role === 'host' &&
-      value.authenticated &&
+    ...(privateHost &&
       (value.broadcastWatchdog === 'running' || value.broadcastWatchdog === 'stopped') && {
         broadcastWatchdog: value.broadcastWatchdog,
       }),

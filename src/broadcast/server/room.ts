@@ -13,16 +13,24 @@ import { type BroadcastBindings, type Credentials, GrantError, nonce, PendingGra
 import { DirectAttempt } from './direct';
 import { EntryQueue, type EntryTarget } from './entries';
 import { type Json, reply } from './http';
+import { HybridReceiver } from './hybrid';
 import { getProfilePhotos } from './profilePhotos';
 import { isOAuth, oauth } from './routes';
 import { savedCookie, vaultFor } from './saved';
 import { startSession } from './session';
 import { alertboxUrl } from './toonation';
+import type { TransientGrants } from './transient';
+import { twitchRpc } from './twitchStream';
 
 import type { BroadcastConnection, BroadcastEvent } from './types';
 
 type Link = {
   attempt?: DirectAttempt;
+  hybrid?: HybridReceiver;
+  transient?: string;
+  credentials?: Credentials;
+  renewal?: Promise<Credentials>;
+  validatedAt?: number;
   sleepingEpoch?: string;
   fetchingPhotoGrant?: boolean;
   id: string;
@@ -37,6 +45,39 @@ type Link = {
   profile?: Pick<BroadcastConnection, 'accessToken' | 'clientId' | 'signal'>;
 };
 
+// The host attachment is shared by up to three links. Avoid repeating
+// property names in a UTF-16 string when the host uses non-ASCII commands.
+function compact(settings: Omit<StreamSettings, 'commands'>) {
+  const { chat, donation, multiply, step, cap, includeVideo, wonPerUnit, notifications, participation } = settings;
+  return [
+    chat,
+    donation,
+    multiply,
+    step,
+    cap,
+    includeVideo,
+    wonPerUnit,
+    notifications,
+    participation?.chat,
+    participation?.donation,
+  ];
+}
+function expand(raw: unknown) {
+  if (!Array.isArray(raw)) return raw && typeof raw === 'object' ? raw : {};
+  const [chat, donation, multiply, step, cap, includeVideo, wonPerUnit, notifications, useChat, useDonation] = raw;
+  return {
+    chat,
+    donation,
+    multiply,
+    step,
+    cap,
+    includeVideo: includeVideo ?? undefined,
+    wonPerUnit: wonPerUnit ?? undefined,
+    notifications: notifications ?? undefined,
+    participation: useChat == null ? undefined : { chat: useChat, donation: useDonation },
+  };
+}
+
 /** This object exists only inside its room's Durable Object. No credentials,
  * raw provider frames, command text or URL are added to the stored roster. */
 export class RoomStreams {
@@ -50,6 +91,7 @@ export class RoomStreams {
   private grace: ReturnType<typeof setTimeout> | undefined;
 
   private retired = false;
+  private needsSnapshot = false;
   private paused = false;
   private readonly photos = new Map<string, { source: 'twitch' | 'chzzk'; userId: string }>();
   private photoTimer?: ReturnType<typeof setTimeout>;
@@ -63,7 +105,9 @@ export class RoomStreams {
     private readonly env: BroadcastBindings,
     private readonly room: EntryTarget,
     private readonly notify: (notice: StreamNotice) => void,
-    private readonly checkpoint: () => void = () => {}
+    private readonly checkpoint: () => void = () => {},
+    private readonly temporary?: TransientGrants,
+    private readonly synchronize: () => void = () => {}
   ) {
     this.queue = new EntryQueue(
       room,
@@ -93,6 +137,11 @@ export class RoomStreams {
     this.failed = false;
   }
 
+  auxiliaryIds() {
+    return [...this.links.values()]
+      .filter((link) => link.hybrid?.background || link.hybrid?.serverOwns)
+      .map((link) => link.id);
+  }
   activeIds() {
     return Array.from(this.links.values(), (link) => link.id);
   }
@@ -104,10 +153,19 @@ export class RoomStreams {
     const commands: string[] = [];
     for (const [source, link] of this.links) {
       const epoch = link.sleepingEpoch ?? link.attempt?.epoch;
-      if (!epoch || link.status !== 'live' || !link.savedKey) continue;
+      if (!epoch || link.status !== 'live') continue;
+      const proof = link.savedKey ?? (link.transient ? `~${link.transient}` : '');
       const { commands: text, ...settings } = link.settings;
       if (!commands.includes(text)) commands.push(text);
-      entries.push([source, link.id, epoch, link.savedKey, commands.indexOf(text), settings]);
+      entries.push([
+        source,
+        link.id,
+        epoch,
+        proof,
+        commands.indexOf(text),
+        this.links.size > 1 ? compact(settings) : settings,
+        ...(link.hybrid?.background ? [1] : []),
+      ]);
     }
     return entries.length ? JSON.stringify([commands, entries]) : undefined;
   }
@@ -115,38 +173,137 @@ export class RoomStreams {
     if (this.links.size) return;
     try {
       const [commands, entries] = JSON.parse(serialized);
-      for (const [source, id, epoch, savedKey, index, raw] of entries) {
+      for (const [source, id, epoch, savedKey, index, raw, hidden] of entries) {
         if (
           !isPlatform(source) ||
           !validLinkId(id) ||
           !validLinkId(epoch) ||
           typeof savedKey !== 'string' ||
-          !/^[\w-]{43}$/.test(savedKey)
+          (savedKey !== '' && !/^~?[\w-]{43}$/.test(savedKey))
         )
           continue;
-        const settings = parseSettings(source, { ...raw, commands: commands[index] });
+        const settings = parseSettings(source, { ...expand(raw), commands: commands[index] });
         if (!settings) continue;
         this.links.set(source, {
           id,
           settings,
-          savedKey,
+          ...(savedKey.startsWith('~') ? { transient: savedKey.slice(1) } : { savedKey: savedKey || undefined }),
           sleepingEpoch: epoch,
           status: 'live',
           commands: parseCommands(settings.commands),
           controller: new AbortController(),
         });
+        if (hidden === 1) {
+          this.needsSnapshot = true;
+          this.hybrid(source, this.links.get(source)!).watchdog(true);
+        }
       }
     } catch {
+      for (const link of this.links.values()) link.hybrid?.stop();
       this.links.clear();
     }
   }
   private restart(source: Platform, link: Link) {
-    const key = link.savedKey;
-    if (key) this.start(source, link.id, link.settings, () => this.redeem(source, key), key);
+    this.attachSession(source, link, () => this.acquire(source, link));
+  }
+  private hybrid(source: Platform, link: Link) {
+    return (link.hybrid ??= new HybridReceiver(
+      source,
+      async (renew) => {
+        const { accessToken, clientId } = await this.acquire(source, link, renew);
+        return {
+          accessToken,
+          clientId,
+          chat: link.settings.chat,
+          donation: link.settings.donation,
+          includeVideo: () => !!link.settings.includeVideo,
+        };
+      },
+      (event) => this.receive(source, link, event, true),
+      async () => {
+        await this.flush();
+        if (this.needsSnapshot && !this.paused && this.links.get(source) === link) {
+          this.synchronize();
+          this.needsSnapshot = false;
+        }
+      }
+    ));
+  }
+  watchdog(active: boolean) {
+    if (this.paused || this.retired) return;
+    if (active) this.needsSnapshot = true;
+    for (const [source, link] of this.links)
+      if (link.status === 'live' || link.hybrid) this.hybrid(source, link).watchdog(active);
+    this.checkpoint();
+  }
+  private acquire(source: Platform, link: Link, renew = false): Promise<Credentials> {
+    if (link.renewal) return link.renewal;
+    if (link.credentials && !renew) return Promise.resolve(link.credentials);
+    return (link.renewal = this.loadGrant(source, link)
+      .then((grant) => (link.credentials = grant))
+      .finally(() => {
+        link.renewal = undefined;
+      }));
+  }
+  private async loadGrant(source: Platform, link: Link): Promise<Credentials> {
+    if (link.savedKey) return this.redeem(source, link.savedKey);
+    const value = link.pendingGrant ?? (link.transient && (await this.temporary?.get(link.transient, source)));
+    if (!value) throw new GrantError('auth');
+    if (!isOAuth(source)) return { clientId: '', accessToken: value };
+    const grant = await oauth[source].exchange(this.env, { refreshToken: value }, link.controller.signal);
+    await this.stage(source, link, grant.refreshToken ?? value);
+    return { ...grant, refreshToken: grant.refreshToken ?? value };
+  }
+  private async stage(source: Platform, link: Link, value?: string) {
+    if (!value || link.savedKey || link.controller.signal.aborted) return;
+    link.pendingGrant = value;
+    if (!this.temporary) return;
+    const secret = link.transient ?? nonce();
+    try {
+      await this.temporary.put(secret, source, value);
+      if (link.controller.signal.aborted || link.savedKey) await this.temporary.delete(secret);
+      else link.transient = secret;
+    } catch {
+      /* Live grant remains usable if both stores are unavailable. */
+    }
+  }
+  private async validate(link: Link, seq: number) {
+    const epoch = link.sleepingEpoch;
+    if (!epoch) return;
+    const signal = link.controller.signal;
+    let status = 429,
+      body = '';
+    if (!link.validatedAt || Date.now() - link.validatedAt >= 10000) {
+      link.validatedAt = Date.now();
+      try {
+        const grant = await this.acquire('twitch', link);
+        const response = await twitchRpc(
+          {
+            ...grant,
+            signal,
+            chat: link.settings.chat,
+            donation: link.settings.donation,
+            onEvent: () => {},
+            onReady: () => {},
+            onError: () => {},
+          },
+          'validate',
+          {}
+        );
+        status = response.status;
+        body = await response.text();
+      } catch {
+        status = 502;
+      }
+    }
+    if (!signal.aborted && epoch === link.sleepingEpoch)
+      this.notify({ type: 'broadcast.direct', op: 'result', source: 'twitch', id: link.id, epoch, seq, status, body });
   }
   private onWakePacket(source: Platform, link: Link, packet: import('../directProtocol').DirectPacket) {
     if (packet.op === 'event') this.receive(source, link, packet.event);
-    else if (packet.op === 'error' || packet.op === 'rpc') this.restart(source, link);
+    else if (packet.op === 'rpc' && source === 'twitch' && packet.method === 'validate')
+      void this.validate(link, packet.seq);
+    else if (packet.op === 'error') this.restart(source, link);
   }
 
   private allowStart() {
@@ -236,6 +393,7 @@ export class RoomStreams {
       if (previous && current()) await (await vaultFor(this.env, source, previous)).forget();
       if (!current()) return reply(409);
       link.savedKey = secret;
+      this.clearTransient(link);
       this.checkpoint();
       link.pendingGrant = undefined;
       return reply(204, undefined, savedCookie(source, origin.startsWith('https:'), secret));
@@ -252,6 +410,10 @@ export class RoomStreams {
     return result.grant;
   }
 
+  private clearTransient(link: Link) {
+    if (link.transient) void this.temporary?.delete(link.transient).catch(() => {});
+    link.transient = undefined;
+  }
   private stop(source: Platform, id?: string) {
     if (isOAuth(source)) this.grants.cancel(source, id);
     const current = this.links.get(source);
@@ -259,6 +421,8 @@ export class RoomStreams {
       this.links.delete(source);
       for (const [id, photo] of this.photos) if (photo.source === source) this.photos.delete(id);
       current.controller.abort();
+      current.hybrid?.stop();
+      this.clearTransient(current);
       this.checkpoint();
     }
   }
@@ -275,6 +439,18 @@ export class RoomStreams {
     const current = this.links.get(source);
     if (message.action === 'direct') {
       if (!current || current.id !== id) return;
+      if ((current.sleepingEpoch ?? current.attempt?.epoch) !== message.epoch) return;
+      const packet = message.packet;
+      if (packet.op === 'visibility' || packet.op === 'healthy') {
+        if (current.status !== 'live') return;
+        const hybrid = this.hybrid(source, current);
+        if (packet.op === 'visibility') {
+          if (packet.hidden) this.needsSnapshot = true;
+          hybrid.visibility(packet.serial, packet.hidden);
+          this.checkpoint();
+        } else void hybrid.healthy(packet.serial).catch(() => {});
+        return;
+      }
       if (current.attempt?.epoch === message.epoch) current.attempt.receive(message.packet);
       else if (current.sleepingEpoch === message.epoch) this.onWakePacket(source, current, message.packet);
       return;
@@ -325,6 +501,11 @@ export class RoomStreams {
       controller: new AbortController(),
     };
     this.links.set(source, link);
+    this.attachSession(source, link, login);
+  }
+  private attachSession(source: Platform, link: Link, login: (signal: AbortSignal) => Promise<Credentials>) {
+    const { id, settings } = link;
+    link.sleepingEpoch = undefined;
     link.session = startSession({
       browserRefresh: true,
       signal: link.controller.signal,
@@ -332,17 +513,11 @@ export class RoomStreams {
       donation: settings.donation,
       login: async (signal) => {
         const grant = await login(signal);
-        if (!link.savedKey && this.env.BROADCAST_VAULT && !signal.aborted)
-          link.pendingGrant = isOAuth(source) ? grant.refreshToken : grant.accessToken;
+        link.credentials = grant;
+        if (!link.transient) await this.stage(source, link, isOAuth(source) ? grant.refreshToken : grant.accessToken);
         return grant;
       },
-      refresh: async (refreshToken, signal) => {
-        if (!isOAuth(source)) throw new GrantError('auth');
-        if (link.savedKey) return this.redeem(source, link.savedKey);
-        const grant = await oauth[source].exchange(this.env, { refreshToken }, signal);
-        if (this.env.BROADCAST_VAULT && !signal.aborted) link.pendingGrant = grant.refreshToken ?? refreshToken;
-        return grant;
-      },
+      refresh: () => this.acquire(source, link, true),
       open: (options, refreshAfter) => {
         if (isOAuth(source)) {
           const { clientId, accessToken, signal } = options;
@@ -355,6 +530,7 @@ export class RoomStreams {
             { once: true }
           );
         }
+        link.hybrid?.resetEpoch();
         link.attempt = new DirectAttempt(source, id, options, this.notify);
         link.attempt.open(refreshAfter);
       },
@@ -370,7 +546,8 @@ export class RoomStreams {
     });
   }
 
-  private receive(source: Platform, link: Link, event: BroadcastEvent) {
+  private receive(source: Platform, link: Link, event: BroadcastEvent, server = false) {
+    if (!server && link.hybrid?.serverOwns) return;
     if (this.paused || this.links.get(source) !== link || link.settings.participation?.[event.type] === false) return;
     const { userId } = event;
     this.queue.receive(
@@ -387,7 +564,7 @@ export class RoomStreams {
               link.profile = { clientId: this.env.CHZZK_CLIENT_ID, accessToken: '', signal: link.controller.signal };
             if (link.sleepingEpoch && link.savedKey && !link.profile && !link.fetchingPhotoGrant) {
               link.fetchingPhotoGrant = true;
-              void this.redeem(source, link.savedKey)
+              void this.acquire(source, link)
                 .then(({ clientId, accessToken }) => {
                   if (link.controller.signal.aborted) return;
                   link.profile = { clientId, accessToken, signal: link.controller.signal };
@@ -469,14 +646,18 @@ export class RoomStreams {
     // Closing the attempt aborts the download but keeps the bounded pending
     // queue for this same tab. Explicit disconnects and resets discard it.
     this.queue.discard();
-    for (const link of this.links.values()) link.session?.pause();
+    for (const link of this.links.values()) {
+      link.hybrid?.watchdog(false);
+      link.session?.pause();
+    }
+    this.checkpoint();
   }
 
   resume() {
     if (this.retired || !this.paused) return;
     this.paused = false;
     for (const [source, link] of [...this.links]) {
-      if (link.sleepingEpoch && link.savedKey) this.restart(source, link);
+      if (link.sleepingEpoch) this.restart(source, link);
       else link.session?.resume();
     }
   }
@@ -506,6 +687,9 @@ export class RoomStreams {
       return;
     }
     clearTimeout(this.grace);
+    // Keep accepting events during a brief network handover. The original
+    // tab's resume probe releases the auxiliary after queued packets drain.
+    if ([...this.links.values()].some((link) => link.hybrid)) this.watchdog(true);
     this.grace = setTimeout(expired, 10000);
   }
 

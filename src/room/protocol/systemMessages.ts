@@ -63,14 +63,23 @@ function decodePong(value: RecordLike): Extract<SystemMessage, { type: 'pong' }>
   if (!isValidRequestId(value.id) || !isFiniteNumber(value.clientSentAt) || !isFiniteNumber(value.serverTime)) {
     return null;
   }
-  const { streamIds } = value;
+  const { streamIds, auxiliaryIds } = value;
   if (
     streamIds !== undefined &&
     (!Array.isArray(streamIds) || streamIds.length > platformIds.length || !streamIds.every(validLinkId))
   )
     return null;
+  if (
+    auxiliaryIds !== undefined &&
+    (!Array.isArray(streamIds) ||
+      !Array.isArray(auxiliaryIds) ||
+      auxiliaryIds.length > platformIds.length ||
+      !auxiliaryIds.every((id) => streamIds.includes(id)))
+  )
+    return null;
   return {
     type: 'pong',
+    ...(auxiliaryIds && { auxiliaryIds }),
     id: value.id,
     clientSentAt: value.clientSentAt,
     serverTime: value.serverTime,

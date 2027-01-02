@@ -91,16 +91,28 @@ export class BroadcastHost {
   }
 
   private readonly visibilityChanged = () => {
-    const hidden = this.pageHidden || this.frozen ||
-      (typeof document !== 'undefined' && document.visibilityState === 'hidden');
+    const hidden =
+      this.pageHidden || this.frozen || (typeof document !== 'undefined' && document.visibilityState === 'hidden');
     if (hidden === this.hidden) return;
     this.hidden = hidden;
     for (const link of this.links.values()) this.publishVisibility(link);
   };
-  private readonly pagehide = () => { this.pageHidden = true; this.visibilityChanged(); };
-  private readonly pageshow = () => { this.pageHidden = false; this.visibilityChanged(); };
-  private readonly freeze = () => { this.frozen = true; this.visibilityChanged(); };
-  private readonly resume = () => { this.frozen = false; this.visibilityChanged(); };
+  private readonly pagehide = () => {
+    this.pageHidden = true;
+    this.visibilityChanged();
+  };
+  private readonly pageshow = () => {
+    this.pageHidden = false;
+    this.visibilityChanged();
+  };
+  private readonly freeze = () => {
+    this.frozen = true;
+    this.visibilityChanged();
+  };
+  private readonly resume = () => {
+    this.frozen = false;
+    this.visibilityChanged();
+  };
 
   private publishVisibility(link: Link) {
     if (!link.receiverReady || !link.send || !link.receiver) return;
@@ -355,10 +367,12 @@ export class BroadcastHost {
     }
   }
 
-  private onSync(ids: readonly string[]) {
+  private onSync(ids: readonly string[], auxiliaryIds?: readonly string[]) {
     for (const [source, link] of this.links) {
       const now = Date.now();
-      if (link.lastSyncAt !== undefined && now - link.lastSyncAt > 45000) this.publishVisibility(link);
+      const stale = link.lastSyncAt !== undefined && now - link.lastSyncAt > 45000;
+      const mismatch = auxiliaryIds !== undefined && auxiliaryIds.includes(link.id) !== this.hidden;
+      if (stale || (mismatch && link.probeSerial === undefined)) this.publishVisibility(link);
       if (link.receiverReady) link.lastSyncAt = now;
       // Ignore pongs sent before the first server acknowledgement.
       if (link.acknowledged && !ids.includes(link.id))
@@ -403,7 +417,7 @@ export class BroadcastHost {
       case 'broadcast.status':
         return this.onStatus(detail);
       case 'broadcast.sync':
-        return this.onSync(detail.ids);
+        return this.onSync(detail.ids, detail.auxiliaryIds);
       case 'connection':
         return this.onConnection(detail.status);
     }

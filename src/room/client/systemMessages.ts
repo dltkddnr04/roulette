@@ -42,7 +42,11 @@ export function handleSystemMessages(context: MessageContext, message: Message, 
     case 'pong': {
       const receivedAt = Date.now();
       if (context.role === 'host' && message.streamIds)
-        context.emit({ type: 'broadcast.sync', ids: message.streamIds });
+        context.emit({
+          type: 'broadcast.sync',
+          ids: message.streamIds,
+          ...(message.auxiliaryIds && { auxiliaryIds: message.auxiliaryIds }),
+        });
       recordClockSample(state, message.clientSentAt, message.serverTime, receivedAt);
       break;
     }

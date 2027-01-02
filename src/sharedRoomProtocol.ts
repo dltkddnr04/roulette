@@ -314,6 +314,7 @@ export type RoomPongMessage = Readonly<{
   clientSentAt: number;
   serverTime: number;
   streamIds?: readonly string[];
+  auxiliaryIds?: readonly string[];
 }>;
 
 export type RoomErrorMessage = Readonly<{

@@ -31,7 +31,7 @@ export class RoomAlarms {
   private current?: AlarmRequest;
   constructor(
     private readonly storage: AlarmStorage,
-    private readonly extraDeadline: () => number | undefined = () => undefined
+    private readonly extraDeadline: (state: PersistedRoomState) => number | undefined = () => undefined
   ) {}
 
   fired() {
@@ -39,7 +39,7 @@ export class RoomAlarms {
   }
 
   schedule(state: PersistedRoomState): Promise<void> {
-    const at = Math.max(Date.now() + 1, nextRoomDeadline(state, this.extraDeadline()));
+    const at = Math.max(Date.now() + 1, nextRoomDeadline(state, this.extraDeadline(state)));
     if (this.current?.at === at) return this.current.writing ?? Promise.resolve();
     return this.request(at);
   }
