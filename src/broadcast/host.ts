@@ -43,6 +43,11 @@ type Link = {
   epoch?: string;
   refresh?: ReturnType<typeof setTimeout>;
   pending?: import('./directProtocol').DirectPacket[];
+  send?: (packet: import('./directProtocol').DirectPacket) => void;
+  receiverReady?: boolean;
+  probeSerial?: number;
+  probeTimeout?: ReturnType<typeof setTimeout>;
+  lastSyncAt?: number;
   id: string;
   controller: AbortController;
   acknowledged: boolean;
@@ -66,11 +71,53 @@ export class BroadcastHost {
   private statusWork?: Promise<void>;
   private activation = 0;
   private watching = false;
+  private visibilitySerial = 0;
+  private pageHidden = false;
+  private frozen = false;
+  private hidden = false;
 
   constructor(
     private readonly room: SharedRoomClient,
     private notifications = true
-  ) {}
+  ) {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    this.hidden = document.visibilityState === 'hidden';
+    const options = { signal: this.lifetime.signal };
+    document.addEventListener('visibilitychange', this.visibilityChanged, options);
+    document.addEventListener('freeze', this.freeze, options);
+    document.addEventListener('resume', this.resume, options);
+    window.addEventListener('pagehide', this.pagehide, options);
+    window.addEventListener('pageshow', this.pageshow, options);
+  }
+
+  private readonly visibilityChanged = () => {
+    const hidden = this.pageHidden || this.frozen ||
+      (typeof document !== 'undefined' && document.visibilityState === 'hidden');
+    if (hidden === this.hidden) return;
+    this.hidden = hidden;
+    for (const link of this.links.values()) this.publishVisibility(link);
+  };
+  private readonly pagehide = () => { this.pageHidden = true; this.visibilityChanged(); };
+  private readonly pageshow = () => { this.pageHidden = false; this.visibilityChanged(); };
+  private readonly freeze = () => { this.frozen = true; this.visibilityChanged(); };
+  private readonly resume = () => { this.frozen = false; this.visibilityChanged(); };
+
+  private publishVisibility(link: Link) {
+    if (!link.receiverReady || !link.send || !link.receiver) return;
+    clearTimeout(link.probeTimeout);
+    link.probeSerial = undefined;
+    const serial = ++this.visibilitySerial;
+    link.send({ op: 'visibility', serial, hidden: this.hidden });
+    if (this.hidden) return;
+    link.probeSerial = serial;
+    link.receiver.probe(serial);
+    link.probeTimeout = setTimeout(() => {
+      if (link.probeSerial !== serial || this.hidden) return;
+      link.probeSerial = undefined;
+      link.receiver?.close();
+      link.send?.({ op: 'error', reason: 'network' });
+    }, 50000);
+  }
 
   setNotifications(enabled: boolean) {
     if (this.notifications === enabled) return;
@@ -230,6 +277,11 @@ export class BroadcastHost {
 
   private closeReceiver(link: Link) {
     clearTimeout(link.refresh);
+    clearTimeout(link.probeTimeout);
+    link.probeSerial = undefined;
+    link.receiverReady = false;
+    link.lastSyncAt = undefined;
+    link.send = undefined;
     link.receiver?.close();
     link.receiver = undefined;
     link.epoch = undefined;
@@ -256,7 +308,21 @@ export class BroadcastHost {
     try {
       const { Receiver } = await import('./receiver');
       if (link.epoch !== epoch || link.controller.signal.aborted) return;
-      link.receiver = new Receiver(source, this.settings(source), send);
+      link.send = send;
+      link.receiver = new Receiver(source, this.settings(source), (packet) => {
+        if (link.epoch !== epoch) return;
+        if (packet.op === 'healthy') {
+          if (packet.serial !== link.probeSerial) return;
+          clearTimeout(link.probeTimeout);
+          link.probeSerial = undefined;
+        }
+        send(packet);
+        if (packet.op === 'ready') {
+          link.receiverReady = true;
+          link.lastSyncAt = Date.now();
+          this.publishVisibility(link);
+        }
+      });
       if (detail.refreshAfter)
         link.refresh = setTimeout(() => send({ op: 'error', reason: 'auth' }), detail.refreshAfter);
     } catch {
@@ -291,6 +357,9 @@ export class BroadcastHost {
 
   private onSync(ids: readonly string[]) {
     for (const [source, link] of this.links) {
+      const now = Date.now();
+      if (link.lastSyncAt !== undefined && now - link.lastSyncAt > 45000) this.publishVisibility(link);
+      if (link.receiverReady) link.lastSyncAt = now;
       // Ignore pongs sent before the first server acknowledgement.
       if (link.acknowledged && !ids.includes(link.id))
         this.status(source, link.id, platforms[source].auth === 'oauth' ? 'auth' : 'network');
@@ -303,7 +372,10 @@ export class BroadcastHost {
         if (this.room.controlStream({ type: 'host.broadcast', action: 'stop', source, id }))
           this.pendingStops.delete(source);
       }
-      for (const [source, link] of this.links) this.sync(source, link, 'resume');
+      for (const [source, link] of this.links) {
+        this.sync(source, link, 'resume');
+        this.publishVisibility(link);
+      }
       // Complete only a switch-on that was interrupted during the status check.
       if (this.state.activation === 'waiting' && hasRoomSource(this.room.currentSnapshot?.mode, 'broadcast')) {
         void this.activate();
