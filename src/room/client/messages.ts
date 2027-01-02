@@ -30,6 +30,7 @@ export function dispatchRoomMessage(
       handleRoundMessages(context, message);
       return;
     case 'broadcast.activity':
+    case 'broadcast.direct':
     case 'broadcast.status':
     case 'broadcast.warning':
     case 'room.closed':

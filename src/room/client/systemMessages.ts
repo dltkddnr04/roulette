@@ -6,13 +6,23 @@ import { forgetGuest } from './storage';
 
 type Message = Extract<
   RoomServerMessage,
-  { type: 'broadcast.activity' | 'broadcast.status' | 'broadcast.warning' | 'room.closed' | 'pong' | 'error' }
+  {
+    type:
+      | 'broadcast.direct'
+      | 'broadcast.activity'
+      | 'broadcast.status'
+      | 'broadcast.warning'
+      | 'room.closed'
+      | 'pong'
+      | 'error';
+  }
 >;
 
 export function handleSystemMessages(context: MessageContext, message: Message, reject: (error: Error) => void): void {
   const { state } = context;
   switch (message.type) {
     case 'broadcast.activity':
+    case 'broadcast.direct':
     case 'broadcast.status':
     case 'broadcast.warning':
       if (context.role === 'host') context.emit(message);

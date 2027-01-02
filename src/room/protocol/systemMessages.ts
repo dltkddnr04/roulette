@@ -11,6 +11,7 @@ type SystemMessage = Extract<
   RoomServerMessage,
   {
     type:
+      | 'broadcast.direct'
       | 'broadcast.status'
       | 'broadcast.warning'
       | 'broadcast.activity'
@@ -96,6 +97,10 @@ function decodeConnection(value: RecordLike): Extract<SystemMessage, { type: 'co
 }
 
 export const systemDecoders: MessageDecoders<SystemMessage> = {
+  'broadcast.direct': (value) => {
+    const notice = parseNotice(value);
+    return notice?.type === 'broadcast.direct' ? notice : null;
+  },
   'broadcast.status': decodeBroadcastStatus,
   'broadcast.warning': decodeBroadcastWarning,
   'broadcast.activity': decodeBroadcastActivity,

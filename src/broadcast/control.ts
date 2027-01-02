@@ -1,10 +1,10 @@
+import { type DirectNotice, type DirectPacket, parseDirectNotice, parsePacket } from './directProtocol';
 import { isPlatform, type Platform, platforms } from './platforms';
 import { type EntryRules, validWonRate } from './rules';
 
 export type BroadcastError = 'auth' | 'network' | 'permission' | 'unavailable' | 'ended' | 'overlay';
 
-// The sole host wire protocol for live streams. Clients can select rules and
-// initiate a server session, but never submit a provider event or a payout.
+// Hosts report normalized events. Only the room computes and applies payouts.
 // chat and donation are the subscriptions authorized at login. The host may
 // pause either entry source without changing those grants or opening a socket.
 export type StreamSettings = EntryRules & {
@@ -20,12 +20,14 @@ export type StreamControl = Link & {
     | { action: 'start'; settings: StreamSettings; ticket?: string; overlay?: string }
     | { action: 'configure' | 'resume'; settings: StreamSettings }
     | { action: 'stop' }
+    | { action: 'direct'; epoch: string; packet: DirectPacket }
   );
 export type StreamStatus = BroadcastError | 'connecting' | 'live' | 'retrying' | 'unconfigured' | 'limited';
 export type StreamActivity =
   | { kind: 'join'; source: Platform; displayName: string }
   | { kind: 'donation'; source: Platform; displayName: string; amount: number; marbles: number };
 export type StreamNotice =
+  | DirectNotice
   | { type: 'broadcast.activity'; items: readonly StreamActivity[] }
   | (Link & { type: 'broadcast.status'; status: StreamStatus })
   | { type: 'broadcast.warning'; limited: number; failed: boolean };
@@ -124,6 +126,10 @@ export function parseControl(value: Fields): StreamControl | null {
   const { source, id, action } = value;
   if (!isPlatform(source) || !validLinkId(id)) return null;
   const base = { type: 'host.broadcast' as const, source, id };
+  if (action === 'direct' && validLinkId(value.epoch)) {
+    const packet = parsePacket(value.packet);
+    return packet && { ...base, action, epoch: value.epoch, packet };
+  }
   if (action === 'stop') return { ...base, action };
   const settings = parseSettings(source, value.settings);
   if (!settings) return null;
@@ -147,6 +153,7 @@ export function parseNotice(value: Fields): StreamNotice | null {
       : null;
   }
   if (!isPlatform(source) || !validLinkId(id)) return null;
+  if (value.type === 'broadcast.direct') return parseDirectNotice(value, source, id);
   const known = statuses.find((item) => item === status);
   return known ? { type: 'broadcast.status', source, id, status: known } : null;
 }
