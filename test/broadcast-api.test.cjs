@@ -140,7 +140,7 @@ function mockProvider(t, handler) {
   return calls;
 }
 
-test('availability requires registered apps and the configured origin, and ignores legacy SOOP bindings', async (t) => {
+test('availability requires registered apps and the configured origin', async (t) => {
   const calls = mockProvider(t, () => Response.json({}));
   const list = async (env, site = origin) => {
     const response = await workerFetch(new Request(`${site}/api/broadcast/platforms`), env);
@@ -149,7 +149,7 @@ test('availability requires registered apps and the configured origin, and ignor
   };
   assert.deepEqual(await list({}), { available: ['toonation'] });
   assert.deepEqual(await list(bindings, 'https://preview.example'), { available: ['toonation'] });
-  assert.deepEqual(await list(legacyBindings), { available: ['twitch', 'chzzk', 'toonation'] });
+  assert.deepEqual(await list(legacyBindings), { available: ['twitch', 'chzzk', 'soop', 'toonation'] });
   assert.deepEqual(
     await list({
       ...bindings,
@@ -168,23 +168,26 @@ test('availability requires registered apps and the configured origin, and ignor
   assert.equal(calls.length, 0);
 });
 
-test('legacy SOOP credentials cannot enable authorization or callbacks', async (t) => {
+test('SOOP authorization uses the registered app and requires an exact callback state', async (t) => {
   const calls = mockProvider(t, () => Response.json({}));
-  const { post } = fixture(t, legacyBindings);
-  assert.equal((await post('soop/authorize')).status, 404);
-  const response = await workerFetch(
-    new Request(`${origin}/api/broadcast/soop/callback?code=legacy&state=legacy`, {
-      headers: { cookie: `mr_oauth_soop=${room}.${'z'.repeat(43)}` },
-    }),
-    legacyBindings
-  );
-  assert.equal(response.status, 404);
+  const { authorize, callback, post } = fixture(t, legacyBindings);
+  const auth = await authorize('soop');
+  const url = new URL(auth.url);
+  assert.equal(url.origin + url.pathname, 'https://openapi.sooplive.com/auth/code');
+  assert.equal(url.searchParams.get('client_id'), 'soop-id');
+  assert.equal(url.searchParams.get('scope'), 'broad_access_chatinfo');
+  assert.equal(url.searchParams.get('state'), auth.state);
+  assert.equal(url.searchParams.has('client_secret'), false);
+  assert.equal(await callback('soop', auth.cookie, new URLSearchParams({ code: 'code' })), undefined);
+  const next = await authorize('soop');
+  assert.ok(await callback('soop', next.cookie, new URLSearchParams({ code: 'code', state: next.state })));
+  assert.equal((await post('soop/refresh')).status, 404);
   assert.equal(calls.length, 0);
 });
 
-test('both OAuth providers require the matching state', async (t) => {
-  const { authorize, callback } = fixture(t);
-  for (const provider of ['twitch', 'chzzk']) {
+test('OAuth providers require the matching state', async (t) => {
+  const { authorize, callback } = fixture(t, legacyBindings);
+  for (const provider of ['twitch', 'chzzk', 'soop']) {
     for (const state of [undefined, 'wrong']) {
       const auth = await authorize(provider);
       const query = new URLSearchParams({ code: 'auth-code', ...(state && { state }) });

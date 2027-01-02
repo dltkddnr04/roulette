@@ -7,9 +7,10 @@ import { type BroadcastBindings, loginCookie, nonce, type OAuthProvider, type OA
 import { chzzk } from './chzzk';
 import { object, reply } from './http';
 import { readSavedCookie, savedCookie, vaultFor } from './saved';
+import { soop } from './soop';
 import { twitch } from './twitch';
 
-export const oauth: Record<OAuthProvider, OAuthService> = { twitch, chzzk };
+export const oauth: Record<OAuthProvider, OAuthService> = { twitch, chzzk, soop };
 export function isOAuth(name: unknown): name is OAuthProvider {
   return isPlatform(name) && platforms[name].auth === 'oauth';
 }

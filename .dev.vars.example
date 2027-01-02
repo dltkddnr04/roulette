@@ -4,4 +4,7 @@ TWITCH_CLIENT_ID=
 TWITCH_CLIENT_SECRET=
 CHZZK_CLIENT_ID=
 CHZZK_CLIENT_SECRET=
+# SOOP app must have approved broad_access_chatinfo scope.
+SOOP_CLIENT_ID=
+SOOP_CLIENT_SECRET=
 # Set the registered HTTPS site in wrangler.jsonc (BROADCAST_ORIGIN).
