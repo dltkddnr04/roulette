@@ -402,7 +402,7 @@ export class SharedRoomClient extends EventTarget {
 
   public async streamRequest(
     platform: Platform,
-    action: 'authorize' | 'remember' | 'restore',
+    action: 'authorize' | 'remember' | 'restore' | 'photo',
     data: Record<string, unknown>,
     signal: AbortSignal
   ): Promise<Response> {

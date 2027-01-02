@@ -58,7 +58,9 @@ export class RoomDurableObject {
     try {
       const url = new URL(request.url);
       if (url.pathname === '/internal/create') return await this.handleCreate(request);
-      const streamPath = /^\/internal\/broadcast\/([a-z]+)\/(authorize|callback|remember|restore)$/.exec(url.pathname);
+      const streamPath = /^\/internal\/broadcast\/([a-z]+)\/(authorize|callback|remember|restore|photo)$/.exec(
+        url.pathname
+      );
       if (streamPath && request.method === 'POST') {
         if (!allowedOrigin(url, this.env)) return reply(403);
         const [, source, action] = streamPath;
@@ -538,6 +540,7 @@ export class RoomDurableObject {
                 order: admission.participant.order,
                 participantId: admission.participant.participantId,
                 image: message.avatar,
+                winnerAvatar: message.winnerAvatar,
               }
             : undefined;
         this.writeState(state, avatar);
@@ -552,7 +555,7 @@ export class RoomDurableObject {
   private storeAvatar(member: StoredMember, image: string): void {
     const { participantId, order } = member;
     this.storage.storeAvatar(order, participantId, image, !!member.source);
-    this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image }] });
+    this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image, originalAvailable: true }] });
   }
 
   private syncAvatars(socket: RoomWebSocket, attachment: SocketAttachment): void {
@@ -795,6 +798,17 @@ export class RoomDurableObject {
     this.publishRound(state, effect);
   }
 
+  private publishWinnerPhoto(state: PersistedRoomState) {
+    const result = state.lastResult;
+    if (!result || result.winners.length !== 1) return;
+    const member = state.participants.find((person) => person.displayName === result.winners[0]);
+    if (!member || member.source) return;
+    const { participantId } = member;
+    const image = this.storage.winnerAvatar(participantId);
+    if (image)
+      this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image, winnerRoundId: result.roundId }] });
+  }
+
   private publishRound(state: PersistedRoomState, effect: RoundChange): void {
     switch (effect.type) {
       case 'finished':
@@ -803,6 +817,7 @@ export class RoomDurableObject {
           result: cloneResult(effect.result),
           snapshot: roomSnapshot(state),
         });
+        this.publishWinnerPhoto(state);
         return;
       case 'cancelled':
         this.peers.broadcast({

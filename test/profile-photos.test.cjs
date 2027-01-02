@@ -212,3 +212,31 @@ test('CHZZK fallback and thumbnail must independently pass the original raster l
   assert.deepEqual(result, ['small']);
   assert.equal(requests.length, 7);
 });
+
+test('host-only originals accept large raster images without relaxing the room limits', async (t) => {
+  const { originalResponse } = loadTypeScriptModule('src/broadcast/server/profilePhotos.ts');
+  const { encodeProviderAvatar, MAX_ORIGINAL_BYTES } = loadTypeScriptModule('src/roomAvatar.ts');
+  const large = Buffer.alloc(100000);
+  png.copy(large);
+  large.writeUInt32BE(2048, 16);
+  large.writeUInt32BE(2048, 20);
+  const oversized = Buffer.from(large);
+  oversized.writeUInt32BE(4097, 20);
+  const bodies = [
+    new Response(large),
+    new Response(oversized),
+    new Response('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+    new Response(png, { headers: { 'Content-Length': String(MAX_ORIGINAL_BYTES + 1) } }),
+    new Response(png, { headers: { 'Content-Length': '1' } }),
+    new Response(new Uint8Array(MAX_ORIGINAL_BYTES + 1)),
+  ];
+  mock(t, (_url, init) => {
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.credentials, 'omit');
+    return bodies.shift();
+  });
+  const get = () => originalResponse('https://nng-phinf.pstatic.net/photo.png', connection().signal);
+  assert.equal(encodeProviderAvatar(large), null);
+  assert.equal((await get()).status, 200);
+  while (bodies.length) assert.equal((await get()).status, 404);
+});

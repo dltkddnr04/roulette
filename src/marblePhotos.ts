@@ -1,7 +1,8 @@
 import { QR_AVATAR_SIZE, type RoomAvatar } from './roomAvatar';
 import type { RoomParticipant } from './sharedRoomProtocol';
 
-type Slot = { name: string; canvas?: HTMLImageElement };
+type Original = (signal: AbortSignal) => Promise<Blob>;
+type Slot = { name: string; large?: Blob; controller?: AbortController; canvas?: HTMLImageElement };
 type Job = { slot: Slot; participantId: string; image: string };
 
 // Each person, including a viewer with many marbles, owns one pre-cropped
@@ -10,6 +11,59 @@ export class MarblePhotos {
   private readonly members = new Map<string, Slot>();
   private readonly images = new Map<string, HTMLImageElement>();
   private pending: Job[] = [];
+  private upgrades: { id: string; slot: Slot; load: Original }[] = [];
+  private active = 0;
+  private winnerId?: string;
+
+  upgrade(id: string, load: Original) {
+    const slot = this.members.get(id);
+    if (!slot || slot.controller || slot.large || this.disposed) return;
+    slot.controller = new AbortController();
+    this.upgrades.push({ id, slot, load });
+    this.pumpOriginals();
+  }
+
+  private pumpOriginals() {
+    while (!this.disposed && this.active < 2 && this.upgrades.length) {
+      const task = this.upgrades.shift();
+      if (!task || this.members.get(task.id) !== task.slot) continue;
+      const { slot, id, load } = task;
+      const controller = slot.controller;
+      if (!controller) continue;
+      this.active++;
+      void load(controller.signal)
+        .then(async (blob) => {
+          if (controller.signal.aborted) return;
+          const { prepareWinnerPhoto } = await import('./prepareAvatar');
+          const large = await prepareWinnerPhoto(new File([blob], 'photo', { type: blob.type }));
+          if (this.members.get(id) !== slot || controller.signal.aborted) return;
+          slot.large = large;
+          if (this.winnerId === id) this.setWinner(id, large);
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (this.members.get(id) !== slot || typeof reader.result !== 'string') return;
+            const upgraded: Slot = { ...slot };
+            this.members.set(id, upgraded);
+            this.pending.push({ slot: upgraded, participantId: id, image: reader.result });
+            this.pump();
+          };
+          reader.readAsDataURL(large);
+        })
+        .catch(() => {
+          /* Keep the bounded provider thumbnail. */
+        })
+        .finally(() => {
+          this.active--;
+          this.pumpOriginals();
+        });
+    }
+  }
+
+  selectWinner(id: string) {
+    this.winnerId = id;
+    const blob = this.members.get(id)?.large;
+    if (blob) this.setWinner(id, blob);
+  }
   private readyForMore?: () => void;
   private enabled = true;
   private disposed = false;
@@ -72,7 +126,17 @@ export class MarblePhotos {
         const ctx = canvas.getContext('2d');
         if (!ctx) return;
         ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(image, (image.naturalWidth - edge) / 2, (image.naturalHeight - edge) / 2, edge, edge, 0, 0, size, size);
+        ctx.drawImage(
+          image,
+          (image.naturalWidth - edge) / 2,
+          (image.naturalHeight - edge) / 2,
+          edge,
+          edge,
+          0,
+          0,
+          size,
+          size
+        );
         winner.canvas = canvas;
         this.invalidate();
       } catch {
@@ -86,6 +150,7 @@ export class MarblePhotos {
   }
 
   clearWinner(): void {
+    this.winnerId = undefined;
     const winner = this.winner;
     if (!winner) return;
     this.winner = undefined;
@@ -112,6 +177,7 @@ export class MarblePhotos {
     let dirty = false;
     for (const [id, slot] of this.members) {
       if (present.get(id) === slot.name) continue;
+      slot.controller?.abort();
       this.members.delete(id);
       if (slot.canvas) {
         // Release backing stores eagerly on iOS when a large roster is reset.
@@ -149,8 +215,10 @@ export class MarblePhotos {
     this.clearWinner();
     this.readyForMore = undefined;
     this.pending = [];
+    this.upgrades = [];
     for (const image of this.decoding.keys()) this.stopDecoding(image);
     for (const slot of this.members.values()) {
+      slot.controller?.abort();
       slot.canvas?.removeAttribute('src');
     }
     this.members.clear();
@@ -196,14 +264,14 @@ export class MarblePhotos {
       image.onload = () => {
         try {
           const { slot } = job;
-          if (this.disposed || !this.isCurrent(job)) return;
+          if (this.disposed || !this.isCurrent(job)) return done();
           const edge = Math.min(image.naturalWidth, image.naturalHeight);
-          if (edge <= 0) return;
+          if (edge <= 0) return done();
           const canvas = (this.scratch ??= document.createElement('canvas'));
           const size = QR_AVATAR_SIZE;
           if (canvas.width !== size || canvas.height !== size) canvas.width = canvas.height = size;
           const ctx = canvas.getContext('2d');
-          if (!ctx) return;
+          if (!ctx) return done();
           ctx.clearRect(0, 0, size, size);
           ctx.save();
           ctx.beginPath();

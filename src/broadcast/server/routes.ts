@@ -123,7 +123,7 @@ async function hostBroadcastRequest(request: Request, env: Env, url: URL): Promi
   const secure = url.protocol === 'https:';
   // Only the current authenticated host may bind a remembered login. No
   // public route returns a token or makes a provider request on its own.
-  const path = /^\/api\/rooms\/([^/]+)\/broadcast\/([a-z]+)\/(authorize|remember|restore)$/.exec(url.pathname);
+  const path = /^\/api\/rooms\/([^/]+)\/broadcast\/([a-z]+)\/(authorize|remember|restore|photo)$/.exec(url.pathname);
   if (!path || !isValidRoomCode(path[1]) || !isPlatform(path[2])) return reply(404);
   const [, code, provider, action] = path;
   if (action === 'authorize' && !isOAuth(provider)) return reply(404);
@@ -141,7 +141,7 @@ async function hostBroadcastRequest(request: Request, env: Env, url: URL): Promi
   const input = await readJsonBody(request, 2048);
   if (!input) return reply(400);
   const { id, chat, donation, settings } = input;
-  const proof = action === 'authorize' ? undefined : readSavedCookie(request, provider, secure);
+  const proof = action === 'authorize' || action === 'photo' ? undefined : readSavedCookie(request, provider, secure);
   if (action === 'restore' && !proof) return reply(401);
   try {
     return await env.ROOMS.getByName(code).fetch(

@@ -1,9 +1,15 @@
 // The wire format is a small inline raster, never a URL provided by a room member.
-export const QR_AVATAR_SIZE = 96;
+export const QR_AVATAR_SIZE = 256;
 export const MAX_QR_AVATAR_BYTES = 8192;
+export const MAX_WINNER_AVATAR_BYTES = 64 * 1024;
 export const MAX_PROFILE_BYTES = 64 * 1024;
 export const AVATAR_PAGE_SIZE = 20;
-export type RoomAvatar = Readonly<{ participantId: string; image: string }>;
+export type RoomAvatar = Readonly<{
+  participantId: string;
+  image: string;
+  originalAvailable?: true;
+  winnerRoundId?: string;
+}>;
 
 const JPEG = 'data:image/jpeg;base64,';
 const MAX_EDGE = 1024;
@@ -29,30 +35,36 @@ function jpegFrame(bytes: Uint8Array): [number, number] | null {
   return null;
 }
 
-export function isQrAvatar(value: unknown): value is string {
-  if (
-    typeof value !== 'string' ||
-    !value.startsWith(JPEG) ||
-    value.length > JPEG.length + 4 * Math.ceil(MAX_QR_AVATAR_BYTES / 3)
-  )
+function isSquareJpeg(value: unknown, maxBytes: number, sizes: readonly number[]): value is string {
+  if (typeof value !== 'string' || !value.startsWith(JPEG) || value.length > JPEG.length + 4 * Math.ceil(maxBytes / 3))
     return false;
   try {
     const data = value.slice(JPEG.length);
     const raw = atob(data);
-    if (raw.length > MAX_QR_AVATAR_BYTES || btoa(raw) !== data) return false;
+    if (raw.length > maxBytes || btoa(raw) !== data) return false;
     const frame = jpegFrame(Uint8Array.from(raw, (char) => char.charCodeAt(0)));
-    return frame?.[0] === QR_AVATAR_SIZE && frame[1] === QR_AVATAR_SIZE;
+    return !!frame && frame[0] === frame[1] && sizes.includes(frame[0]);
   } catch {
     return false;
   }
 }
 
+export function isQrAvatar(value: unknown): value is string {
+  return isSquareJpeg(value, MAX_QR_AVATAR_BYTES, [QR_AVATAR_SIZE, 96]);
+}
+
+export function isWinnerAvatar(value: unknown): value is string {
+  return isSquareJpeg(value, MAX_WINNER_AVATAR_BYTES, [512]);
+}
+
 // Sniff the raster header before allowing even a trusted provider's bytes
 // through. In particular an SVG, HTML error page or enormous bitmap is not a skin.
-function rasterType(bytes: Uint8Array): string | null {
-  if (bytes.length < 24 || bytes.length > MAX_PROFILE_BYTES) return null;
+export const MAX_ORIGINAL_BYTES = 6 * 1024 * 1024;
+export function rasterType(bytes: Uint8Array, original = false): string | null {
+  const maxEdge = original ? 4096 : MAX_EDGE;
+  if (bytes.length < 24 || bytes.length > (original ? MAX_ORIGINAL_BYTES : MAX_PROFILE_BYTES)) return null;
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const bounded = (width: number, height: number) => width > 0 && height > 0 && width <= MAX_EDGE && height <= MAX_EDGE;
+  const bounded = (width: number, height: number) => width > 0 && height > 0 && width <= maxEdge && height <= maxEdge;
   if (
     view.getUint32(0) === 0x89504e47 &&
     view.getUint32(4) === 0x0d0a1a0a &&

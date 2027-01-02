@@ -117,6 +117,8 @@ export class MockProvider {
       });
     }
     if (
+      url.href === 'https://static-cdn.jtvnw.net/private-photo-profile_image-300x300.png' ||
+      url.href === 'https://nng-phinf.pstatic.net/private-photo.png' ||
       url.href === 'https://static-cdn.jtvnw.net/private-photo-profile_image-70x70.png' ||
       url.href === 'https://nng-phinf.pstatic.net/private-photo.png?type=f120_120'
     ) {

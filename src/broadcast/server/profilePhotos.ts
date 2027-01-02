@@ -1,4 +1,4 @@
-import { encodeProviderAvatar, MAX_PROFILE_BYTES } from '../../roomAvatar';
+import { encodeProviderAvatar, MAX_ORIGINAL_BYTES, MAX_PROFILE_BYTES, rasterType } from '../../roomAvatar';
 import type { BroadcastBindings } from './authorization';
 import { boundedText, object } from './http';
 import type { BroadcastConnection } from './types';
@@ -19,7 +19,7 @@ function validId(source: Source, id: unknown): id is string {
 }
 
 /** Restrict the raw authority as well as the parsed URL, including explicit default ports. */
-function imageUrl(source: Source, input: unknown): string | null {
+function imageUrl(source: Source, input: unknown, original = false): string | null {
   if (typeof input !== 'string' || input.length > 4096 || /[\s\p{Cc}\\]/u.test(input)) return null;
   const authority = /^https:\/\/([^/?#]+)(?:[/?#]|$)/i.exec(input)?.[1]?.toLowerCase();
   if (!authority || !hosts[source].has(authority)) return null;
@@ -28,7 +28,7 @@ function imageUrl(source: Source, input: unknown): string | null {
     if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash || url.hostname !== authority)
       return null;
     // Twitch's documented example uses a size suffix. Only resize that exact filename pattern.
-    if (source === 'twitch') {
+    if (!original && source === 'twitch') {
       url.pathname = url.pathname.replace(/-profile_image-300x300\.(png|jpg|jpeg)$/i, '-profile_image-70x70.$1');
     }
     return url.toString();
@@ -53,6 +53,25 @@ async function profileImage(source: Source, url: string, signal: AbortSignal) {
 }
 
 async function download(url: string, signal: AbortSignal): Promise<string | null> {
+  const bytes = await readRaster(url, signal, MAX_PROFILE_BYTES);
+  return bytes ? encodeProviderAvatar(bytes) : null;
+}
+
+export async function originalResponse(url: string, signal: AbortSignal) {
+  const bytes = await readRaster(url, AbortSignal.any([signal, AbortSignal.timeout(12000)]), MAX_ORIGINAL_BYTES);
+  const kind = bytes && rasterType(bytes, true);
+  if (!kind || !bytes) return new Response(null, { status: 404 });
+  return new Response(bytes, {
+    headers: {
+      'Content-Type': `image/${kind}`,
+      'Cache-Control': 'private, no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+    },
+  });
+}
+
+async function readRaster(url: string, signal: AbortSignal, limit: number) {
   const response = await fetch(url, {
     signal,
     redirect: 'error',
@@ -65,12 +84,14 @@ async function download(url: string, signal: AbortSignal): Promise<string | null
     return null;
   }
   const length = response.headers.get('content-length');
-  if (length && (!/^\d+$/.test(length) || Number(length) > MAX_PROFILE_BYTES)) {
+  if (length && (!/^\d+$/.test(length) || Number(length) > limit)) {
     void response.body.cancel().catch(() => {});
     return null;
   }
   const reader = response.body.getReader();
-  const bytes = new Uint8Array(MAX_PROFILE_BYTES);
+  // A compressed response may expand beyond its wire Content-Length.
+  const capacity = length && !response.headers.has('content-encoding') ? Number(length) : limit;
+  const bytes = new Uint8Array(capacity);
   let size = 0;
   try {
     for (;;) {
@@ -83,7 +104,7 @@ async function download(url: string, signal: AbortSignal): Promise<string | null
       bytes.set(chunk.value, size);
       size += chunk.value.byteLength;
     }
-    return encodeProviderAvatar(bytes.subarray(0, size));
+    return bytes.subarray(0, size);
   } finally {
     reader.releaseLock();
   }
@@ -106,7 +127,8 @@ export async function getProfilePhotos(
   userIds: readonly string[],
   env: BroadcastBindings,
   connection: Pick<BroadcastConnection, 'clientId' | 'accessToken' | 'signal'>,
-  emit: (userId: string, dataUrl: string) => void
+  emit: (userId: string, dataUrl: string) => void,
+  remember?: (id: string, url: string) => void
 ): Promise<void> {
   const { clientId, accessToken, signal } = connection;
   if (signal.aborted || !clientId || (source === 'twitch' && !accessToken)) return;
@@ -115,7 +137,7 @@ export async function getProfilePhotos(
   const ids = [...new Set(userIds.slice(0, 100).filter((id) => validId(source, id)))];
   if (!ids.length) return;
   const operation = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
-  const photos: Array<{ id: string; url: string }> = [];
+  const photos: Array<{ id: string; url: string; original: string }> = [];
   const batchSize = source === 'twitch' ? 100 : 20;
   for (let start = 0; start < ids.length && !operation.aborted; start += batchSize) {
     const batch = ids.slice(start, start + batchSize);
@@ -142,7 +164,8 @@ export async function getProfilePhotos(
         const id = source === 'twitch' ? row.id : row.channelId;
         if (!validId(source, id) || !remaining.delete(id)) continue;
         const url = imageUrl(source, source === 'twitch' ? row.profile_image_url : row.channelImageUrl);
-        if (url) photos.push({ id, url });
+        const original = imageUrl(source, source === 'twitch' ? row.profile_image_url : row.channelImageUrl, true);
+        if (url && original) photos.push({ id, url, original });
       }
     } catch {
       // Other batches may still succeed.
@@ -154,7 +177,10 @@ export async function getProfilePhotos(
       const photo = photos[next++];
       try {
         const dataUrl = await profileImage(source, photo.url, operation);
-        if (dataUrl && !operation.aborted) emit(photo.id, dataUrl);
+        if (dataUrl && !operation.aborted) {
+          remember?.(photo.id, photo.original);
+          emit(photo.id, dataUrl);
+        }
       } catch {
         // A failed image must not affect the other participants.
       }

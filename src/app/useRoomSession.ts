@@ -28,14 +28,55 @@ type Inputs = {
 
 function syncPhotos(photos: Roulette['roomPhotos'], client: SharedRoomClient, event: SharedRoomClientEvent) {
   if (event.type === 'room.avatars') {
-    photos.accept(client.currentSnapshot?.participants ?? [], event.images, event.nextPage);
+    const first = event.images[0];
+    if (first?.winnerRoundId) {
+      const snapshot = client.currentSnapshot;
+      const result = snapshot?.lastResult;
+      if (
+        !result ||
+        result.roundId !== first.winnerRoundId ||
+        snapshot?.scheduledRound?.roundId !== result.roundId ||
+        result.winners.length !== 1 ||
+        !snapshot.participants.some(
+          (member) => member.participantId === first.participantId && member.displayName === result.winners[0]
+        )
+      )
+        return;
+      const [header, encoded] = first.image.split(',');
+      try {
+        const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+        photos.setWinner(first.participantId, new Blob([bytes], { type: header.slice(5, -7) }));
+      } catch {
+        /* The regular avatar remains available. */
+      }
+      return;
+    }
+    const participants = client.currentSnapshot?.participants ?? [];
+    photos.accept(participants, event.images, event.nextPage);
+    if (client.role === 'host')
+      for (const { participantId: id, originalAvailable } of event.images) {
+        if (!originalAvailable) continue;
+        const source = participants.find((member) => member.participantId === id)?.source;
+        if (source === 'chzzk' || source === 'twitch')
+          photos.upgrade(id, async (signal) => {
+            const response = await client.streamRequest(source, 'photo', { id }, signal);
+            if (!response.ok) throw new Error('Profile unavailable');
+            return response.blob();
+          });
+      }
   } else if (
     event.type === 'closed' ||
     (event.type === 'error' && (event.code === 'roster_cleared' || event.code === 'sharing_disabled'))
   ) {
     photos.retain([]);
   } else if ('snapshot' in event) {
+    if (event.snapshot.scheduledRound?.status !== 'finished' || event.type === 'result') photos.clearWinner();
     photos.retain(event.snapshot.participants);
+    if (event.type === 'result' && event.result?.winners.length === 1) {
+      const name = event.result.winners[0];
+      const winner = event.snapshot.participants.find((member) => member.displayName === name);
+      if (winner?.source) photos.selectWinner(winner.participantId);
+    }
   }
 }
 

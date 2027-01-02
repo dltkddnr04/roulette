@@ -5,7 +5,7 @@ import { SHARED_ROOM_MAX_PARTICIPANTS } from './constants';
 import type { MessageDecoders } from './dispatch';
 import type { RecordLike } from './guards';
 import { isFiniteNumber, isRecord, isSafeInteger } from './guards';
-import { isValidRoomCode, isValidToken, parseParticipants, parseRoomSnapshot } from './values';
+import { isValidRoomCode, isValidRoundId, isValidToken, parseParticipants, parseRoomSnapshot } from './values';
 
 type RoomMessage = Extract<RoomServerMessage, { type: 'room.avatars' | 'roster.update' | 'snapshot' | 'joined' }>;
 
@@ -20,7 +20,15 @@ function decodeRoomAvatars(value: RecordLike): Extract<RoomMessage, { type: 'roo
   const images: RoomAvatar[] = [];
   for (const item of value.images) {
     if (!isRecord(item) || !isValidToken(item.participantId) || !isRoomAvatar(item.image)) return null;
-    images.push({ participantId: item.participantId, image: item.image });
+    if (item.winnerRoundId !== undefined) {
+      if (!isValidRoundId(item.winnerRoundId) || value.more || value.images.length !== 1) return null;
+      images.push({ participantId: item.participantId, image: item.image, winnerRoundId: item.winnerRoundId });
+    } else
+      images.push({
+        participantId: item.participantId,
+        image: item.image,
+        ...(item.originalAvailable === true && { originalAvailable: true as const }),
+      });
   }
   return { type: 'room.avatars', images, ...(value.more && { more: true as const }) };
 }

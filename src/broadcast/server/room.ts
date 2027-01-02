@@ -14,7 +14,7 @@ import { chzzkSession } from './chzzk';
 import { connectChzzk } from './chzzkStream';
 import { EntryQueue, type EntryTarget } from './entries';
 import { type Json, reply } from './http';
-import { getProfilePhotos } from './profilePhotos';
+import { getProfilePhotos, originalResponse } from './profilePhotos';
 import { isOAuth, oauth } from './routes';
 import { savedCookie, vaultFor } from './saved';
 import { startSession } from './session';
@@ -55,6 +55,8 @@ export class RoomStreams {
   private idle: ReturnType<typeof setTimeout> | undefined;
   private retired = false;
   private paused = false;
+  private readonly originals = new Map<string, { source: string; url: string; signal: AbortSignal }>();
+  private downloading = 0;
   private readonly photos = new Map<string, { source: 'twitch' | 'chzzk'; userId: string }>();
   private photoTimer?: ReturnType<typeof setTimeout>;
   private photoBatch?: AbortController;
@@ -136,6 +138,20 @@ export class RoomStreams {
 
   async request(source: string, action: string, origin: string, data: Json) {
     if (this.retired || this.paused || !isPlatform(source)) return reply(404);
+    if (action === 'photo') {
+      const id = data.id;
+      if (typeof id !== 'string') return reply(400);
+      const photo = this.originals.get(id);
+      if (!photo || photo.source !== source || photo.signal.aborted) return reply(404);
+      if (this.downloading >= 2) return reply(429);
+      this.originals.delete(id);
+      this.downloading++;
+      try {
+        return await originalResponse(photo.url, photo.signal);
+      } finally {
+        this.downloading--;
+      }
+    }
     if (action === 'remember' || action === 'restore') {
       if (!validLinkId(data.id) || !this.env.BROADCAST_VAULT) return reply(400);
       const proof = typeof data.proof === 'string' && /^[\w-]{43}$/.test(data.proof) ? data.proof : undefined;
@@ -207,6 +223,7 @@ export class RoomStreams {
     const current = this.links.get(source);
     if (current && (!id || current.id === id)) {
       this.links.delete(source);
+      for (const [id, photo] of this.originals) if (photo.source === source) this.originals.delete(id);
       for (const [id, photo] of this.photos) if (photo.source === source) this.photos.delete(id);
       current.controller.abort();
       if (!this.links.size) clearTimeout(this.idle);
@@ -359,11 +376,22 @@ export class RoomStreams {
     this.photoBatch = task;
     try {
       const signal = AbortSignal.any([connection.signal, task.signal]);
-      await getProfilePhotos(source, [...members.keys()], this.env, { ...connection, signal }, (userId, image) => {
-        const participantId = members.get(userId);
-        if (participantId && !signal.aborted && this.photos.delete(participantId))
-          this.room.saveProfile?.(participantId, image);
-      });
+      await getProfilePhotos(
+        source,
+        [...members.keys()],
+        this.env,
+        { ...connection, signal },
+        (userId, image) => {
+          const participantId = members.get(userId);
+          if (participantId && !signal.aborted && this.photos.delete(participantId))
+            this.room.saveProfile?.(participantId, image);
+        },
+        (userId, url) => {
+          const id = members.get(userId);
+          if (id && this.photos.has(id) && !signal.aborted)
+            this.originals.set(id, { source, url, signal: connection.signal });
+        }
+      );
     } finally {
       // Only retain an unfinished lookup across a genuine connection change.
       // Missing pictures and HTTP failures are never retried in a loop.
@@ -374,12 +402,14 @@ export class RoomStreams {
   }
 
   removeProfile(participantId: string) {
+    this.originals.delete(participantId);
     this.photos.delete(participantId);
   }
 
   private cancelPhotos() {
     clearTimeout(this.photoTimer);
     this.photoTimer = undefined;
+    this.originals.clear();
     this.photos.clear();
     this.photoBatch?.abort();
   }
