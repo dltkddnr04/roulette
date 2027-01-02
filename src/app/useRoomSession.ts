@@ -71,7 +71,7 @@ function syncPhotos(photos: Roulette['roomPhotos'], client: SharedRoomClient, ev
       const name = event.result.winners[0];
       const winner = event.snapshot.participants.find((member) => member.displayName === name);
       const source = winner?.source;
-      if (winner && (source === 'chzzk' || source === 'twitch')) {
+      if (winner && (source === 'chzzk' || source === 'twitch' || source === 'soop')) {
         const id = winner.participantId;
         const roundId = event.result.roundId;
         photos.selectWinner(id, async (signal) => {

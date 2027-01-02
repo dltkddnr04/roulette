@@ -3,9 +3,10 @@ import type { BroadcastBindings } from './authorization';
 import { boundedText, object } from './http';
 import type { BroadcastConnection } from './types';
 
-type Source = 'twitch' | 'chzzk';
+type Source = 'twitch' | 'chzzk' | 'soop';
 
 const hosts: Record<Source, ReadonlySet<string>> = {
+  soop: new Set(['stimg.sooplive.com']),
   twitch: new Set(['static-cdn.jtvnw.net']),
   chzzk: new Set(['nng-phinf.pstatic.net', 'phinf.pstatic.net', 'ssl.pstatic.net']),
 };
@@ -36,6 +37,11 @@ function imageUrl(source: Source, input: unknown): string | null {
 // Fail closed: a missing preset must never fall through to the upload URL.
 function thumbnails(source: Source, original: string): string[] {
   const url = new URL(original);
+  if (source === 'soop') {
+    const slash = url.pathname.lastIndexOf('/');
+    url.pathname = `${url.pathname.slice(0, slash)}/m${url.pathname.slice(slash)}`;
+    return [url.href];
+  }
   if (source === 'twitch') {
     const path = url.pathname.replace(/-profile_image-300x300\.(png|jpg|jpeg|webp)$/i, '-profile_image-70x70.$1');
     if (path === url.pathname) return [];
@@ -141,6 +147,14 @@ export async function getProfilePhotos(
   const batchSize = source === 'twitch' ? 100 : 20;
   for (let start = 0; start < ids.length && !operation.aborted; start += batchSize) {
     const batch = ids.slice(start, start + batchSize);
+    if (source === 'soop') {
+      // The avatar host is fixed, and IDs have already passed the path-safe grammar.
+      for (const id of batch) {
+        const url = imageUrl(source, `https://stimg.sooplive.com/LOGO/${id.slice(0, 2)}/${id}/${id}.webp`);
+        if (url) photos.push({ id, url });
+      }
+      continue;
+    }
     const url = new URL(
       source === 'twitch' ? 'https://api.twitch.tv/helix/users' : 'https://openapi.chzzk.naver.com/open/v1/channels'
     );

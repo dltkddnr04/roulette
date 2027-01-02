@@ -263,3 +263,25 @@ test('100 participants sharing one Twitch image issue one thumbnail request and 
     ['/default-profile_image-70x70.png']
   );
 });
+
+test('SOOP only downloads the small CDN variant and remembers the original for the authorized winner', async (t) => {
+  const requests = mock(t, () => new Response(png));
+  const originals = [];
+  const results = [];
+  await getProfilePhotos(
+    'soop',
+    ['viewer', '../unsafe', 'bad?name', 'viewer'],
+    {},
+    connection(),
+    (id) => results.push(id),
+    (_id, url) => originals.push(url)
+  );
+  assert.deepEqual(results, ['viewer']);
+  assert.deepEqual(originals, ['https://stimg.sooplive.com/LOGO/vi/viewer/viewer.webp']);
+  assert.deepEqual(
+    requests.map((r) => r.url.href),
+    ['https://stimg.sooplive.com/LOGO/vi/viewer/m/viewer.webp']
+  );
+  assert.equal(requests[0].init.credentials, 'omit');
+  assert.equal(requests[0].init.redirect, 'error');
+});
