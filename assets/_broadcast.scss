@@ -80,6 +80,7 @@ dialog.broadcast, dialog.broadcast-rate-dialog {
     .settings-tab-panel { max-height: none; overflow: visible; }
     .settings-tab { flex: 1 1 0; }
     .settings-row .settings-row-label { flex-basis: 48%; }
+    .broadcast-basis:lang(en) .settings-row-label { flex-basis: 42%; }
     .settings-tabs + .broadcast-section {
       margin-top: 8px;
       padding-top: 8px;
