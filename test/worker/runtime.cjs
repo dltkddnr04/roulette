@@ -45,7 +45,7 @@ function runtime(port) {
   const assets = port
     ? {
         assets: {
-          directory: path.resolve(config.assets.directory),
+          directory: path.resolve('.wrangler/test-dist'),
           binding: config.assets.binding,
           run_worker_first: config.assets.run_worker_first,
           routerConfig: { has_user_worker: true },

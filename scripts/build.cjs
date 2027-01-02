@@ -5,16 +5,25 @@ const { Parcel } = require('@parcel/core');
 const { assetHeaders, findStaleReference, securityHeaders } = require('./asset-manifest.cjs');
 
 const { values } = parseArgs({
-  options: { 'dist-dir': { type: 'string', default: 'dist' }, 'no-cache': { type: 'boolean' } },
+  options: {
+    'dist-dir': { type: 'string', default: 'dist' },
+    'no-cache': { type: 'boolean' },
+    'test-provider-ws': { type: 'boolean' },
+  },
 });
 const distDir = resolve(values['dist-dir']);
+if (values['test-provider-ws'] && distDir !== resolve('.wrangler/test-dist'))
+  throw new Error('Provider fixture builds must use .wrangler/test-dist');
 
 async function build(shouldDisableCache = false) {
   const parcel = new Parcel({
     entries: [resolve('index.html')],
     defaultConfig: require.resolve('@parcel/config-default'),
     mode: 'production',
-    env: { NODE_ENV: 'production' },
+    env: {
+      NODE_ENV: 'production',
+      MBR_TEST_WS: values['test-provider-ws'] ? 'ws://127.0.0.1:8789/api/__fixture__/socket' : '',
+    },
     shouldPatchConsole: false,
     shouldDisableCache,
     defaultTargetOptions: { distDir, publicUrl: '/', sourceMaps: false, shouldOptimize: true },

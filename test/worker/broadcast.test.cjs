@@ -4,6 +4,8 @@ const { test } = require('node:test');
 const { setTimeout: delay } = require('node:timers/promises');
 const events = require('./frames.cjs');
 const { runtime, site } = require('./runtime.cjs');
+const { loadTypeScriptModule } = require('../load-typescript.cjs');
+const { connectDirect } = loadTypeScriptModule('src/broadcast/directConnect.ts');
 
 const linkId = () => randomUUID().replaceAll('-', '');
 const providerSecret =
@@ -21,7 +23,77 @@ async function until(read, description) {
 async function setup(t, mode = 'both') {
   const mf = runtime();
   const clients = [];
+  const attempts = new Map();
+  let activeTab;
+  let activeSocket;
+  const stop = (source) => {
+    attempts.get(source)?.abort();
+    attempts.delete(source);
+  };
+  const stopAll = () => {
+    for (const source of [...attempts.keys()]) stop(source);
+  };
+  async function upgrade(url, signal) {
+    const target = new URL(url);
+    target.protocol = 'https:';
+    const response = await (await mf.getWorker('mock')).fetch(target.href, { headers: { Upgrade: 'websocket' } });
+    if (signal.aborted || !response.webSocket) throw new Error('Fixture socket unavailable');
+    return response.webSocket;
+  }
+  function direct(notice) {
+    const { source, id, epoch } = notice;
+    const send = (packet) =>
+      activeSocket?.send(JSON.stringify({ type: 'host.broadcast', action: 'direct', source, id, epoch, packet }));
+    if (notice.op === 'result') {
+      attempts.get(source)?.results.get(notice.seq)?.(notice);
+      return;
+    }
+    stop(source);
+    const controller = new AbortController();
+    const results = new Map();
+    const attempt = { abort: () => controller.abort(), results };
+    attempts.set(source, attempt);
+    let seq = 0;
+    const rpc = (_method, _data) =>
+      new Promise((resolve) => {
+        const index = ++seq;
+        results.set(index, (result) => {
+          results.delete(index);
+          resolve(
+            new Response([204, 205, 304].includes(result.status) ? null : result.body, { status: result.status })
+          );
+        });
+        send({ op: 'rpc', seq: index, method: _method, data: _data });
+      });
+    // Match the browser worker's command filtering before sending an event.
+    const settings = settingsBySource.get(source);
+    connectDirect(
+      source,
+      {
+        chat: settings?.chat ?? source !== 'toonation',
+        donation: settings?.donation ?? true,
+        signal: controller.signal,
+        onReady: () => send({ op: 'ready' }),
+        onError: (reason) => send({ op: 'error', reason }),
+        onEvent: (event) => {
+          if (
+            event.type === 'chat' &&
+            !settingsBySource
+              .get(source)
+              ?.commands?.split(',')
+              .some((command) => command.trim().toLowerCase() === event.text.trim().toLowerCase())
+          )
+            return;
+          send({ op: 'event', event });
+        },
+      },
+      rpc,
+      upgrade
+    );
+  }
+  const settingsBySource = new Map();
   t.after(async () => {
+    stopAll();
     for (const client of clients) {
       try {
         client.close();
@@ -35,13 +107,26 @@ async function setup(t, mode = 'both') {
   const room = `${site}/api/rooms/${roomCode}`;
   const tab = linkId();
   async function connect(session = tab) {
+    if (session && activeTab && session !== activeTab) stopAll();
+    if (session) activeTab = session;
     const res = await mf.dispatchFetch(`${room}/ws`, { headers: { Upgrade: 'websocket', Origin: site } });
     const ws = res.webSocket;
     assert.ok(ws);
+    if (session) activeSocket = ws;
     clients.push(ws);
     const messages = [];
-    const send = (value) => ws.send(JSON.stringify(value));
-    ws.addEventListener('message', (event) => messages.push(JSON.parse(event.data)));
+    const send = (value) => {
+      if (value.type === 'host.broadcast' && value.action === 'stop') stop(value.source);
+      if (value.type === 'host.broadcast' && value.settings) settingsBySource.set(value.source, value.settings);
+      if (value.type === 'host.roster' && ['standby', 'sharing'].includes(value.action)) stopAll();
+      if (value.type === 'host.close') stopAll();
+      ws.send(JSON.stringify(value));
+    };
+    ws.addEventListener('message', (event) => {
+      const message = JSON.parse(event.data);
+      if (message.type === 'broadcast.direct') direct(message);
+      else messages.push(message);
+    });
     ws.accept();
     const auth = session
       ? { role: 'host', hostToken, broadcastSession: session }
@@ -122,7 +207,7 @@ function start(source, id, credential) {
 }
 
 test(
-  'workerd keeps provider credentials and sockets server-side, including renewal and host handover',
+  'workerd keeps provider credentials private and supports direct sockets, renewal and host handover',
   { timeout: 30000 },
   async (t) => {
     const { connect, tab, post, authorize, mock } = await setup(t);

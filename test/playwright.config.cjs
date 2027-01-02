@@ -20,7 +20,7 @@ module.exports = defineConfig({
   ],
   webServer: {
     cwd: path.resolve(__dirname, '..'),
-    command: 'pnpm run build && node test/worker/runtime.cjs',
+    command: 'pnpm run build --dist-dir .wrangler/test-dist --test-provider-ws && node test/worker/runtime.cjs',
     url: baseURL,
     reuseExistingServer: false,
     timeout: 90000,

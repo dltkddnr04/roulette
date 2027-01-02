@@ -57,6 +57,24 @@ export class MockProvider {
     const url = new URL(req.url);
     const upgrade = req.headers.get('upgrade') === 'websocket';
     const auth = req.headers.get('authorization');
+    // Test-only bridge. Reuse the same provider handshake validation as the
+    // worker fixtures, including the complete original provider URL.
+    if (url.pathname === '/api/__fixture__/socket' && upgrade) {
+      let upstream;
+      try {
+        upstream = new URL(url.searchParams.get('url'));
+      } catch {
+        return denied();
+      }
+      if (
+        upstream.href !== 'wss://eventsub.wss.twitch.tv/ws' &&
+        upstream.href !== 'wss://ws.toon.at/private-overlay-payload' &&
+        !(upstream.protocol === 'wss:' && upstream.hostname === 'ssio08.nchat.naver.com')
+      )
+        return denied();
+      upstream.protocol = 'https:';
+      return this.fetch(new Request(upstream, { headers: { upgrade: 'websocket' } }));
+    }
     if (url.pathname.startsWith('/api/__fixture__/')) {
       const { source, frames, disconnect } = await req.json();
       if (!source)
