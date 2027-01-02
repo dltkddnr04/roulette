@@ -242,3 +242,24 @@ test('host-only originals accept large raster images without relaxing the room l
   assert.equal((await get()).status, 200);
   while (bodies.length) assert.equal((await get()).status, 404);
 });
+
+test('100 participants sharing one Twitch image issue one thumbnail request and no original requests', async (t) => {
+  const ids = Array.from({ length: 100 }, (_, i) => String(i + 1));
+  const requests = mock(t, (url) =>
+    url.host === 'api.twitch.tv'
+      ? Response.json({
+          data: ids.map((id) => ({
+            id,
+            profile_image_url: 'https://static-cdn.jtvnw.net/default-profile_image-300x300.png',
+          })),
+        })
+      : new Response(png)
+  );
+  const found = new Set();
+  await getProfilePhotos('twitch', ids, {}, connection(), (id) => found.add(id));
+  assert.equal(found.size, 100);
+  assert.deepEqual(
+    requests.slice(1).map((r) => r.url.pathname),
+    ['/default-profile_image-70x70.png']
+  );
+});

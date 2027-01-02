@@ -142,18 +142,20 @@ export class RoomStreams {
     cancelled.set(id, now + 300_000);
   }
 
+  private winnerPhoto(source: Platform, data: Json) {
+    const id = data.id;
+    if (typeof id !== 'string') return reply(400);
+    const photo = this.originals.get(id);
+    const signal = this.links.get(source)?.controller.signal;
+    if (!photo || photo.source !== source || !signal || signal.aborted) return reply(404);
+    if (this.winner?.id !== id || this.winner.roundId !== data.roundId) return reply(404);
+    this.winner = undefined;
+    return originalResponse(photo.url, signal);
+  }
+
   async request(source: string, action: string, origin: string, data: Json) {
     if (this.retired || this.paused || !isPlatform(source)) return reply(404);
-    if (action === 'photo') {
-      const id = data.id;
-      if (typeof id !== 'string') return reply(400);
-      const photo = this.originals.get(id);
-      const signal = this.links.get(source)?.controller.signal;
-      if (!photo || photo.source !== source || !signal || signal.aborted) return reply(404);
-      if (this.winner?.id !== id || this.winner.roundId !== data.roundId) return reply(404);
-      this.winner = undefined;
-      return originalResponse(photo.url, signal);
-    }
+    if (action === 'photo') return this.winnerPhoto(source, data);
     if (action === 'remember' || action === 'restore') {
       if (!validLinkId(data.id) || !this.env.BROADCAST_VAULT) return reply(400);
       const proof = typeof data.proof === 'string' && /^[\w-]{43}$/.test(data.proof) ? data.proof : undefined;

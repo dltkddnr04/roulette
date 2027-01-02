@@ -1684,6 +1684,17 @@ for (const platform of ['twitch', 'chzzk']) {
     expect(trace).toEqual(['photo']);
     expect((await provider(page)).originals.slice(before)).toEqual([platform]);
     expect(await page.evaluate((n) => roulette.roomPhotos.find(n).naturalWidth, name)).toBe(3);
+    // A single participant wins again. Reuse the encoded portrait without
+    // upgrading ordinary marbles or touching either network boundary.
+    await page.locator('#btnShuffle').click();
+    await page.locator('#btnStart').click();
+    await page.waitForFunction(() => roulette.roundState === 'running');
+    await page.evaluate(() => roulette.setSpeed(8));
+    await expect
+      .poll(() => page.evaluate((n) => roulette.roomPhotos.forWinner(n)?.width, name), { timeout: 45000 })
+      .toBe(512);
+    expect(trace).toEqual(['photo']);
+    expect((await provider(page)).originals.slice(before)).toEqual([platform]);
   });
 }
 
