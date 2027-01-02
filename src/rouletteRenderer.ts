@@ -878,9 +878,14 @@ export class RouletteRenderer {
     const marbleSize = 100;
     const marbleCenterX = w - marbleSize / 2 - 20;
     const marbleCenterY = h - winnerAreaHeight / 2;
-    const marbleImage = this.getMarbleImage(winner.name);
+    const original = this.photos.forWinner(winner.name);
+    const marbleImage = original ?? this.getMarbleImage(winner.name);
 
     if (marbleImage) {
+      this.ctx.save();
+      this.ctx.beginPath();
+      this.ctx.arc(marbleCenterX, marbleCenterY, marbleSize / 2, 0, Math.PI * 2);
+      this.ctx.clip();
       this.ctx.drawImage(
         marbleImage,
         marbleCenterX - marbleSize / 2,
@@ -888,6 +893,7 @@ export class RouletteRenderer {
         marbleSize,
         marbleSize
       );
+      this.ctx.restore();
     } else {
       this.ctx.beginPath();
       this.ctx.arc(marbleCenterX, marbleCenterY, marbleSize / 2, 0, Math.PI * 2);

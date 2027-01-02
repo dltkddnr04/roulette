@@ -1,19 +1,23 @@
 import { QR_AVATAR_SIZE, type RoomAvatar } from './roomAvatar';
 import type { RoomParticipant } from './sharedRoomProtocol';
 
-type Slot = { name: string; canvas?: HTMLCanvasElement };
+type Slot = { name: string; canvas?: HTMLImageElement };
 type Job = { slot: Slot; participantId: string; image: string };
 
 // Each person, including a viewer with many marbles, owns one pre-cropped
 // bitmap. Decoding, clipping and resizing never run inside the frame loop.
 export class MarblePhotos {
   private readonly members = new Map<string, Slot>();
-  private readonly images = new Map<string, HTMLCanvasElement>();
+  private readonly images = new Map<string, HTMLImageElement>();
   private pending: Job[] = [];
   private readyForMore?: () => void;
   private enabled = true;
   private disposed = false;
   private readonly decoding = new Map<HTMLImageElement, Job>();
+  // One scratch canvas avoids exhausting Safari's canvas backing-store limit
+  // on large rosters. Each retained thumbnail is a compact 256px raster image.
+  private scratch?: HTMLCanvasElement;
+  private winner?: { id: string; url?: string; image: HTMLImageElement; canvas?: HTMLCanvasElement };
 
   private readonly listeners = new Set<() => void>();
   constructor(private readonly redraw: () => void) {}
@@ -35,8 +39,61 @@ export class MarblePhotos {
     return this.enabled ? this.members.get(participantId)?.canvas : undefined;
   }
 
-  find(name: string): HTMLCanvasElement | undefined {
+  find(name: string): HTMLImageElement | undefined {
     return this.enabled ? this.images.get(name) : undefined;
+  }
+
+  forWinner(name: string): HTMLCanvasElement | undefined {
+    const winner = this.winner;
+    return this.enabled && winner && this.members.get(winner.id)?.name === name ? winner.canvas : undefined;
+  }
+
+  setWinner(participantId: string, blob: Blob): void {
+    if (this.disposed) return;
+    this.clearWinner();
+    const image = new Image();
+    const url = URL.createObjectURL(blob);
+    const winner = { id: participantId, url, image } as NonNullable<MarblePhotos['winner']>;
+    this.winner = winner;
+    const release = () => {
+      if (winner.url) URL.revokeObjectURL(winner.url);
+      winner.url = undefined;
+      image.onload = image.onerror = null;
+      image.removeAttribute('src');
+    };
+    image.onload = () => {
+      if (this.winner !== winner || this.disposed) return;
+      try {
+        const edge = Math.min(image.naturalWidth, image.naturalHeight);
+        if (edge <= 0) return;
+        const size = Math.min(512, edge);
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(image, (image.naturalWidth - edge) / 2, (image.naturalHeight - edge) / 2, edge, edge, 0, 0, size, size);
+        winner.canvas = canvas;
+        this.invalidate();
+      } catch {
+        // Keep the ordinary thumbnail as the fallback.
+      } finally {
+        release();
+      }
+    };
+    image.onerror = release;
+    image.src = url;
+  }
+
+  clearWinner(): void {
+    const winner = this.winner;
+    if (!winner) return;
+    this.winner = undefined;
+    winner.image.onload = winner.image.onerror = null;
+    winner.image.removeAttribute('src');
+    if (winner.url) URL.revokeObjectURL(winner.url);
+    if (winner.canvas) winner.canvas.width = winner.canvas.height = 0;
+    if (!this.disposed) this.invalidate();
   }
 
   show(enabled: boolean) {
@@ -48,9 +105,10 @@ export class MarblePhotos {
   retain(participants: readonly RoomParticipant[]) {
     if (this.disposed) return;
     if (!participants.length) this.readyForMore = undefined;
-    if (!this.members.size) return;
     const present = new Map<string, string>();
     for (const member of participants) present.set(member.participantId, member.displayName);
+    if (this.winner && !present.has(this.winner.id)) this.clearWinner();
+    if (!this.members.size) return;
     let dirty = false;
     for (const [id, slot] of this.members) {
       if (present.get(id) === slot.name) continue;
@@ -58,7 +116,7 @@ export class MarblePhotos {
       if (slot.canvas) {
         // Release backing stores eagerly on iOS when a large roster is reset.
         if (this.images.get(slot.name) === slot.canvas) this.images.delete(slot.name);
-        slot.canvas.width = slot.canvas.height = 0;
+        slot.canvas.removeAttribute('src');
         dirty = true;
       }
     }
@@ -88,14 +146,17 @@ export class MarblePhotos {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.clearWinner();
     this.readyForMore = undefined;
     this.pending = [];
     for (const image of this.decoding.keys()) this.stopDecoding(image);
     for (const slot of this.members.values()) {
-      if (slot.canvas) slot.canvas.width = slot.canvas.height = 0;
+      slot.canvas?.removeAttribute('src');
     }
     this.members.clear();
     this.images.clear();
+    if (this.scratch) this.scratch.width = this.scratch.height = 0;
+    this.scratch = undefined;
     this.listeners.clear();
   }
 
@@ -138,11 +199,13 @@ export class MarblePhotos {
           if (this.disposed || !this.isCurrent(job)) return;
           const edge = Math.min(image.naturalWidth, image.naturalHeight);
           if (edge <= 0) return;
-          const canvas = document.createElement('canvas');
+          const canvas = (this.scratch ??= document.createElement('canvas'));
           const size = QR_AVATAR_SIZE;
-          canvas.width = canvas.height = size;
+          if (canvas.width !== size || canvas.height !== size) canvas.width = canvas.height = size;
           const ctx = canvas.getContext('2d');
           if (!ctx) return;
+          ctx.clearRect(0, 0, size, size);
+          ctx.save();
           ctx.beginPath();
           ctx.arc(size / 2, size / 2, size / 2, 0, 2 * Math.PI);
           ctx.clip();
@@ -163,14 +226,24 @@ export class MarblePhotos {
           ctx.lineWidth = 4;
           ctx.strokeStyle = 'rgba(255,255,255,0.78)';
           ctx.stroke();
-          slot.canvas = canvas;
-          this.images.set(slot.name, canvas);
-          this.invalidate();
+          ctx.restore();
+          const raster = canvas.toDataURL('image/webp', 0.92);
+          // Keep the decode slot occupied until the normalized raster is ready.
+          image.onload = () => {
+            if (!this.disposed && this.isCurrent(job)) {
+              slot.canvas = image;
+              this.images.set(slot.name, image);
+              this.invalidate();
+            }
+            done();
+          };
+          image.src = raster;
+          return;
         } catch {
           // Memory pressure or a corrupt photo should leave an ordinary marble.
-        } finally {
-          done();
+          if (this.scratch) this.scratch.width = this.scratch.width;
         }
+        done();
       };
       image.src = job.image;
     }
