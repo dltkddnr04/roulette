@@ -6,6 +6,7 @@ const denied = () => Response.json({ error: 'private-provider-error' }, { status
 
 export class MockProvider {
   sockets = new Map();
+  originals = [];
   exchanges = 0;
   renewals = 0;
   pongs = 0;
@@ -62,6 +63,7 @@ export class MockProvider {
       if (!source)
         return Response.json({
           active: [...this.sockets.keys()].sort(),
+          originals: this.originals,
           exchanges: this.exchanges,
           renewals: this.renewals,
           pongs: this.pongs,
@@ -116,7 +118,10 @@ export class MockProvider {
         },
       });
     }
+    if (url.hostname === 'static-cdn.jtvnw.net' && url.pathname.endsWith('-300x300.png')) this.originals.push('twitch');
+    if (url.hostname === 'nng-phinf.pstatic.net' && !url.searchParams.has('type')) this.originals.push('chzzk');
     if (
+      url.href === 'https://nng-phinf.pstatic.net/private-photo.png?type=w160' ||
       url.href === 'https://static-cdn.jtvnw.net/private-photo-profile_image-300x300.png' ||
       url.href === 'https://nng-phinf.pstatic.net/private-photo.png' ||
       url.href === 'https://static-cdn.jtvnw.net/private-photo-profile_image-70x70.png' ||

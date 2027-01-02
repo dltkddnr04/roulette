@@ -53,17 +53,6 @@ function syncPhotos(photos: Roulette['roomPhotos'], client: SharedRoomClient, ev
     }
     const participants = client.currentSnapshot?.participants ?? [];
     photos.accept(participants, event.images, event.nextPage);
-    if (client.role === 'host')
-      for (const { participantId: id, originalAvailable } of event.images) {
-        if (!originalAvailable) continue;
-        const source = participants.find((member) => member.participantId === id)?.source;
-        if (source === 'chzzk' || source === 'twitch')
-          photos.upgrade(id, async (signal) => {
-            const response = await client.streamRequest(source, 'photo', { id }, signal);
-            if (!response.ok) throw new Error('Profile unavailable');
-            return response.blob();
-          });
-      }
   } else if (
     event.type === 'closed' ||
     (event.type === 'error' && (event.code === 'roster_cleared' || event.code === 'sharing_disabled'))
@@ -72,10 +61,25 @@ function syncPhotos(photos: Roulette['roomPhotos'], client: SharedRoomClient, ev
   } else if ('snapshot' in event) {
     if (event.snapshot.scheduledRound?.status !== 'finished' || event.type === 'result') photos.clearWinner();
     photos.retain(event.snapshot.participants);
-    if (event.type === 'result' && event.result?.winners.length === 1) {
+    if (
+      client.role === 'host' &&
+      event.type === 'result' &&
+      event.result?.winners.length === 1 &&
+      event.snapshot.scheduledRound?.status === 'finished' &&
+      event.snapshot.scheduledRound.roundId === event.result.roundId
+    ) {
       const name = event.result.winners[0];
       const winner = event.snapshot.participants.find((member) => member.displayName === name);
-      if (winner?.source) photos.selectWinner(winner.participantId);
+      const source = winner?.source;
+      if (winner && (source === 'chzzk' || source === 'twitch')) {
+        const id = winner.participantId;
+        const roundId = event.result.roundId;
+        photos.selectWinner(id, async (signal) => {
+          const response = await client.streamRequest(source, 'photo', { id, roundId }, signal);
+          if (!response.ok) throw new Error('Winner portrait unavailable');
+          return response.blob();
+        });
+      }
     }
   }
 }

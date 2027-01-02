@@ -27,7 +27,6 @@ function decodeRoomAvatars(value: RecordLike): Extract<RoomMessage, { type: 'roo
       images.push({
         participantId: item.participantId,
         image: item.image,
-        ...(item.originalAvailable === true && { originalAvailable: true as const }),
       });
   }
   return { type: 'room.avatars', images, ...(value.more && { more: true as const }) };

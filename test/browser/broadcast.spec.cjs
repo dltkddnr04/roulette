@@ -1655,21 +1655,89 @@ for (const platform of ['twitch', 'chzzk']) {
     await setBroadcast(page, true);
     await link(page, platform);
     await page.locator('.broadcast-x').click();
+    const before = (await provider(page)).originals.length;
+    const trace = [];
+    page.on('request', (request) => {
+      if (request.url().endsWith('/photo')) trace.push('photo');
+    });
     const original = page.waitForResponse((r) => r.url().endsWith(`/broadcast/${platform}/photo`));
     await provider(
       page,
       platform,
       events[platform].map((frame) => frame.replaceAll('private-acct', '72567195'))
     );
-    expect((await original).status()).toBe(200);
     const name = await page.locator('.roster-name').first().textContent();
     expect(name).toBeTruthy();
-    await expect.poll(() => page.evaluate((n) => roulette.roomPhotos.find(n)?.naturalWidth, name)).toBe(256);
+    await expect.poll(() => page.evaluate((n) => roulette.roomPhotos.find(n)?.naturalWidth, name)).toBe(3);
+    expect(trace).toEqual([]);
+    expect((await provider(page)).originals.length).toBe(before);
     await page.locator('#btnStart').click();
     await page.waitForFunction(() => roulette.roundState === 'running');
+    expect(trace).toEqual([]);
     await page.evaluate(() => roulette.setSpeed(8));
+    const response = await original;
+    expect(response.status()).toBe(200);
+    expect(await response.headerValue('cache-control')).toContain('no-store');
     await expect
       .poll(() => page.evaluate((n) => roulette.roomPhotos.forWinner(n)?.width, name), { timeout: 45000 })
       .toBe(512);
+    expect(trace).toEqual(['photo']);
+    expect((await provider(page)).originals.slice(before)).toEqual([platform]);
+    expect(await page.evaluate((n) => roulette.roomPhotos.find(n).naturalWidth, name)).toBe(3);
   });
 }
+
+test('Fair preview and multi-winner results never download originals', async ({ page, context, baseURL }) => {
+  await fakeLogins(context, baseURL);
+  await openSettings(page);
+  const trace = [];
+  page.on('websocket', (ws) =>
+    ws.on('framereceived', ({ payload }) => {
+      if (typeof payload === 'string' && payload.includes('"round.result"')) trace.push('result');
+    })
+  );
+  page.on('request', (request) => {
+    if (request.url().endsWith('/photo')) trace.push('photo');
+  });
+  await setBroadcast(page, true);
+  await link(page, 'twitch');
+  await link(page, 'chzzk');
+  await page.locator('.broadcast-x').click();
+  const before = (await provider(page)).originals.length;
+  await provider(page, 'twitch', [events.twitch[0].replaceAll('private-acct', '72567195')]);
+  await provider(page, 'chzzk', [events.chzzk[0].replaceAll('June', 'July')]);
+  await expect
+    .poll(() => page.evaluate(() => !!roulette.roomPhotos.find('June') && !!roulette.roomPhotos.find('July')))
+    .toBe(true);
+  await page.locator('#settings-tabs-tab-general').click();
+  await page.locator('.btn-multi-winner').click();
+  await page.locator('#in_rangeEnd').fill('2');
+  await page.locator('#in_rangeEnd').blur();
+  await page.locator('#btnStart').click();
+  await page.waitForFunction(() => roulette.roundState === 'running');
+  await page.evaluate(async () => {
+    await roulette.simulation.preview(roulette.exportReplay());
+    roulette.setSpeed(8);
+  });
+  await expect.poll(() => trace, { timeout: 45000 }).toEqual(['result']);
+  expect((await provider(page)).originals.length).toBe(before);
+  await page.locator('#btnShuffle').click();
+  await page.locator('.btn-first-winner').click();
+  await page.locator('#settings-tabs-tab-fairness').click();
+  await page.locator('#chkFairness').click();
+  await expect(page.locator('#chkFairness')).toBeChecked();
+  await page.locator('#sltFairnessMode').selectOption('complete');
+  await page.locator('#btnStart').click();
+  await page.waitForFunction(() => roulette.roundState === 'running');
+  const winner = await page.evaluate(async () => {
+    const preview = await roulette.simulation.preview(roulette.exportReplay());
+    return preview.winners[0].name;
+  });
+  expect(trace).toEqual(['result']);
+  expect((await provider(page)).originals.length).toBe(before);
+  await page.evaluate(() => roulette.setSpeed(8));
+  await expect.poll(() => trace, { timeout: 45000 }).toEqual(['result', 'result', 'photo']);
+  await expect
+    .poll(async () => (await provider(page)).originals.slice(before))
+    .toEqual([winner === 'June' ? 'twitch' : 'chzzk']);
+});

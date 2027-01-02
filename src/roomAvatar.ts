@@ -7,7 +7,6 @@ export const AVATAR_PAGE_SIZE = 20;
 export type RoomAvatar = Readonly<{
   participantId: string;
   image: string;
-  originalAvailable?: true;
   winnerRoundId?: string;
 }>;
 

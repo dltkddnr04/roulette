@@ -148,7 +148,13 @@ async function hostBroadcastRequest(request: Request, env: Env, url: URL): Promi
       new Request(new URL(`/internal/broadcast/${provider}/${action}`, url), {
         method: 'POST',
         headers: { authorization, 'X-Room-Session': tab },
-        body: JSON.stringify(action === 'authorize' ? { id, chat, donation } : { id, settings, proof }),
+        body: JSON.stringify(
+          action === 'photo'
+            ? { id, roundId: input.roundId }
+            : action === 'authorize'
+              ? { id, chat, donation }
+              : { id, settings, proof }
+        ),
       })
     );
   } catch {

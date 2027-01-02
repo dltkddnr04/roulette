@@ -330,9 +330,8 @@ test('workerd suspends provider sockets without reauthorizing, and sends only ad
     .filter((m) => m.type === 'roster.update')
     .flatMap((m) => m.members)
     .find((m) => m.source === 'twitch');
-  assert.equal(photos(host).find((img) => img.participantId === twitch.participantId).originalAvailable, true);
-  assert.ok(photos(guest).every((img) => !img.originalAvailable));
-  assert.equal((await post('twitch/photo', twitch.participantId)).status, 200);
+  assert.equal((await post('twitch/photo', twitch.participantId)).status, 404);
+  assert.equal((await mock()).originals.length, 0);
   const paused = await change('sharing');
   const profiles = paused.participants.filter((member) =>
     photos(host).some((img) => img.participantId === member.participantId)
@@ -538,11 +537,8 @@ test('a first CHZZK donation resolves the donor photo without a previous chat me
   assert.equal((await post('chzzk/photo', member.participantId, linkId())).status, 403);
   assert.equal((await post('twitch/photo', member.participantId)).status, 404);
   assert.equal((await post('chzzk/photo', 'https://example.org')).status, 404);
-  const original = await post('chzzk/photo', member.participantId);
-  assert.equal(original.status, 200);
-  assert.equal(original.headers.get('content-type'), 'image/png');
-  assert.match(original.headers.get('cache-control'), /no-store/);
   assert.equal((await post('chzzk/photo', member.participantId)).status, 404);
+  assert.equal((await mock()).originals.length, 0);
   assert.match(photo.image, /^data:image\/png;base64,/);
   assert.doesNotMatch(JSON.stringify(host.messages), /private-c-id|nng-phinf/);
 });

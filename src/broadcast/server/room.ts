@@ -55,8 +55,14 @@ export class RoomStreams {
   private idle: ReturnType<typeof setTimeout> | undefined;
   private retired = false;
   private paused = false;
-  private readonly originals = new Map<string, { source: string; url: string; signal: AbortSignal }>();
-  private downloading = 0;
+  private readonly originals = new Map<string, { source: string; url: string }>();
+  private winner?: { id: string; roundId: string };
+
+  // Only the room's committed result may grant a single read. Match by
+  // immutable participant ID even if a name is reused after the result.
+  authorizeWinner(roundId: string, id: string) {
+    this.winner = { roundId, id };
+  }
   private readonly photos = new Map<string, { source: 'twitch' | 'chzzk'; userId: string }>();
   private photoTimer?: ReturnType<typeof setTimeout>;
   private photoBatch?: AbortController;
@@ -142,15 +148,11 @@ export class RoomStreams {
       const id = data.id;
       if (typeof id !== 'string') return reply(400);
       const photo = this.originals.get(id);
-      if (!photo || photo.source !== source || photo.signal.aborted) return reply(404);
-      if (this.downloading >= 2) return reply(429);
-      this.originals.delete(id);
-      this.downloading++;
-      try {
-        return await originalResponse(photo.url, photo.signal);
-      } finally {
-        this.downloading--;
-      }
+      const signal = this.links.get(source)?.controller.signal;
+      if (!photo || photo.source !== source || !signal || signal.aborted) return reply(404);
+      if (this.winner?.id !== id || this.winner.roundId !== data.roundId) return reply(404);
+      this.winner = undefined;
+      return originalResponse(photo.url, signal);
     }
     if (action === 'remember' || action === 'restore') {
       if (!validLinkId(data.id) || !this.env.BROADCAST_VAULT) return reply(400);
@@ -388,8 +390,7 @@ export class RoomStreams {
         },
         (userId, url) => {
           const id = members.get(userId);
-          if (id && this.photos.has(id) && !signal.aborted)
-            this.originals.set(id, { source, url, signal: connection.signal });
+          if (id && this.photos.has(id) && !signal.aborted) this.originals.set(id, { source, url });
         }
       );
     } finally {
@@ -409,6 +410,7 @@ export class RoomStreams {
   private cancelPhotos() {
     clearTimeout(this.photoTimer);
     this.photoTimer = undefined;
+    this.winner = undefined;
     this.originals.clear();
     this.photos.clear();
     this.photoBatch?.abort();

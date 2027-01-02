@@ -52,9 +52,9 @@ test('Twitch resolves exact requested IDs and fetches images without credentials
   await getProfilePhotos('twitch', ['123', '456', '123', '0', '../bad'], {}, connection(), (...args) =>
     result.push(args)
   );
-  assert.deepEqual(result.map(([id]) => id).sort(), ['123', '456']);
+  assert.deepEqual(result.map(([id]) => id).sort(), ['123']);
   assert.ok(result.every(([, data]) => /^data:image\/(png|jpeg);base64,/.test(data)));
-  assert.equal(requests.length, 3);
+  assert.equal(requests.length, 2);
   assert.ok(requests.some(({ url }) => url.pathname === '/a-profile_image-70x70.png'));
 });
 
@@ -90,8 +90,8 @@ test('rejects unsafe URLs, unknown IDs, oversized and invalid images', async (t)
     'https://static-cdn.jtvnw.net@evil.test/a',
     'https://static-cdn.jtvnw.net:443/a',
     'http://static-cdn.jtvnw.net/a',
-    'https://static-cdn.jtvnw.net/large',
-    'https://static-cdn.jtvnw.net/invalid',
+    'https://static-cdn.jtvnw.net/large-profile_image-300x300.png',
+    'https://static-cdn.jtvnw.net/invalid-profile_image-300x300.png',
   ];
   const requests = mock(t, (url) => {
     if (url.hostname === 'api.twitch.tv')
@@ -101,7 +101,7 @@ test('rejects unsafe URLs, unknown IDs, oversized and invalid images', async (t)
           profile_image_url: u,
         })),
       });
-    return new Response(url.pathname === '/large' ? Buffer.alloc(65537) : Buffer.from('not an image'));
+    return new Response(url.pathname.startsWith('/large-') ? Buffer.alloc(65537) : Buffer.from('not an image'));
   });
   let count = 0;
   await getProfilePhotos(
@@ -135,14 +135,14 @@ test('image failures are isolated and downloads have at most three concurrent re
       return Response.json({
         data: Array.from({ length: 8 }, (_, i) => ({
           id: String(i + 1),
-          profile_image_url: `https://static-cdn.jtvnw.net/${i + 1}`,
+          profile_image_url: `https://static-cdn.jtvnw.net/${i + 1}-profile_image-300x300.png`,
         })),
       });
     active++;
     maximum = Math.max(maximum, active);
     await new Promise((resolve) => setTimeout(resolve, 5));
     active--;
-    if (url.pathname === '/2') throw new Error('network');
+    if (url.pathname.startsWith('/2-')) throw new Error('network');
     return new Response(png);
   });
   const result = [];
@@ -179,15 +179,16 @@ test('CHZZK requests a small image before the multi-megabyte original and sends 
   const result = [];
   await getProfilePhotos('chzzk', ['user1', 'user2', 'user3'], env, connection(), (...args) => result.push(args));
   assert.deepEqual(result, [['user1', `data:image/png;base64,${png.toString('base64')}`]]);
-  assert.equal(requests.length, 2);
-  const { url, init } = requests[1];
+  assert.equal(requests.length, 3);
+  assert.equal(requests[1].url.searchParams.get('type'), 'w160');
+  const { url, init } = requests[2];
   assert.equal(url.href, 'https://nng-phinf.pstatic.net/upload.png?revision=2&type=f120_120');
   assert.equal(init.credentials, 'omit');
   assert.equal(init.redirect, 'error');
   assert.equal(init.headers, undefined);
 });
 
-test('CHZZK fallback and thumbnail must independently pass the original raster limits', async (t) => {
+test('CHZZK never falls back to the original after missing or invalid thumbnails', async (t) => {
   const large = Buffer.from(png);
   large.writeUInt32BE(1025, 16);
   const requests = mock(t, (url) => {
@@ -209,7 +210,8 @@ test('CHZZK fallback and thumbnail must independently pass the original raster l
   });
   const result = [];
   await getProfilePhotos('chzzk', ['small', 'unsafe', 'excess'], env, connection(), (id) => result.push(id));
-  assert.deepEqual(result, ['small']);
+  assert.deepEqual(result, []);
+  assert.ok(requests.slice(1).every(({ url }) => url.searchParams.has('type')));
   assert.equal(requests.length, 7);
 });
 

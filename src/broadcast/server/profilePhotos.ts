@@ -19,7 +19,7 @@ function validId(source: Source, id: unknown): id is string {
 }
 
 /** Restrict the raw authority as well as the parsed URL, including explicit default ports. */
-function imageUrl(source: Source, input: unknown, original = false): string | null {
+function imageUrl(source: Source, input: unknown): string | null {
   if (typeof input !== 'string' || input.length > 4096 || /[\s\p{Cc}\\]/u.test(input)) return null;
   const authority = /^https:\/\/([^/?#]+)(?:[/?#]|$)/i.exec(input)?.[1]?.toLowerCase();
   if (!authority || !hosts[source].has(authority)) return null;
@@ -27,29 +27,29 @@ function imageUrl(source: Source, input: unknown, original = false): string | nu
     const url = new URL(input);
     if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash || url.hostname !== authority)
       return null;
-    // Twitch's documented example uses a size suffix. Only resize that exact filename pattern.
-    if (!original && source === 'twitch') {
-      url.pathname = url.pathname.replace(/-profile_image-300x300\.(png|jpg|jpeg)$/i, '-profile_image-70x70.$1');
-    }
     return url.toString();
   } catch {
     return null;
   }
 }
 
-// CHZZK returns the original upload, which can exceed both room limits.
-// Only transform an already allowlisted Naver image URL. Keep the bounded
-// original as a fallback for CDN objects that do not support this preset.
-async function profileImage(source: Source, url: string, signal: AbortSignal) {
-  const thumbnail = new URL(url);
-  if (source === 'chzzk' && thumbnail.hostname === 'nng-phinf.pstatic.net') {
-    thumbnail.searchParams.set('type', 'f120_120');
-    if (thumbnail.href !== url) {
-      const image = await download(thumbnail.href, signal).catch(() => null);
-      if (image || signal.aborted) return image;
-    }
+// Fail closed: a missing preset must never fall through to the upload URL.
+function thumbnails(source: Source, original: string): string[] {
+  const url = new URL(original);
+  if (source === 'twitch') {
+    const path = url.pathname.replace(/-profile_image-300x300\.(png|jpg|jpeg|webp)$/i, '-profile_image-70x70.$1');
+    if (path === url.pathname) return [];
+    url.pathname = path;
+    return [url.href];
   }
-  return download(url, signal);
+  if (url.hostname !== 'nng-phinf.pstatic.net') return [];
+  // Verified Naver presets. This CDN rejects 256px transforms.
+  return ['w160', 'f120_120']
+    .map((type) => {
+      url.searchParams.set('type', type);
+      return url.href;
+    })
+    .filter((value) => value !== original);
 }
 
 async function download(url: string, signal: AbortSignal): Promise<string | null> {
@@ -137,7 +137,7 @@ export async function getProfilePhotos(
   const ids = [...new Set(userIds.slice(0, 100).filter((id) => validId(source, id)))];
   if (!ids.length) return;
   const operation = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
-  const photos: Array<{ id: string; url: string; original: string }> = [];
+  const photos: Array<{ id: string; url: string }> = [];
   const batchSize = source === 'twitch' ? 100 : 20;
   for (let start = 0; start < ids.length && !operation.aborted; start += batchSize) {
     const batch = ids.slice(start, start + batchSize);
@@ -164,25 +164,32 @@ export async function getProfilePhotos(
         const id = source === 'twitch' ? row.id : row.channelId;
         if (!validId(source, id) || !remaining.delete(id)) continue;
         const url = imageUrl(source, source === 'twitch' ? row.profile_image_url : row.channelImageUrl);
-        const original = imageUrl(source, source === 'twitch' ? row.profile_image_url : row.channelImageUrl, true);
-        if (url && original) photos.push({ id, url, original });
+        if (url) photos.push({ id, url });
       }
     } catch {
       // Other batches may still succeed.
     }
   }
-  let next = 0;
+  // Reuse a single download for accounts sharing a default thumbnail.
+  const jobs = new Map<string, string[]>();
+  for (const { id, url } of photos) {
+    const ids = jobs.get(url) ?? [];
+    ids.push(id);
+    jobs.set(url, ids);
+  }
+  const queue = jobs.entries();
   async function worker() {
-    while (!operation.aborted && next < photos.length) {
-      const photo = photos[next++];
-      try {
-        const dataUrl = await profileImage(source, photo.url, operation);
-        if (dataUrl && !operation.aborted) {
-          remember?.(photo.id, photo.original);
-          emit(photo.id, dataUrl);
+    for (const [original, group] of queue) {
+      for (const url of thumbnails(source, original)) {
+        if (operation.aborted) return;
+        const image = await download(url, operation).catch(() => null);
+        if (!image) continue;
+        for (const id of group) {
+          if (operation.aborted) return;
+          remember?.(id, original);
+          emit(id, image);
         }
-      } catch {
-        // A failed image must not affect the other participants.
+        break;
       }
     }
   }

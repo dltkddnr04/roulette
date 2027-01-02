@@ -82,6 +82,14 @@ export class RoomDurableObject {
           if (!digest || !equalSecrets(digest, state.hostTokenHash) || tab !== request.headers.get('x-room-session'))
             return reply(403);
         } else if (!this.streams || this.streams.tab !== tab) return reply(403);
+        if (
+          action === 'photo' &&
+          (state.scheduledRound?.status !== 'finished' ||
+            state.scheduledRound.roundId !== data.roundId ||
+            state.lastResult?.roundId !== data.roundId ||
+            state.lastResult?.winners.length !== 1)
+        )
+          return reply(404);
         return await this.streamsFor(tab, state).request(source, action, url.origin, data);
       }
       if (url.pathname !== '/ws') return jsonError('not_found', 'Room route not found', 404);
@@ -555,7 +563,7 @@ export class RoomDurableObject {
   private storeAvatar(member: StoredMember, image: string): void {
     const { participantId, order } = member;
     this.storage.storeAvatar(order, participantId, image, !!member.source);
-    this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image, originalAvailable: true }] });
+    this.peers.broadcast({ type: 'room.avatars', images: [{ participantId, image }] });
   }
 
   private syncAvatars(socket: RoomWebSocket, attachment: SocketAttachment): void {
@@ -802,7 +810,11 @@ export class RoomDurableObject {
     const result = state.lastResult;
     if (!result || result.winners.length !== 1) return;
     const member = state.participants.find((person) => person.displayName === result.winners[0]);
-    if (!member || member.source) return;
+    if (!member) return;
+    if (member.source) {
+      this.streams?.authorizeWinner(result.roundId, member.participantId);
+      return;
+    }
     const { participantId } = member;
     const image = this.storage.winnerAvatar(participantId);
     if (image)
