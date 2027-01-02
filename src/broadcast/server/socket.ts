@@ -1,28 +1,6 @@
-/** A Cloudflare socket returned by a successful fetch upgrade. */
-export type WorkerSocket = WebSocket & { accept(): void };
+import { closeSocket, type WorkerSocket } from '../providers/socket';
 
-export function listenSocket(
-  socket: WorkerSocket,
-  message: (event: MessageEvent) => void,
-  disconnected: () => void
-): () => void {
-  socket.addEventListener('message', message);
-  socket.addEventListener('error', disconnected);
-  socket.addEventListener('close', disconnected);
-  return () => {
-    socket.removeEventListener('message', message);
-    socket.removeEventListener('error', disconnected);
-    socket.removeEventListener('close', disconnected);
-  };
-}
-
-export function closeSocket(socket: WorkerSocket): void {
-  try {
-    socket.close(1000);
-  } catch {
-    // Closing an unaccepted or already closed socket can throw.
-  }
-}
+export * from '../providers/socket';
 
 /** The caller must validate the destination before calling this function. */
 export async function upgradeSocket(url: string, signal: AbortSignal): Promise<WorkerSocket> {
