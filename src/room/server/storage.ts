@@ -16,7 +16,7 @@ export interface RoomDatabase {
 }
 
 export type AvatarChange =
-  | { type: 'store'; order: number; participantId: string; image: string }
+  | { type: 'store'; order: number; participantId: string; image: string; winnerAvatar?: string }
   | { type: 'remove'; order: number }
   | { type: 'reset'; broadcastOnly: boolean };
 
@@ -68,6 +68,9 @@ export class RoomStorage {
     sql.exec(`CREATE TABLE IF NOT EXISTS room_avatars (
       seq INTEGER PRIMARY KEY, participantId TEXT NOT NULL, image TEXT NOT NULL, broadcast INTEGER NOT NULL
     )`);
+    sql.exec(`CREATE TABLE IF NOT EXISTS room_winner_avatars (
+      seq INTEGER PRIMARY KEY, participantId TEXT NOT NULL UNIQUE, image TEXT NOT NULL, broadcast INTEGER NOT NULL
+    )`);
   }
 
   isCurrentRevision(state: PersistedRoomState): boolean {
@@ -99,11 +102,11 @@ export class RoomStorage {
         this.writeRow(state);
         switch (change.type) {
           case 'store':
-            return this.storeAvatar(change.order, change.participantId, change.image, false);
+            return this.writeAvatar(change.order, change.participantId, change.image, false, change.winnerAvatar);
           case 'remove':
             return this.deleteAvatar(change.order);
           case 'reset':
-            return this.clearAvatars(change.broadcastOnly);
+            return this.clearAvatarRows(change.broadcastOnly);
         }
       });
     } else {
@@ -123,13 +126,23 @@ export class RoomStorage {
 
   delete(): void {
     this.database.transactionSync(() => {
-      this.clearAvatars();
+      this.clearAvatarRows();
       this.sql.exec('DELETE FROM room_state WHERE id = ?', 1);
     });
     this.committed = undefined;
   }
 
-  storeAvatar(seq: number, participantId: string, image: string, broadcast: boolean): void {
+  storeAvatar(seq: number, participantId: string, image: string, broadcast: boolean, winnerAvatar?: string): void {
+    this.database.transactionSync(() => this.writeAvatar(seq, participantId, image, broadcast, winnerAvatar));
+  }
+
+  private writeAvatar(
+    seq: number,
+    participantId: string,
+    image: string,
+    broadcast: boolean,
+    winnerAvatar?: string
+  ): void {
     this.sql.exec(
       'INSERT OR REPLACE INTO room_avatars (seq, participantId, image, broadcast) VALUES (?, ?, ?, ?)',
       seq,
@@ -137,6 +150,25 @@ export class RoomStorage {
       image,
       broadcast ? 1 : 0
     );
+    if (winnerAvatar === undefined) {
+      this.sql.exec('DELETE FROM room_winner_avatars WHERE seq = ?', seq);
+    } else {
+      this.sql.exec(
+        'INSERT OR REPLACE INTO room_winner_avatars (seq, participantId, image, broadcast) VALUES (?, ?, ?, ?)',
+        seq,
+        participantId,
+        winnerAvatar,
+        broadcast ? 1 : 0
+      );
+    }
+  }
+
+  /** Read only the selected winner's image. Ordinary room and avatar reads omit it. */
+  winnerAvatar(participantId: string): string | undefined {
+    const row = rowsFromSqlResult(
+      this.sql.exec('SELECT image FROM room_winner_avatars WHERE participantId = ?', participantId)
+    )[0];
+    return isRecord(row) && typeof row.image === 'string' ? row.image : undefined;
   }
 
   readAvatars(after: number, limit: number): StoredAvatarRow[] {
@@ -162,9 +194,17 @@ export class RoomStorage {
 
   private deleteAvatar(seq: number): void {
     this.sql.exec('DELETE FROM room_avatars WHERE seq = ?', seq);
+    this.sql.exec('DELETE FROM room_winner_avatars WHERE seq = ?', seq);
   }
 
   clearAvatars(broadcastOnly = false): void {
+    this.database.transactionSync(() => this.clearAvatarRows(broadcastOnly));
+  }
+
+  private clearAvatarRows(broadcastOnly = false): void {
     this.sql.exec(broadcastOnly ? 'DELETE FROM room_avatars WHERE broadcast = 1' : 'DELETE FROM room_avatars');
+    this.sql.exec(
+      broadcastOnly ? 'DELETE FROM room_winner_avatars WHERE broadcast = 1' : 'DELETE FROM room_winner_avatars'
+    );
   }
 }
