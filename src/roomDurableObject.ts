@@ -35,6 +35,9 @@ import {
 const HOST_DISCONNECT_GRACE_MS = 2500;
 const BROADCAST_WATCHDOG_MS = 75_000;
 const BROADCAST_STOP_MS = 5 * 60_000;
+// A background Safari tab can go silent for longer than five minutes while
+// its room WebSocket remains open. Give explicit hidden reports a longer lease.
+const HIDDEN_LEASE_MS = 60 * 60_000;
 const MAX_INTERNAL_CREATE_BODY_BYTES = 16 * 1024;
 interface DurableObjectStateLike extends RoomConnections {
   storage: AlarmStorage & RoomDatabase;
@@ -328,11 +331,12 @@ export class RoomDurableObject {
     // Reconcile only the owner's link handles on the existing clock ping.
     const includeLinks = owner.authenticated && owner.role === 'host' && owner.broadcastSession;
     if (includeLinks && owner.privateStreams) {
-      const recovering = owner.broadcastWatchdog !== undefined || owner.lastBroadcastPingAt === undefined;
+      const hidden = owner.broadcastWatchdog === 'hidden';
+      const recovering = (!hidden && owner.broadcastWatchdog !== undefined) || owner.lastBroadcastPingAt === undefined;
       this.peers.setAttachment(socket, {
         ...owner,
         lastBroadcastPingAt: Date.now(),
-        broadcastWatchdog: undefined,
+        broadcastWatchdog: hidden ? 'hidden' : undefined,
       });
       if (recovering) {
         const state = this.storage.read();
@@ -369,7 +373,12 @@ export class RoomDurableObject {
       )
         continue;
       const at =
-        a.lastBroadcastPingAt + (a.broadcastWatchdog === 'running' ? BROADCAST_STOP_MS : BROADCAST_WATCHDOG_MS);
+        a.lastBroadcastPingAt +
+        (a.broadcastWatchdog === 'hidden'
+          ? HIDDEN_LEASE_MS
+          : a.broadcastWatchdog === 'running'
+            ? BROADCAST_STOP_MS
+            : BROADCAST_WATCHDOG_MS);
       deadline = deadline === undefined ? at : Math.min(deadline, at);
     }
     return deadline;
@@ -393,7 +402,7 @@ export class RoomDurableObject {
         continue;
       }
       const elapsed = now - lastPing;
-      if (elapsed < BROADCAST_WATCHDOG_MS) continue;
+      if (elapsed < BROADCAST_WATCHDOG_MS || (a.broadcastWatchdog === 'hidden' && elapsed < HIDDEN_LEASE_MS)) continue;
       const running = elapsed < BROADCAST_STOP_MS;
       if (running && a.broadcastWatchdog === 'running') continue;
       if (!this.peers.setAttachment(socket, { ...a, broadcastWatchdog: running ? 'running' : 'stopped' })) continue;
@@ -699,17 +708,27 @@ export class RoomDurableObject {
           if (a.authenticated && a.role === 'host' && a.broadcastSession === tab) this.peers.send(socket, notice);
         }
       },
-      () => {
+      (hidden) => {
         if (this.streams?.tab !== tab) return;
         const privateStreams = this.streams.snapshot();
         for (const socket of this.peers.liveSockets()) {
           const a = this.peers.getAttachment(socket);
-          if (a.authenticated && a.role === 'host' && a.broadcastSession === tab && a.privateStreams !== privateStreams)
+          if (
+            a.authenticated &&
+            a.role === 'host' &&
+            a.broadcastSession === tab &&
+            (a.privateStreams !== privateStreams || hidden !== undefined)
+          )
             this.peers.setAttachment(socket, {
               ...a,
               privateStreams,
-              lastBroadcastPingAt: privateStreams ? (a.lastBroadcastPingAt ?? Date.now()) : undefined,
-              broadcastWatchdog: privateStreams ? a.broadcastWatchdog : undefined,
+              lastBroadcastPingAt: privateStreams
+                ? hidden === undefined
+                  ? (a.lastBroadcastPingAt ?? Date.now())
+                  : Date.now()
+                : undefined,
+              broadcastWatchdog:
+                !privateStreams || hidden === false ? undefined : hidden ? 'hidden' : a.broadcastWatchdog,
             });
         }
         const current = this.storage.read();

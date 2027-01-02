@@ -9,6 +9,8 @@ type Session = {
   login(signal: AbortSignal): Promise<Credentials>;
   refresh(value: string, signal: AbortSignal): Promise<Credentials>;
   browserRefresh?: boolean;
+  /** A still-live server leg may outlast a frozen browser's retry budget. */
+  receivingElsewhere?(): boolean;
   open(options: BroadcastConnection, refreshAfter?: number): void | Promise<void>;
   change(status: StreamStatus): void;
   receive(event: BroadcastEvent): void;
@@ -64,10 +66,11 @@ export function startSession(session: Session): SessionControl | undefined {
   }
   function retryLater(operation: () => Promise<void>) {
     if (stopped || paused) return;
-    if (retries >= 6) return finish('network');
+    if (retries >= 6 && !session.receivingElsewhere?.()) return finish('network');
     endAttempt();
     change('retrying');
-    retry = setTimeout(operation, Math.min(30000, 1000 * 2 ** retries++));
+    retry = setTimeout(operation, Math.min(30000, 1000 * 2 ** retries));
+    retries = Math.min(6, retries + 1);
   }
   function fail(reason: BroadcastError) {
     if (stopped || paused || attempt?.signal.aborted) return;

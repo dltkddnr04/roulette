@@ -148,3 +148,23 @@ test('normal pings avoid durable alarm writes and recovery reschedules the watch
   await f.room.alarm();
   assert.deepEqual(f.calls, [true, true]);
 });
+
+test('an explicitly hidden tab survives Safari suspension and still has a finite cleanup deadline', async (t) => {
+  const f = fixture(t);
+  await f.init();
+  f.room.streams.checkpoint(true);
+  const start = f.now;
+  assert.equal(f.alarms.at(-1), start + 3600000);
+  f.advance(1000);
+  await f.message({ type: 'ping', id: 'ping-3', clientSentAt: f.now });
+  f.advance(345000);
+  f.wake();
+  await f.room.alarm();
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.host.attachment.broadcastWatchdog, 'hidden');
+  assert.equal(f.alarms.at(-1), start + 3601000);
+  f.advance(3600000 - 345000);
+  await f.room.alarm();
+  assert.deepEqual(f.calls, [false]);
+  assert.equal(f.host.attachment.broadcastWatchdog, 'stopped');
+});

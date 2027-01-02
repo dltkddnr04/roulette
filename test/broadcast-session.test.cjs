@@ -4,7 +4,7 @@ const { loadTypeScriptModule } = require('./load-typescript.cjs');
 const { startSession } = loadTypeScriptModule('src/broadcast/server/session.ts');
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
-async function fixture(t, refresh) {
+async function fixture(t, refresh, receivingElsewhere) {
   const timers = new Map();
   const attempts = [];
   const states = [];
@@ -20,6 +20,7 @@ async function fixture(t, refresh) {
   const stop = () => controller.abort();
   startSession({
     signal: controller.signal,
+    receivingElsewhere,
     chat: true,
     donation: false,
     login: async () => ({ accessToken: 'initial', clientId: 'client', refreshToken: 'renewal', expiresIn: 90 }),
@@ -129,5 +130,20 @@ test('stopping during a refresh cannot reopen a connector or retain timers', asy
   resolve({});
   await settle();
   assert.equal(f.attempts.length, 1);
+  assert.equal(f.timers.size, 0);
+});
+
+test('a healthy server leg survives a frozen browser retry budget, but stops extending it when released', async (t) => {
+  let live = true;
+  const f = await fixture(t, undefined, () => live);
+  f.attempts[0].onReady();
+  for (const ms of [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]) {
+    f.attempts.at(-1).onError('network');
+    assert.equal(f.states.at(-1), 'retrying');
+    await f.advance(ms);
+  }
+  live = false;
+  f.attempts.at(-1).onError('network');
+  assert.equal(f.states.at(-1), 'network');
   assert.equal(f.timers.size, 0);
 });

@@ -15,7 +15,7 @@ export type SocketAttachment = Readonly<{
   broadcastSession?: string;
   privateStreams?: string;
   lastBroadcastPingAt?: number;
-  broadcastWatchdog?: 'running' | 'stopped';
+  broadcastWatchdog?: 'running' | 'stopped' | 'hidden';
   authenticated: boolean;
   // Undefined until this socket subscribes. -1 marks a completed initial sync.
   avatarCursor?: number;
@@ -57,7 +57,9 @@ function attachmentRole(value: unknown): SocketAttachment {
       isSafeInteger(value.lastBroadcastPingAt) &&
       value.lastBroadcastPingAt > 0 && { lastBroadcastPingAt: value.lastBroadcastPingAt }),
     ...(privateHost &&
-      (value.broadcastWatchdog === 'running' || value.broadcastWatchdog === 'stopped') && {
+      (value.broadcastWatchdog === 'running' ||
+        value.broadcastWatchdog === 'stopped' ||
+        value.broadcastWatchdog === 'hidden') && {
         broadcastWatchdog: value.broadcastWatchdog,
       }),
     ...(role === 'host' && validLinkId(value.broadcastSession) && { broadcastSession: value.broadcastSession }),

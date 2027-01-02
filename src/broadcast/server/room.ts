@@ -32,6 +32,7 @@ type Link = {
   renewal?: Promise<Credentials>;
   validatedAt?: number;
   sleepingEpoch?: string;
+  lastLiveEpoch?: string;
   fetchingPhotoGrant?: boolean;
   id: string;
   controller: AbortController;
@@ -105,7 +106,7 @@ export class RoomStreams {
     private readonly env: BroadcastBindings,
     private readonly room: EntryTarget,
     private readonly notify: (notice: StreamNotice) => void,
-    private readonly checkpoint: () => void = () => {},
+    private readonly checkpoint: (hidden?: boolean) => void = () => {},
     private readonly temporary?: TransientGrants,
     private readonly synchronize: () => void = () => {}
   ) {
@@ -152,8 +153,14 @@ export class RoomStreams {
     const entries = [];
     const commands: string[] = [];
     for (const [source, link] of this.links) {
-      const epoch = link.sleepingEpoch ?? link.attempt?.epoch;
-      if (!epoch || link.status !== 'live') continue;
+      // A pending replacement must never be restored as authenticated.
+      const epoch =
+        link.status === 'live'
+          ? (link.sleepingEpoch ?? link.attempt?.epoch)
+          : link.hybrid?.serverOwns
+            ? link.lastLiveEpoch
+            : undefined;
+      if (!epoch) continue;
       const proof = link.savedKey ?? (link.transient ? `~${link.transient}` : '');
       const { commands: text, ...settings } = link.settings;
       if (!commands.includes(text)) commands.push(text);
@@ -447,7 +454,7 @@ export class RoomStreams {
         if (packet.op === 'visibility') {
           if (packet.hidden) this.needsSnapshot = true;
           hybrid.visibility(packet.serial, packet.hidden);
-          this.checkpoint();
+          this.checkpoint(hybrid.background);
         } else void hybrid.healthy(packet.serial).catch(() => {});
         return;
       }
@@ -505,9 +512,11 @@ export class RoomStreams {
   }
   private attachSession(source: Platform, link: Link, login: (signal: AbortSignal) => Promise<Credentials>) {
     const { id, settings } = link;
+    link.lastLiveEpoch ??= link.sleepingEpoch;
     link.sleepingEpoch = undefined;
     link.session = startSession({
       browserRefresh: true,
+      receivingElsewhere: () => link.hybrid?.serverOwns === true,
       signal: link.controller.signal,
       chat: settings.chat,
       donation: settings.donation,
@@ -537,6 +546,7 @@ export class RoomStreams {
       change: (status) => {
         if (this.links.get(source) !== link) return;
         link.status = status;
+        if (status === 'live') link.lastLiveEpoch = link.attempt?.epoch;
         this.checkpoint();
         if (status === 'live') this.schedulePhotos();
         if (!active(status)) this.stop(source, id);
