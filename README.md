@@ -67,7 +67,7 @@ Cloudflare Durable Object가 방의 권한, 명단, 시작 시각과 결과를 �
 
 ## 로드맵
 
-- **개발 중** · [SOOP(숲) 채팅·후원 연동](docs/soop-direct.md)은 실험 단계이며 현재 배포 빌드에는 포함되지 않습니다.
+- **개발 중** · [SOOP(숲) 서버 직접 연결](docs/soop-direct.md)은 앱 권한 승인과 실제 방송 검증을 기다리고 있습니다.
 
 ## 개발
 

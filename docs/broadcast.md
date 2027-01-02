@@ -161,3 +161,7 @@ pnpm exec wrangler secret put CHZZK_CLIENT_SECRET
 실제 계정은 테스트 방에서 QR 참가자 한 명과 채팅 참여 한 명부터 확인합니다. 지원하는 플랫폼은 테스트 알림을 사용하세요. 익명 또는 계정 정보가 없는 테스트 알림은 지급 대상에서 빠집니다.
 
 새 플랫폼은 [플랫폼 목록](../src/broadcast/platforms.ts)에 이름·단위·기본값을 추가합니다. [서버 인터페이스](../src/broadcast/server/types.ts)의 `BroadcastConnection`을 받는 어댑터를 구현하고 [방별 연결 관리 모듈](../src/broadcast/server/room.ts)에 등록합니다. OAuth 방식이면 [인증 레지스트리](../src/broadcast/server/routes.ts)에 제공자를 추가합니다. 어댑터는 검증한 이벤트만 넘기고 [접수 대기열](../src/broadcast/server/entries.ts)과 [명단 정책](../src/broadcast/server/enrollment.ts)을 공유합니다. 브라우저 빌드는 서버 전용 모듈이 포함되면 실패합니다.
+
+## 숲(SOOP) 실험 기능
+
+앱 권한 승인과 실제 방송 검증이 남아 있습니다. [서버 설정 및 검증 범위](soop-direct.md)를 먼저 확인하세요. 숲 탭에서 계정을 연결하면 공통 채팅 명령과 후원 설정을 사용합니다. 별풍선은 기본 1개당 100원으로 계산합니다. 영상 별풍선은 **영상 후원 포함**, 애드벌룬은 **애드벌룬 포함**을 켜야 반영됩니다. 두 옵션은 기본적으로 꺼져 있습니다. 동일 후원의 재전송과 별개의 연속 후원을 완전히 구별할 수 없어 실제 후원 추첨에는 아직 권장하지 않습니다.
