@@ -6,17 +6,26 @@ const denied = () => Response.json({ error: 'private-provider-error' }, { status
 
 export class MockProvider {
   sockets = new Map();
+  serials = new Map();
   exchanges = 0;
   renewals = 0;
   pongs = 0;
   subscriptions = new Set();
 
   socket(source, handshake) {
+    const leg = (this.serials.get(source) ?? 0) + 1;
+    this.serials.set(source, leg);
     const [client, provider] = Object.values(new WebSocketPair());
     provider.accept();
-    this.sockets.set(source, provider);
+    let sockets = this.sockets.get(source);
+    if (!sockets) {
+      sockets = new Map();
+      this.sockets.set(source, sockets);
+    }
+    sockets.set(leg, provider);
     provider.addEventListener('close', () => {
-      if (this.sockets.get(source) === provider) this.sockets.delete(source);
+      sockets.delete(leg);
+      if (!sockets.size) this.sockets.delete(source);
       try {
         provider.close(1000);
       } catch {}
@@ -26,8 +35,19 @@ export class MockProvider {
       if (data === '#ping') provider.send('#pong');
       if (data === '#pong') this.pongs++;
     });
-    for (const frame of handshake) provider.send(frame);
+    for (const frame of typeof handshake === 'function' ? handshake(leg) : handshake) provider.send(frame);
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  session(source, leg) {
+    const base = source === 'twitch' ? 'private-twitch-session' : 'private+session';
+    return leg === 1 ? base : `${base}-${leg}`;
+  }
+
+  sessionSocket(source, session) {
+    for (const [leg, socket] of this.sockets.get(source) ?? []) {
+      if (this.session(source, leg) === session) return socket;
+    }
   }
 
   async tokens(source, req) {
@@ -76,19 +96,25 @@ export class MockProvider {
       return this.fetch(new Request(upstream, { headers: { upgrade: 'websocket' } }));
     }
     if (url.pathname.startsWith('/api/__fixture__/')) {
-      const { source, frames, disconnect } = await req.json();
+      const { source, frames, disconnect, leg } = await req.json();
       if (!source)
         return Response.json({
           active: [...this.sockets.keys()].sort(),
+          legs: Object.fromEntries(
+            [...this.sockets].map(([key, sockets]) => [key, [...sockets.keys()].sort((a, b) => a - b)])
+          ),
           exchanges: this.exchanges,
           renewals: this.renewals,
           pongs: this.pongs,
           subscriptions: [...this.subscriptions].sort(),
         });
-      const socket = this.sockets.get(source);
-      if (!socket) return new Response(null, { status: 409 });
-      if (disconnect) socket.close(1000, 'fixture disconnect');
-      else for (const frame of frames) socket.send(frame);
+      const sockets = this.sockets.get(source);
+      const selected = leg === undefined ? [...(sockets?.values() ?? [])] : [sockets?.get(leg)].filter(Boolean);
+      if (!selected.length) return new Response(null, { status: 409 });
+      for (const socket of selected) {
+        if (disconnect) socket.close(1000, 'fixture disconnect');
+        else for (const frame of frames) socket.send(frame);
+      }
       return done();
     }
     if (url.href === 'https://toon.at/widget/alertbox/fixture-key' && req.method === 'GET')
@@ -148,10 +174,10 @@ export class MockProvider {
       );
     }
     if (url.href === 'https://eventsub.wss.twitch.tv/ws' && upgrade) {
-      return this.socket('twitch', [
+      return this.socket('twitch', (leg) => [
         JSON.stringify({
           metadata: { message_type: 'session_welcome' },
-          payload: { session: { id: 'private-twitch-session', keepalive_timeout_seconds: 120 } },
+          payload: { session: { id: this.session('twitch', leg), keepalive_timeout_seconds: 120 } },
         }),
       ]);
     }
@@ -161,7 +187,7 @@ export class MockProvider {
     ) {
       const body = await req.json();
       if (
-        body.transport.session_id !== 'private-twitch-session' ||
+        !this.sessionSocket('twitch', body.transport.session_id) ||
         body.condition.broadcaster_user_id !== '230' ||
         req.headers.get('Client-Id') !== 'twitchExample'
       )
@@ -173,11 +199,12 @@ export class MockProvider {
       if (url.pathname === '/open/v1/sessions/auth')
         return Response.json({ code: 200, content: { url: 'https://ssio08.nchat.naver.com?auth=private-auth' } });
       const event = /^\/open\/v1\/sessions\/events\/subscribe\/(chat|donation)$/.exec(url.pathname)?.[1];
-      if (event && url.searchParams.get('sessionKey') === 'private+session') {
+      const socket = this.sessionSocket('chzzk', url.searchParams.get('sessionKey'));
+      if (event && socket) {
         this.subscriptions.add(event);
-        this.sockets
-          .get('chzzk')
-          .send(packet('SYSTEM', { type: 'subscribed', data: { eventType: event.toUpperCase(), channelId: 'owner' } }));
+        socket.send(
+          packet('SYSTEM', { type: 'subscribed', data: { eventType: event.toUpperCase(), channelId: 'owner' } })
+        );
         return done();
       }
     }
@@ -187,10 +214,10 @@ export class MockProvider {
       url.searchParams.get('auth') === 'private-auth' &&
       url.searchParams.get('EIO') === '3'
     ) {
-      return this.socket('chzzk', [
+      return this.socket('chzzk', (leg) => [
         `0${JSON.stringify({ sid: 's-2', pingInterval: 30000, pingTimeout: 25000 })}`,
         '40',
-        packet('SYSTEM', { type: 'connected', data: { sessionKey: 'private+session' } }),
+        packet('SYSTEM', { type: 'connected', data: { sessionKey: this.session('chzzk', leg) } }),
       ]);
     }
     return denied();
