@@ -130,9 +130,9 @@ pnpm exec wrangler secret put CHZZK_CLIENT_SECRET
 
 1. 진행자 탭은 방 자격 증명과 탭별 난수로 같은 출처의 `POST /api/rooms/{room}/broadcast/{provider}/authorize`를 호출합니다. 방 서버가 현재 진행자인지 확인한 뒤 동의 페이지 주소를 발급합니다. Twitch의 PKCE 검증값은 서버에만 둡니다.
 2. 로그인 리디렉션에는 일시적으로 인가 코드가 들어갑니다. Worker가 두 플랫폼 모두에서 콜백 전용 `HttpOnly`·`SameSite=Lax` 쿠키와 로그인 요청의 `state` 값을 확인합니다. HTTPS에서는 `Secure`를 적용합니다. 팝업은 주소에서 쿼리를 지우고 해당 로그인에만 유효한 일회용 티켓을 돌려줍니다. 로그인 대기는 최대 5분, 티켓은 최대 30초간 유효합니다.
-3. 진행자는 공유방 소켓으로 티켓과 접수 규칙을 보냅니다. 방 서버는 방·탭·플랫폼·연결 ID와 선택한 권한이 일치할 때만 인가 코드를 교환합니다. 토큰과 후원 원문은 게임 브라우저로 반환하지 않습니다.
-4. 방 서버가 [Twitch EventSub](https://dev.twitch.tv/docs/eventsub/handling-websocket-events/)와 치지직 실시간 소켓을 열고 직접 구독합니다. 투네이션은 진행자가 입력한 알림창 주소를 공유방 소켓으로 한 번 보내며, 서버가 `toon.at` 위젯과 `ws.toon.at` 소켓에만 접속합니다. [공개된 호환 구현](https://github.com/bbobbogi/stream4j/blob/main/src/main/java/io/github/bbobbogi/stream4j/toonation/ToonationChat.java)을 참고한 비공식 연동이므로 위젯 형식이 바뀌면 수정이 필요할 수 있습니다.
-5. 이벤트 처리와 구슬 계산도 서버에서 수행합니다. 진행자와 참가자 모두 임의의 후원·채팅 이벤트를 제출할 수 없습니다. 명단과 경기 정보는 참가자도 받습니다. 연동 상태와 경고는 진행자만 받습니다. 알림이 켜진 경우에만 해당 방송을 연결한 진행자 탭에 개별 후원 수량과 실제 구슬 지급 수를 일시적으로 보냅니다.
+3. 진행자는 공유방 소켓으로 티켓과 접수 규칙을 보냅니다. 방 서버는 방·탭·플랫폼·연결 ID와 선택한 권한이 일치할 때만 인가 코드를 교환합니다. OAuth 액세스·갱신 토큰은 서버에만 둡니다.
+4. 진행자 브라우저의 전용 워커가 [Twitch EventSub](https://dev.twitch.tv/docs/eventsub/handling-websocket-events/)와 치지직 Socket.IO에 직접 연결하고 서버가 해당 세션의 이벤트 구독을 요청합니다. 투네이션은 서버가 통합 알림창을 읽고 진행자에게만 연결 주소를 보냅니다. 워커가 해당 주소로 직접 연결합니다. [투네이션 호환 방식](https://github.com/bbobbogi/stream4j/blob/main/src/main/java/io/github/bbobbogi/stream4j/toonation/ToonationChat.java)은 비공식이며 변경될 수 있습니다.
+5. 워커가 참여 명령과 허용된 후원을 선별해 진행자 소켓으로 보고합니다. 방 서버가 권한, 연결 세대, 참여 설정, 중복과 한도를 확인하고 구슬 수를 계산합니다. 참가자는 이벤트를 제출할 수 없습니다. 진행자가 변조한 보고를 플랫폼 원본과 독립적으로 대조할 수 없으므로 정산 증빙으로 사용하지 마세요. [구조와 비용 비교](browser-broadcast.md)를 참고하세요.
 
 **보관과 종료**
 
@@ -142,18 +142,18 @@ pnpm exec wrangler secret put CHZZK_CLIENT_SECRET
 
 운영 환경은 플랫폼마다 임의값을 담은 `__Host-` 쿠키를 `HttpOnly`·`Secure`·`SameSite=Strict`로 발급합니다. 복원 요청에는 이 쿠키와 현재 진행자 권한, 해당 탭의 세션이 모두 필요합니다. 복원용 쿠키는 비밀번호처럼 보호하세요. 같은 브라우저를 사용하는 다른 사람도 방송을 켜면 연결할 수 있습니다. 서버가 30일 만료 시각을 확인하고 예약된 정리 작업으로 보관 데이터를 지웁니다. 쿠키만 지우면 만료 시점까지 서버에 암호문이 남을 수 있습니다.
 
-방 종료·만료 또는 진행자 변경 시 서버는 실시간 연결을 닫습니다. 네트워크 단절이 감지되면 기존 연결에 한해 10초간 같은 탭의 재접속을 기다립니다. 종료 신호 없이 진행자 응답이 5분 동안 사라져도 정리합니다. [Durable Object 재시작](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)이나 배포로 연결이 끊기면 방송 모드를 다시 켜세요. 플랫폼의 앱 승인까지 해제하려면 해당 계정의 연동 관리 화면에서 철회하세요.
+진행자 탭이 종료되면 수신이 멈춥니다. 방 연결이 끊기면 기존 연결에 한해 같은 탭의 복귀를 10초간 기다립니다. 절전 후 복구에 필요한 설정, 연결 세대와 저장소 접근 증명은 서버 측 진행자 소켓의 비공개 첨부 정보에만 유지합니다. 치지직과 투네이션의 소켓 주소에는 접속 정보가 포함될 수 있으므로 개발자 도구나 브라우저 네트워크 기록을 공유하지 마세요. 플랫폼의 앱 승인까지 해제하려면 해당 계정의 연동 관리 화면에서 철회하세요.
 
 **운영 주의사항**
 
 로그인 쿠키, 인가 코드, 알림창 URL, 공유방 제어 메시지는 비공개 정보로 취급합니다. [Workers 로그 설정](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)에서 자동 요청 기록과 추적을 끄고 쿼리 문자열을 가립니다. 별도의 실시간 로그·프록시·분석 도구에서도 요청 주소, 헤더와 본문을 수집하지 않도록 확인하세요. 외부에 노출된 키는 재발급하고 플랫폼 승인을 철회하세요.
 
-방송 연결이 유지되는 동안에는 [Durable Object가 절전 상태에 들어가지 못할 수 있습니다](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/). 진행자별 연결 시도는 현재 방 세션에서 1분에 12회로 제한합니다. 같은 이벤트 ID의 재전송을 구분하기 위해 최근 후원 식별값을 최대 2,000개 보관합니다. 플랫폼이 고유 ID를 제공하지 않으면 재전송을 완벽히 구분할 수 없습니다. 단절 기간의 후원은 소급 보장되지 않으므로 지급·정산은 플랫폼 기록으로 확인하세요.
+방송 수신용 서버 소켓과 상시 타이머를 제거했습니다. 요청 처리와 임시 작업이 끝나면 [Durable Object가 절전 상태에 들어갈 수 있습니다](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/). 진행자별 연결 시도는 현재 방 세션에서 1분에 12회로 제한합니다. 같은 이벤트 ID의 재전송을 구분하기 위해 최근 후원 식별값을 최대 2,000개 보관합니다. 플랫폼이 고유 ID를 제공하지 않으면 재전송을 완벽히 구분할 수 없습니다. 단절 기간의 후원은 소급 보장되지 않으므로 지급·정산은 플랫폼 기록으로 확인하세요.
 
 ## 검증과 플랫폼 확장
 
 `pnpm run check`는 인증, 명령어, 금액 계산, 중복, 재접속과 경기 경계를 검사합니다. `pnpm run test:worker`는 로컬 workerd에 별도의 모의 플랫폼을 연결해 OAuth 갱신·철회, WebSocket 업그레이드와 진행자 교체를 확인합니다. `pnpm run test:browser`는 Chromium과 모바일 WebKit에서 공유방 소켓, 로그인 취소, 동시 로그인, 브라우저 저장소와 경기별 명단을 검사합니다. 각 플랫폼 소켓을 따로 끊은 뒤 해당 배지만 재연결 상태로 바뀌는지, 추가 로그인 없이 참여를 재개하는지, 같은 투네이션 후원 식별자가 두 번 반영되지 않는지도 확인합니다. 외부 플랫폼은 테스트 대역을 사용하므로 실제 앱 키나 결제가 필요 없습니다.
 
-실제 계정은 테스트 방에서 QR 참가자 한 명과 채팅 참여 한 명부터 확인합니다. 지원하는 플랫폼은 테스트 알림을 사용하세요. 익명 또는 계정 정보가 없는 테스트 알림은 지급 대상에서 빠집니다.
+실제 계정은 테스트 방에서 QR 참가자 한 명과 채팅 참여 한 명부터 확인합니다. 지원하는 플랫폼은 테스트 알림을 사용하세요. 테스트 알림은 계정 정보와 무관하게 지급되지 않는지 확인하세요.
 
-새 플랫폼은 [플랫폼 목록](../src/broadcast/platforms.ts)에 이름·단위·기본값을 추가합니다. [서버 인터페이스](../src/broadcast/server/types.ts)의 `BroadcastConnection`을 받는 어댑터를 구현하고 [방별 연결 관리 모듈](../src/broadcast/server/room.ts)에 등록합니다. OAuth 방식이면 [인증 레지스트리](../src/broadcast/server/routes.ts)에 제공자를 추가합니다. 어댑터는 검증한 이벤트만 넘기고 [접수 대기열](../src/broadcast/server/entries.ts)과 [명단 정책](../src/broadcast/server/enrollment.ts)을 공유합니다. 브라우저 빌드는 서버 전용 모듈이 포함되면 실패합니다.
+새 플랫폼은 [플랫폼 목록](../src/broadcast/platforms.ts)에 이름·단위·기본값을 추가합니다. [DirectConnection](../src/broadcast/providers/types.ts)을 받는 수신기와 파서를 구현하고 [브라우저 연결](../src/broadcast/directConnect.ts)과 [서버의 일회성 요청](../src/broadcast/server/direct.ts)에 등록합니다. OAuth 방식이면 [인증 레지스트리](../src/broadcast/server/routes.ts)에 제공자를 추가합니다. [접수 대기열](../src/broadcast/server/entries.ts)과 [명단 정책](../src/broadcast/server/enrollment.ts)은 공유합니다. 브라우저 빌드는 서버 전용 모듈이 포함되면 실패합니다.
