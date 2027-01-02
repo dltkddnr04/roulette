@@ -1,3 +1,4 @@
+import { acceptChzzkDonation } from '../donationPolicy';
 import { type Json, object } from './http';
 import { RecentEventIds } from './recentEventIds';
 import { closeSocket, listenSocket, upgradeSocket, type WorkerSocket } from './socket';
@@ -53,6 +54,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
   const controller = new AbortController();
   const expected = new Set<string>([...(chat ? ['CHAT'] : []), ...(donation ? ['DONATION'] : [])]);
   const subscribed = new Set<string>();
+  const seenDonations = new RecentEventIds();
   const seenChat = new RecentEventIds();
   let socket: WorkerSocket | null = null;
   let detach: (() => void) | undefined;
@@ -85,6 +87,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
       socket = null;
     }
     seenChat.clear();
+    seenDonations.clear();
   }
 
   function fail(reason: Failure) {
@@ -188,7 +191,7 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
 
   function donationEvent(data: Json): BroadcastEvent | null {
     if (
-      (data.donationType !== undefined && data.donationType !== 'CHAT' && data.donationType !== 'VIDEO') ||
+      !acceptChzzkDonation(data, options.includeVideo?.()) ||
       !identifier(data.donatorChannelId) ||
       /^(anonymous|null|undefined)$/i.test(data.donatorChannelId) ||
       typeof data.donatorNickname !== 'string' ||
@@ -199,10 +202,15 @@ export function connectChzzk(options: BroadcastConnection, api: typeof import('.
       return null;
     const amount = Number(data.payAmount);
     if (!Number.isSafeInteger(amount) || amount < 1 || amount > 1_000_000_000) return null;
-    // CHZZK does not document a donation ID. Each delivered packet gets a local ID.
+    // The official schema does not guarantee receipts. Never infer duplicates
+    // from a sender, text, amount or time window.
+    const id = data.donationId ?? data.eventId;
+    const receipt =
+      identifier(id) || (typeof id === 'number' && Number.isSafeInteger(id) && id > 0) ? `receipt:${id}` : null;
+    if (receipt && !seenDonations.accept(receipt)) return null;
     return {
       type: 'donation',
-      eventId: `chzzk-${Date.now()}-${++sequence}`,
+      eventId: receipt ?? `chzzk-${Date.now()}-${++sequence}`,
       userId: data.donatorChannelId,
       displayName: data.donatorNickname,
       amount,

@@ -1,6 +1,7 @@
 export type EntryRules = Readonly<{
   chat: boolean;
   donation: boolean;
+  includeVideo?: boolean;
   multiply: boolean;
   step: number;
   /** When present, step is KRW per marble. Older hosts send native units per marble. */

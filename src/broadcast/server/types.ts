@@ -12,6 +12,8 @@ export type BroadcastConnection = {
   accessToken: string;
   chat: boolean;
   donation: boolean;
+  /** Read the current setting without reopening the provider socket. */
+  includeVideo?: () => boolean;
   signal: AbortSignal;
   onEvent: (event: BroadcastEvent) => void;
   onReady: () => void;

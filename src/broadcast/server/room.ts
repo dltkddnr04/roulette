@@ -298,7 +298,7 @@ export class RoomStreams {
             { once: true }
           );
         }
-        return connectors[source](options);
+        return connectors[source]({ ...options, includeVideo: () => link.settings.includeVideo === true });
       },
       change: (status) => {
         if (this.links.get(source) !== link) return;

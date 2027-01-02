@@ -1,4 +1,5 @@
 import { isIntegerInRange } from '../../utils/validation';
+import { acceptToonationDonation } from '../donationPolicy';
 import { boundedText, field, object } from './http';
 import { RecentEventIds } from './recentEventIds';
 import { closeSocket, listenSocket, upgradeSocket, type WorkerSocket } from './socket';
@@ -39,7 +40,7 @@ function visibleDonor(content: Record<string, unknown>) {
   return { userId, displayName };
 }
 
-export function parseAlert(frame: unknown): BroadcastEvent | null {
+export function parseAlert(frame: unknown, includeVideo = false): BroadcastEvent | null {
   if (typeof frame !== 'string' || frame.length > 65536 || frame[0] !== '{') return null;
   let envelope;
   try {
@@ -49,6 +50,7 @@ export function parseAlert(frame: unknown): BroadcastEvent | null {
   }
   if (envelope.code !== 101) return null;
   const content = object(envelope.content);
+  if (!acceptToonationDonation(envelope, content, includeVideo)) return null;
   const donor = visibleDonor(content);
   if (!donor) return null;
   const amount =
@@ -152,7 +154,7 @@ export async function connectToonation(options: BroadcastConnection): Promise<vo
           } else if (event.data === '#block') {
             stop('permission');
           } else if (event.data !== '#pong') {
-            const alert = parseAlert(event.data);
+            const alert = parseAlert(event.data, options.includeVideo?.());
             if (!alert) return;
             // Only provider-issued receipts are stable across redelivery.
             if (alert.eventId.startsWith('receipt:') && !receipts.accept(alert.eventId)) return;

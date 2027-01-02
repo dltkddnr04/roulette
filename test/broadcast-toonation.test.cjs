@@ -273,3 +273,35 @@ test('repeated receipt IDs are delivered once while unidentified gifts remain di
   controller.abort();
   await running;
 });
+
+test('Toonation filters test and replay markers at both levels before the video preference', () => {
+  const parse = (top, content, video) =>
+    parseAlert(JSON.stringify({ ...example, ...top, content: { ...example.content, ...content } }), video);
+  const media = { video_info: { title: 'ordinary' } };
+  assert.equal(parse({}, media), null);
+  assert.deepEqual(parse({}, media, true), donation);
+  assert.deepEqual(
+    parse({ test: '0' }, { video_info: null, isReplay: 'false', message: 'test replay 영상 후원' }),
+    donation
+  );
+  for (const key of ['test', 'isTest', 'is_test', 'test_noti', 'replay_noti', 'replay', 'isReplay', 'is_replay']) {
+    for (const value of [true, 1, '1', 'true', 'Y']) {
+      const flag = { [key]: value };
+      for (const enable of [false, true]) {
+        assert.equal(parse(flag, {}, enable), null);
+        assert.equal(parse({}, flag, enable), null);
+        assert.equal(parse(flag, media, enable), null);
+        assert.equal(parse({}, { ...flag, ...media }, enable), null);
+      }
+    }
+  }
+});
+
+test('Toonation widget test packets with a valid account and amount never grant entries', () => {
+  for (const video_info of [null, { title: 'sample' }]) {
+    const content = { account: 'sample', uid: 'sample-id', name: 'Sample', amount: 1000, test_noti: 1, video_info };
+    const frame = JSON.stringify({ test: 1, code: 101, content });
+    assert.equal(parseAlert(frame), null);
+    assert.equal(parseAlert(frame, true), null);
+  }
+});

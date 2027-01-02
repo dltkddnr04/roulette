@@ -141,7 +141,7 @@ test('opens the authorized websocket, subscribes and forwards identified events'
 });
 
 test('opaque session keys survive subscription, while unknown or anonymous gifts are ignored', async (t) => {
-  const h = setup(t, { options: { chat: false } });
+  const h = setup(t, { options: { chat: false, includeVideo: () => true } });
   await flush();
   const socket = h.sockets[0];
   socket.start('key+value/a==');
@@ -290,4 +290,42 @@ test('an unsolicited pong cannot postpone the negotiated heartbeat', async (t) =
   assert.deepEqual(socket.sent, ['2']);
   t.mock.timers.tick(100);
   assert.deepEqual(h.errors, ['network']);
+});
+
+test('only live CHZZK donations enter the receipt cache, with video evaluated at delivery', async (t) => {
+  let video = false;
+  const h = setup(t, { options: { chat: false, includeVideo: () => video } });
+  await flush();
+  const socket = h.sockets[0];
+  socket.start('key');
+  await flush();
+  socket.event('SYSTEM', { type: 'subscribed', data: { eventType: 'DONATION', channelId: 'owner' } });
+  const send = (extra) =>
+    socket.event('DONATION', {
+      channelId: 'owner',
+      donatorChannelId: 'viewer',
+      donatorNickname: 'Viewer',
+      payAmount: 1000,
+      donationType: 'CHAT',
+      donationText: '영상 테스트 replay',
+      ...extra,
+    });
+  send({ donationType: 'VIDEO', donationId: 'v' });
+  send({ donationId: 'a' });
+  send({ donationId: 'a' });
+  assert.equal(h.events.length, 1);
+  video = true;
+  for (const flag of ['test', 'isTest', 'replay', 'isReplay', 'is_test', 'is_replay']) {
+    send({ [flag]: true });
+    send({ [flag]: '1', donationType: 'VIDEO', donationId: 'v' });
+  }
+  send({ donationType: 'VIDEO', donationId: 'v', payAmount: 2000 });
+  send({ donationType: 'VIDEO', donationId: 'v', payAmount: 2000 });
+  video = false;
+  send({ donationType: 'VIDEO' });
+  send({ donationId: 'b', isTest: false, isReplay: '0' });
+  assert.deepEqual(
+    h.events.map((e) => e.amount),
+    [1000, 2000, 1000]
+  );
 });
