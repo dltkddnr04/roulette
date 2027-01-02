@@ -8,6 +8,7 @@ import { parseCommands } from './rules';
 type Command =
   | { op: 'open'; source: Platform; settings: StreamSettings }
   | { op: 'configure'; settings: StreamSettings }
+  | { op: 'probe'; serial: number }
   | Extract<DirectNotice, { op: 'result' }>;
 
 const scope = self as unknown as {
@@ -28,6 +29,8 @@ let source: Platform | undefined;
 let settings: StreamSettings | undefined;
 let commands: string[] = [];
 let openingTimeout: ReturnType<typeof setTimeout> | undefined;
+let ready = false;
+let probe: number | undefined;
 
 function emit(packet: DirectPacket): void {
   if (!abort.signal.aborted) scope.postMessage(packet);
@@ -76,6 +79,10 @@ scope.onmessage = ({ data: message }) => {
     configure(message.settings);
     return;
   }
+  if (message.op === 'probe') {
+    if (Number.isSafeInteger(message.serial) && message.serial >= 0) probe = message.serial;
+    return;
+  }
   if (message.op === 'result') {
     const request = pending.get(message.seq);
     if (!request) return;
@@ -106,7 +113,13 @@ scope.onmessage = ({ data: message }) => {
         includeVideo: () => settings?.includeVideo === true,
         signal: abort.signal,
         onEvent: receive,
+        onHealthy: () => {
+          if (!ready || probe === undefined) return;
+          emit({ op: 'healthy', serial: probe });
+          probe = undefined;
+        },
         onReady: () => {
+          ready = true;
           clearTimeout(openingTimeout);
           emit({ op: 'ready' });
         },

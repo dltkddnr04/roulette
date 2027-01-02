@@ -101,6 +101,7 @@ export async function connectToonation(
   let stopped = false;
   const receipts = new RecentEventIds();
   let lastReply = Date.now();
+  let awaitingPong = false;
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let complete: () => void = () => {};
@@ -167,9 +168,15 @@ export async function connectToonation(
             send('#pong');
           } else if (event.data === '#block') {
             stop('permission');
-          } else if (event.data !== '#pong') {
+          } else if (event.data === '#pong') {
+            if (awaitingPong) {
+              awaitingPong = false;
+              options.onHealthy?.();
+            }
+          } else {
             const alert = parseAlert(event.data, options.includeVideo?.());
             if (!alert) return;
+            options.onHealthy?.();
             // Only provider-issued receipts are stable across redelivery.
             if (alert.eventId.startsWith('receipt:') && !receipts.accept(alert.eventId)) return;
             options.onEvent(alert);
@@ -182,7 +189,10 @@ export async function connectToonation(
       if (deadline !== undefined) clearTimeout(deadline);
       heartbeat = setInterval(() => {
         if (Date.now() - lastReply > 60_000) stop('network');
-        else send('#ping');
+        else {
+          awaitingPong = true;
+          send('#ping');
+        }
       }, 12_000);
       options.onReady();
     } catch {

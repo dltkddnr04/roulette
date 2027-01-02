@@ -207,12 +207,12 @@ export function connectTwitch(connection: DirectConnection, request: TwitchReque
     }
   }
 
-  function notify(metadata: Json, payload: Json) {
+  function notify(metadata: Json, payload: Json, live: boolean): void {
     const result = decodeNotification(metadata, payload, broadcaster, chat, donation);
     if (!result) return;
+    if (live) connection.onHealthy?.();
     const key = `${result.type}:${result.eventId}`;
-    if (!seen.accept(key)) return;
-    connection.onEvent(result);
+    if (seen.accept(key)) connection.onEvent(result);
   }
 
   async function open(url: string, handoff: boolean) {
@@ -282,8 +282,11 @@ export function connectTwitch(connection: DirectConnection, request: TwitchReque
         return;
       }
       watchdog((keepaliveSeconds + 5) * 1000);
-      if (type === 'notification') notify(metadata, payload);
-      else if (type === 'session_reconnect') reconnect(object(payload.session));
+      if (type === 'notification') {
+        notify(metadata, payload, ready && socket === active);
+      } else if (type === 'session_keepalive') {
+        if (ready && socket === active && id(metadata.message_id)) connection.onHealthy?.();
+      } else if (type === 'session_reconnect') reconnect(object(payload.session));
       else if (type === 'revocation') {
         const status = object(payload.subscription).status;
         // Explicit revocation ends consent.

@@ -5,6 +5,8 @@ export type BroadcastEvent = {
   eventId: string;
   userId: string;
   displayName: string;
+  /** Provider event creation time in Unix milliseconds, when available. */
+  occurredAt?: number;
 } & ({ type: 'chat'; text: string } | { type: 'donation'; amount: number });
 
 export type BroadcastConnection = {
@@ -20,4 +22,7 @@ export type BroadcastConnection = {
   onError: (reason: BroadcastError) => void;
 };
 
-export type DirectConnection = Omit<BroadcastConnection, 'clientId' | 'accessToken'>;
+export type DirectConnection = Omit<BroadcastConnection, 'clientId' | 'accessToken'> & {
+  /** A validated provider frame received while the subscription is live. */
+  onHealthy?: () => void;
+};

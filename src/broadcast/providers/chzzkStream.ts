@@ -186,6 +186,7 @@ export function connectChzzk(
       userId: data.senderChannelId,
       displayName: profile.nickname,
       text: data.content,
+      ...(timestamp !== undefined && timestamp >= 1_000_000_000_000 ? { occurredAt: timestamp } : {}),
     };
   }
 
@@ -221,7 +222,10 @@ export function connectChzzk(
     if (!ready || data.channelId !== channelId) return;
     const result =
       name === 'CHAT' && chat ? chatEvent(data) : name === 'DONATION' && donation ? donationEvent(data) : null;
-    if (result) options.onEvent(result);
+    if (result) {
+      options.onHealthy?.();
+      options.onEvent(result);
+    }
   }
 
   function handshakePacket(packet: string) {
@@ -275,6 +279,7 @@ export function connectChzzk(
       clearTimeout(pongTimer);
       pongTimer = undefined;
       schedulePing();
+      if (ready && connected) options.onHealthy?.();
     } else if (packet === '40' && engineOpen) connected = true;
     else if (packet === '1' || packet.startsWith('41') || packet.startsWith('44')) fail('network');
     else if (packet.startsWith('42') && connected) eventPacket(packet);

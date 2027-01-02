@@ -32,6 +32,10 @@ export class Receiver {
     this.worker?.postMessage({ op: 'configure', settings });
   }
 
+  probe(serial: number): void {
+    if (Number.isSafeInteger(serial) && serial >= 0) this.worker?.postMessage({ op: 'probe', serial });
+  }
+
   result(result: Extract<DirectNotice, { op: 'result' }>): void {
     this.worker?.postMessage(result);
   }

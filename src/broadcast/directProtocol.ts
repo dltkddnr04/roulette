@@ -5,6 +5,8 @@ import type { BroadcastEvent } from './providers/types';
 type Fields = Record<string, unknown>;
 export type DirectPacket =
   | { op: 'ready' }
+  | { op: 'visibility'; serial: number; hidden: boolean }
+  | { op: 'healthy'; serial: number }
   | { op: 'error'; reason: BroadcastError }
   | { op: 'rpc'; seq: number; method: string; data: Fields }
   | { op: 'event'; event: BroadcastEvent };
@@ -23,7 +25,13 @@ function parseEvent(raw: unknown): BroadcastEvent | null {
   if (!fields(raw)) return null;
   const { userId, eventId, displayName, type, amount, text } = raw;
   if (!bounded(userId, 256) || !bounded(eventId, 1024) || !bounded(displayName, 256)) return null;
-  const base = { userId, eventId, displayName };
+  const { occurredAt } = raw;
+  const base = {
+    userId,
+    eventId,
+    displayName,
+    ...(typeof occurredAt === 'number' && Number.isSafeInteger(occurredAt) && occurredAt > 0 && { occurredAt }),
+  };
   if (type === 'chat' && bounded(text, 256)) return { ...base, type, text };
   if (
     type === 'donation' &&
@@ -38,6 +46,11 @@ function parseEvent(raw: unknown): BroadcastEvent | null {
 export function parsePacket(input: unknown): DirectPacket | null {
   if (!fields(input)) return null;
   const { op, reason, seq, method, data } = input;
+  const serial = input.serial;
+  if (typeof serial === 'number' && Number.isSafeInteger(serial) && serial > 0) {
+    if (op === 'healthy') return { op, serial };
+    if (op === 'visibility' && typeof input.hidden === 'boolean') return { op, serial, hidden: input.hidden };
+  }
   if (op === 'ready') return { op };
   if (
     op === 'error' &&
