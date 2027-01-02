@@ -1,6 +1,5 @@
-import { alertboxUrl, connectToonation as connect, overlaySocketUrl, trustedSocket } from '../providers/toonation';
+import { alertboxUrl, overlaySocketUrl, trustedSocket } from '../providers/toonation';
 import { boundedText, reply } from './http';
-import { upgradeSocket } from './socket';
 import type { BroadcastConnection } from './types';
 
 export { alertboxUrl, overlaySocketUrl, parseAlert } from '../providers/toonation';
@@ -30,8 +29,4 @@ export async function toonationRpc(
   } catch {
     return reply(502);
   }
-}
-
-export function connectToonation(options: BroadcastConnection): Promise<void> {
-  return connect(options, upgradeSocket, (signal) => resolveToonation(options, signal));
 }

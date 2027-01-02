@@ -1,9 +1,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
-const { alertboxUrl, connectToonation, overlaySocketUrl, parseAlert } = loadTypeScriptModule(
-  'src/broadcast/server/toonation.ts'
-);
+const { alertboxUrl, overlaySocketUrl, parseAlert } = loadTypeScriptModule('src/broadcast/providers/toonation.ts');
+const { connectToonation } = require('./broadcast-transport.cjs');
 
 const widget = 'https://toon.at/widget/alertbox/mock-Alert_09';
 const sink = 'https://ws.toon.at/session123.foo==';

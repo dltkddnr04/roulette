@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const { loadTypeScriptModule: load } = require('./load-typescript.cjs');
 
 test('provider duplicate windows keep the last 2048 accepted IDs in FIFO order, including wraparound', () => {
-  const { RecentEventIds } = load('src/broadcast/server/recentEventIds.ts');
+  const { RecentEventIds } = load('src/broadcast/providers/recentEventIds.ts');
   const seen = new RecentEventIds();
   const prior = new Set();
   for (let i = 0; i < 10000; i++) {

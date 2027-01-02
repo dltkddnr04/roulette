@@ -153,3 +153,43 @@ test('Toonation RPC only fetches the configured widget and returns a fixed host 
   assert.deepEqual(await response.json(), { url: 'wss://ws.toon.at/safe/path' });
   assert.equal((await toonationRpc({ ...config, accessToken: 'https://evil.example' }, 'socket', {})).status, 403);
 });
+
+test('Twitch caches validation briefly for subscriptions and always revalidates on request', async (t) => {
+  const controller = new AbortController();
+  const oldFetch = global.fetch;
+  const now = Date.now;
+  let time = 1000;
+  let validations = 0;
+  Date.now = () => time;
+  t.after(() => {
+    global.fetch = oldFetch;
+    Date.now = now;
+    controller.abort();
+  });
+  global.fetch = async (url) => {
+    if (url.includes('/validate')) {
+      validations++;
+      return Response.json({
+        client_id: 'client',
+        user_id: '123',
+        scopes: ['user:read:chat', 'bits:read'],
+        expires_in: 3600,
+      });
+    }
+    return new Response(null, { status: 202 });
+  };
+  const config = options(controller, { clientId: 'client', accessToken: 'secret' });
+  const subscribe = () => twitchRpc(config, 'subscribe', { sessionId: 'session', type: 'channel.cheer' });
+  assert.equal((await twitchRpc(config, 'validate', {})).status, 200);
+  assert.equal((await subscribe()).status, 204);
+  assert.equal((await subscribe()).status, 204);
+  assert.equal(validations, 1);
+  await twitchRpc(config, 'validate', {});
+  assert.equal(validations, 2);
+  time += 60_001;
+  await subscribe();
+  assert.equal(validations, 3);
+  config.accessToken = 'replacement';
+  await subscribe();
+  assert.equal(validations, 4);
+});

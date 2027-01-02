@@ -1,8 +1,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
-const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
-const { connectTwitch } = loadTypeScriptModule('src/broadcast/server/twitchStream.ts');
+const { connectTwitch } = require('./broadcast-transport.cjs');
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const response = (data, status = 200) => Response.json(data, { status });

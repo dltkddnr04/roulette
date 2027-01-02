@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { loadTypeScriptModule } = require('./load-typescript.cjs');
 
-const { connectChzzk } = loadTypeScriptModule('src/broadcast/server/chzzkStream.ts');
+const { connectChzzk } = loadTypeScriptModule('src/broadcast/providers/chzzkStream.ts');
+const { upgradeSocket } = require('./broadcast-transport.cjs');
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 const response = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 
@@ -77,7 +78,8 @@ function setup(t, config = {}) {
       onError: (error) => errors.push(error),
       ...config.options,
     },
-    api
+    api,
+    upgradeSocket
   );
   return { sockets, requests, events, errors, controller, ready: () => ready };
 }
@@ -99,8 +101,8 @@ test('opens the authorized websocket, subscribes and forwards identified events'
   assert.deepEqual(
     h.requests.slice(1).map(({ data }) => data),
     [
-      { accessToken: 'secret', sessionKey: 'session-key', event: 'chat' },
-      { accessToken: 'secret', sessionKey: 'session-key', event: 'donation' },
+      { sessionKey: 'session-key', event: 'chat' },
+      { sessionKey: 'session-key', event: 'donation' },
     ]
   );
   assert.equal(h.ready(), 0);
