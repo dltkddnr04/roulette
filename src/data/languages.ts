@@ -124,7 +124,7 @@ export const Translations = {
     'Chat entries': '채팅 참여',
     'Donation entries': '후원 참여',
     'Include video donations': '영상 후원 포함',
-    'Include ad balloons': '광고 별풍선 포함',
+    'Include ad balloons': '애드벌룬 포함',
     'Join commands for all channels': '공통 채팅 참여 명령어',
     'Enter at least one command of up to 40 characters.': '40자 이내의 명령어를 하나 이상 입력하세요.',
     'Separate commands with commas. One chat entry per account.': '쉼표로 구분하세요. 채팅 참여는 계정당 한 번입니다.',

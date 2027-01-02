@@ -370,7 +370,7 @@ function EntrySettings({ host, state, snapshot }: ConnectedProps & { snapshot: R
             id="broadcast-video"
             label={t('Include video donations')}
             checked={rules.includeVideo === true}
-            disabled={!donationEnabled || !live.some((id) => id === 'chzzk' || id === 'toonation')}
+            disabled={!donationEnabled || !live.some((id) => id === 'chzzk' || id === 'toonation' || id === 'soop')}
             onChange={(includeVideo) => host.configure({ includeVideo })}
           />
           <SettingsToggle

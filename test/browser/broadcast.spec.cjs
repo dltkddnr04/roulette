@@ -68,10 +68,10 @@ async function createHost(page) {
 // Real host, room WebSocket, Worker authorize route, redirect page and replay.
 // Only the external consent pages are intercepted in the user browser.
 async function fakeLogins(context, baseURL) {
-  const clients = { 'id.twitch.tv': 'twitch', 'chzzk.naver.com': 'chzzk' };
+  const clients = { 'id.twitch.tv': 'twitch', 'chzzk.naver.com': 'chzzk', 'openapi.sooplive.com': 'soop' };
 
   await context.route(
-    /^https:\/\/(id\.twitch\.tv\/oauth2\/authorize|chzzk\.naver\.com\/account-interlock)\?/,
+    /^https:\/\/(id\.twitch\.tv\/oauth2\/authorize|chzzk\.naver\.com\/account-interlock|openapi\.sooplive\.com\/auth\/code)\?/,
     (route) => {
       const url = new URL(route.request().url());
       const provider = clients[url.host];
@@ -1857,4 +1857,29 @@ test('a guest receiving scheduled and started together late requests exactly one
   expect(delayed).toBe(true);
   expect(syncs).toBe(1);
   expect(await guest.evaluate(() => roulette.getSeed())).toBe(await page.evaluate(() => roulette.getSeed()));
+});
+
+test('SOOP standalone receives chat and gates video and ad balloons independently', async ({
+  page,
+  context,
+  baseURL,
+}) => {
+  await fakeLogins(context, baseURL);
+  await openSettings(page);
+  await setBroadcast(page, true);
+  await link(page, 'soop');
+  const video = page.locator('#broadcast-video');
+  const ad = page.locator('#broadcast-ad-balloon');
+  await expect(video).not.toBeChecked();
+  await expect(ad).not.toBeChecked();
+  const movie = { code: 105, fields: ['', 'owner', 'viewer', 'Viewer', '20', '1'] };
+  const advert = { code: 87, fields: ['', 'owner', 'viewer', 'Viewer', '', '', '', '', '', '30', '1'] };
+  await provider(page, 'soop', [movie, advert, { code: 5, fields: ['!join', 'viewer', '', '', '', 'Viewer'] }]);
+  await expectRoster(page, 'Viewer');
+  await video.check();
+  await provider(page, 'soop', [movie, advert]);
+  await expectRoster(page, 'Viewer*3');
+  await ad.check();
+  await provider(page, 'soop', [advert, advert]);
+  await expectRoster(page, 'Viewer*6');
 });

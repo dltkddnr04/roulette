@@ -91,7 +91,7 @@ function runtime(port, { soop = false } = {}) {
 module.exports = { runtime, site };
 
 if (require.main === module) {
-  const mf = runtime(8789);
+  const mf = runtime(8789, { soop: true });
   const close = () => mf.dispose().then(() => process.exit(0));
   process.once('SIGINT', close);
   process.once('SIGTERM', close);
