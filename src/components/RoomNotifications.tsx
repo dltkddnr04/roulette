@@ -13,7 +13,9 @@ type Activity =
   | { kind: 'connected'; source: Platform };
 type Card = { id: number; activity: Activity; expires: number; leaving?: boolean };
 
-const lifetime = 10_000;
+const lifetime = 5_000;
+// Queued bursts retain their original admission window.
+const maxQueueAge = 10_000;
 const fade = 260;
 const spacing = 230;
 const burstSpacing = 125;
@@ -81,7 +83,7 @@ export function RoomNotifications({ client, host }: { client: SharedRoomClient; 
     function advance() {
       clearTimeout(timer);
       const now = Date.now();
-      while (pending.length && pending[0].received + lifetime <= now) pending.shift();
+      while (pending.length && pending[0].received + maxQueueAge <= now) pending.shift();
       visible = visible.filter((card) => !card.leaving || card.expires > now);
       if (pending.length && now >= nextArrival) {
         const item = pending.shift();

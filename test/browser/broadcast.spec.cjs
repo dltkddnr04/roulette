@@ -290,7 +290,7 @@ test('host activity announces only completed connections, new participants and o
   await expect(feed.locator('.room-notification')).toHaveText(['투네이션Moon1,000캐시 후원구슬 +1개']);
 });
 
-test('activity rises from below, fades on overflow and expires after ten seconds', async ({ page }) => {
+test('activity rises from below, fades on overflow and expires after five seconds', async ({ page }) => {
   await page.setViewportSize({ width: 1365, height: 850 });
   await openSettings(page);
   await setBroadcast(page, true);
@@ -307,11 +307,15 @@ test('activity rises from below, fades on overflow and expires after ten seconds
       if (event.animationName !== 'room-arrival') return;
       const animation = event.target.getAnimations().find((a) => a.animationName === event.animationName);
       const first = animation?.effect.getKeyframes()[0].transform;
+      if (event.target.querySelector('bdi')?.textContent === 'Seven') window.lastArrival = performance.now();
       window.arrivals.push({ name: event.target.querySelector('bdi')?.textContent, first });
     });
     region.addEventListener('transitionstart', (event) => {
-      if (event.propertyName === 'opacity' && event.target.classList.contains('leaving'))
+      if (event.propertyName === 'opacity' && event.target.classList.contains('leaving')) {
+        if (event.target.querySelector('bdi')?.textContent === 'Seven')
+          window.lastLifetime = performance.now() - window.lastArrival;
         window.fades.push(event.target.textContent);
+      }
     });
   });
   const names = ['One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven'];
@@ -327,7 +331,10 @@ test('activity rises from below, fades on overflow and expires after ten seconds
   expect(boxes).toEqual([...boxes].sort((a, b) => a - b));
   expect(await page.evaluate(() => window.arrivals.every(({ first }) => first && first !== 'none'))).toBe(true);
   await expect.poll(() => page.evaluate(() => window.fades.length)).toBe(3);
-  await expect(cards).toHaveCount(0, { timeout: 13000 });
+  await expect(cards).toHaveCount(0, { timeout: 7500 });
+  const lifetime = await page.evaluate(() => window.lastLifetime);
+  expect(lifetime).toBeGreaterThan(4400);
+  expect(lifetime).toBeLessThan(6500);
   expect(await page.evaluate(() => window.fades.length)).toBe(8);
 });
 
