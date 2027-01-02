@@ -353,7 +353,10 @@ test('settings tabs and the platforms fit on narrow screens in every language', 
     await expect(tabs.getByRole('tab')).toHaveCount(6);
     for (const width of [751, 320]) {
       await page.setViewportSize({ width, height: 740 });
-      expect(await tabs.evaluate((list) => list.scrollWidth - list.clientWidth), lang).toBeLessThanOrEqual(1);
+      expect(
+        await tabs.evaluate((list) => list.scrollWidth - list.clientWidth),
+        `${lang} ${width}`
+      ).toBeLessThanOrEqual(1);
     }
     await page.locator('.broadcast-open').click();
     const sources = page.locator('dialog.broadcast .broadcast-sources button');
@@ -1829,15 +1832,20 @@ test('a guest receiving scheduled and started together late requests exactly one
   const guest = await context.newPage();
   let syncs = 0;
   let delayed = false;
+  let playbackJoined = false;
   await guest.routeWebSocket(/\/ws$/, (socket) => {
     const server = socket.connectToServer();
     const held = [];
+    let resuming = false;
     socket.onMessage((data) => {
-      if (JSON.parse(data.toString()).type === 'guest.sync-request') syncs++;
+      const message = JSON.parse(data.toString());
+      if (message.type === 'hello' && message.resumeToken) resuming = true;
+      if (message.type === 'guest.sync-request') syncs++;
       server.send(data);
     });
     server.onMessage((data) => {
       const type = JSON.parse(data.toString()).type;
+      if (resuming && type === 'joined') playbackJoined = true;
       if (type === 'round.scheduled') {
         delayed = true;
         setTimeout(() => {
@@ -1852,6 +1860,8 @@ test('a guest receiving scheduled and started together late requests exactly one
   await guest.locator('#participant-display-name').fill('Runner');
   await guest.locator('button[type=submit]').click();
   await expectRoster(page, 'Runner');
+  // The join form disconnects before the playback page resumes on a second socket.
+  await expect.poll(() => playbackJoined).toBe(true);
   await page.locator('#btnStart').click();
   await guest.waitForFunction(() => roulette.roundState === 'running', undefined, { timeout: 15000 });
   expect(delayed).toBe(true);

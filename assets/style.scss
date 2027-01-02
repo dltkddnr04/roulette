@@ -510,6 +510,7 @@ div.copyright a {
   .settings-panel {
     .settings-tabs {
       min-width: 0;
+      container-type: inline-size;
     }
 
     .settings-tab-list {
@@ -541,6 +542,16 @@ div.copyright a {
       &.active {
         color: #fff;
         background: var(--selected);
+      }
+    }
+
+    // The six English labels can exceed a half-width panel with Linux fallback fonts.
+    @container (max-width: 350px) {
+      .settings-tab:lang(en) {
+        font-size: clamp(11px, 3.75cqi, 13px);
+        font-weight: 400;
+        padding-inline: 1px;
+        letter-spacing: -0.025em;
       }
     }
 
