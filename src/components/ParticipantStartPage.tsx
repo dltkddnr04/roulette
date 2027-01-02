@@ -17,6 +17,7 @@ export function ParticipantStartPage() {
   const [displayName, setDisplayName] = useState('');
   const [joining, setJoining] = useState(false);
   const [photo, setPhoto] = useState<string>();
+  const [winnerPhoto, setWinnerPhoto] = useState<string>();
   const [preparingPhoto, setPreparingPhoto] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -40,7 +41,7 @@ export function ParticipantStartPage() {
     setError(null);
     const client = SharedRoomClient.forGuest(normalizedRoomCode);
     try {
-      await client.join(normalizedName, photo);
+      await client.join(normalizedName, photo, winnerPhoto);
       if (getStoredGuestSession(normalizedRoomCode)?.participantId !== client.currentParticipantId) {
         client.leave();
         throw new Error('Enable session storage to join a room.');
@@ -87,8 +88,9 @@ export function ParticipantStartPage() {
 
           <ParticipantPhoto
             disabled={joining}
-            onChange={(avatar, preparing) => {
+            onChange={(avatar, preparing, winnerAvatar) => {
               setPhoto(avatar);
+              setWinnerPhoto(winnerAvatar);
               setPreparingPhoto(preparing);
             }}
           />

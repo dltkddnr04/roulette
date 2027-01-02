@@ -1,11 +1,12 @@
 import { ImagePlus, Trash2, UserRound } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { translate } from '../localization';
-import { isSupportedParticipantPhoto, prepareParticipantPhoto } from '../prepareAvatar';
+import { isSupportedParticipantPhoto, prepareParticipantPhoto, prepareWinnerPhoto } from '../prepareAvatar';
+import { isWinnerAvatar } from '../roomAvatar';
 
 type Props = {
   disabled: boolean;
-  onChange: (avatar: string | undefined, preparing: boolean) => void;
+  onChange: (avatar: string | undefined, preparing: boolean, winnerAvatar?: string) => void;
 };
 
 export function ParticipantPhoto({ disabled, onChange }: Props) {
@@ -46,8 +47,21 @@ export function ParticipantPhoto({ disabled, onChange }: Props) {
     try {
       const result = await prepareParticipantPhoto(file);
       if (generation.current !== current) return;
+      let winnerAvatar: string | undefined;
+      try {
+        const blob = await prepareWinnerPhoto(file);
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let binary = '';
+        for (let index = 0; index < bytes.length; index += 8192)
+          binary += String.fromCharCode(...bytes.subarray(index, index + 8192));
+        const candidate = `data:image/jpeg;base64,${btoa(binary)}`;
+        if (isWinnerAvatar(candidate)) winnerAvatar = candidate;
+      } catch {
+        // A winner image is optional. Keep the validated room photo.
+      }
+      if (generation.current !== current) return;
       setAvatar(result);
-      onChange(result, false);
+      onChange(result, false, winnerAvatar);
     } catch {
       if (generation.current !== current) return;
       setError('Could not read this photo. Choose another or join without one.');

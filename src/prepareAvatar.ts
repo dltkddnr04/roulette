@@ -1,6 +1,8 @@
 import { isQrAvatar, QR_AVATAR_SIZE } from './roomAvatar';
 
 const MAX_PHOTO_BYTES = 10 * 1024 * 1024;
+const MAX_WINNER_BYTES = 64 * 1024;
+const MAX_WINNER_EDGE = 512;
 const PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 export function isSupportedParticipantPhoto(file: File): boolean {
@@ -55,35 +57,66 @@ async function loadPhoto(file: File): Promise<{
   }
 }
 
-export async function prepareParticipantPhoto(file: File): Promise<string> {
+function croppedCanvas(image: Awaited<ReturnType<typeof loadPhoto>>, size: number): HTMLCanvasElement {
+  const side = Math.min(image.width, image.height);
+  if (!Number.isFinite(side) || side < 1) throw new Error('Invalid image dimensions');
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const context = canvas.getContext('2d');
+  if (!context) throw new Error('Canvas unavailable');
+  context.fillStyle = '#ffffff';
+  context.fillRect(0, 0, size, size);
+  context.imageSmoothingQuality = 'high';
+  context.drawImage(image.source, (image.width - side) / 2, (image.height - side) / 2, side, side, 0, 0, size, size);
+  return canvas;
+}
+
+async function checkedPhoto(file: File): Promise<Awaited<ReturnType<typeof loadPhoto>>> {
   if (!isSupportedParticipantPhoto(file) || !(await hasMatchingSignature(file))) throw new Error('Unsupported image');
-  const image = await loadPhoto(file);
+  return loadPhoto(file);
+}
+
+export async function prepareParticipantPhoto(file: File): Promise<string> {
+  const image = await checkedPhoto(file);
   try {
-    const side = Math.min(image.width, image.height);
-    if (!Number.isFinite(side) || side < 1) throw new Error('Invalid image dimensions');
-    const canvas = document.createElement('canvas');
-    canvas.width = QR_AVATAR_SIZE;
-    canvas.height = QR_AVATAR_SIZE;
-    const context = canvas.getContext('2d');
-    if (!context) throw new Error('Canvas unavailable');
-    context.fillStyle = '#ffffff';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(
-      image.source,
-      (image.width - side) / 2,
-      (image.height - side) / 2,
-      side,
-      side,
-      0,
-      0,
-      canvas.width,
-      canvas.height
-    );
-    for (const quality of [0.85, 0.7, 0.55, 0.4, 0.25, 0.1]) {
+    const canvas = croppedCanvas(image, QR_AVATAR_SIZE);
+    for (const quality of [0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0.05]) {
       const avatar = canvas.toDataURL('image/jpeg', quality);
       if (isQrAvatar(avatar)) return avatar;
     }
+    // High-entropy images can exceed the limit even at the lowest JPEG
+    // quality. Filter detail at a smaller size, then retain the wire dimensions.
+    for (const edge of [192, 144, 96, 64, 32, 16]) {
+      const reduced = croppedCanvas(image, edge);
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Canvas unavailable');
+      context.drawImage(reduced, 0, 0, QR_AVATAR_SIZE, QR_AVATAR_SIZE);
+      reduced.width = reduced.height = 0;
+      for (const quality of [0.7, 0.5, 0.3, 0.1]) {
+        const avatar = canvas.toDataURL('image/jpeg', quality);
+        if (isQrAvatar(avatar)) return avatar;
+      }
+    }
     throw new Error('Could not encode image');
+  } finally {
+    image.close();
+  }
+}
+
+/** Prepare a metadata-free JPEG for the winner display. */
+export async function prepareWinnerPhoto(file: File): Promise<Blob> {
+  const image = await checkedPhoto(file);
+  try {
+    const canvas = croppedCanvas(image, MAX_WINNER_EDGE);
+    try {
+      for (const quality of [0.92, 0.85, 0.75, 0.6, 0.45, 0.3, 0.15, 0.05]) {
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/jpeg', quality));
+        if (blob?.type === 'image/jpeg' && blob.size > 0 && blob.size <= MAX_WINNER_BYTES) return blob;
+      }
+      throw new Error('Could not encode winner image');
+    } finally {
+      canvas.width = canvas.height = 0;
+    }
   } finally {
     image.close();
   }

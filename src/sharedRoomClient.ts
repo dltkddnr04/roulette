@@ -101,6 +101,7 @@ export class SharedRoomClient extends EventTarget {
   private readonly state = createRoomClientState();
   private readonly messageContext: MessageContext;
   private avatar?: string;
+  private winnerAvatar?: string;
   private connectionStatus: SharedRoomConnectionStatus = 'idle';
   private connectPromise: Promise<void> | null = null;
   private connectReject: ((error: Error) => void) | null = null;
@@ -290,15 +291,17 @@ export class SharedRoomClient extends EventTarget {
     this.setStatus('closed');
   }
 
-  public async join(displayName: string, avatar?: string): Promise<void> {
+  public async join(displayName: string, avatar?: string, winnerAvatar?: string): Promise<void> {
     const normalized = normalizeRoomDisplayName(displayName);
     if (!normalized) throw new Error('Enter a valid participant name');
     this.state.displayName = normalized;
     this.avatar = avatar;
+    this.winnerAvatar = avatar ? winnerAvatar : undefined;
     try {
       await this.connect();
     } finally {
       this.avatar = undefined;
+      this.winnerAvatar = undefined;
     }
   }
 
@@ -590,7 +593,7 @@ export class SharedRoomClient extends EventTarget {
             ...(this.state.participantId && this.state.resumeToken
               ? { participantId: this.state.participantId, resumeToken: this.state.resumeToken }
               : this.state.displayName
-                ? { displayName: this.state.displayName, avatar: this.avatar }
+                ? { displayName: this.state.displayName, avatar: this.avatar, winnerAvatar: this.winnerAvatar }
                 : {}),
           };
     this.send(message);

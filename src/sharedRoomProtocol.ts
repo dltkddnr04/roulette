@@ -158,6 +158,7 @@ export type RoomHelloMessage = Readonly<{
   participantId?: string;
   displayName?: string;
   avatar?: string;
+  winnerAvatar?: string;
   supportsPhysicsTickCatchUp?: true;
 }>;
 

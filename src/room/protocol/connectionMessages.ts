@@ -1,5 +1,5 @@
 import { validLinkId } from '../../broadcast/control';
-import { isQrAvatar } from '../../roomAvatar';
+import { isQrAvatar, isWinnerAvatar } from '../../roomAvatar';
 import type { RoomClientMessage, RoomHelloMessage } from '../../sharedRoomProtocol';
 import { SHARED_ROOM_PROTOCOL_VERSION } from './constants';
 import type { MessageDecoders } from './dispatch';
@@ -18,6 +18,7 @@ function decodeHello(value: RecordLike): RoomHelloMessage | null {
     participantId,
     displayName,
     avatar,
+    winnerAvatar,
     supportsPhysicsTickCatchUp,
   } = value;
   if (protocolVersion !== SHARED_ROOM_PROTOCOL_VERSION || (role !== 'host' && role !== 'guest')) return null;
@@ -31,6 +32,7 @@ function decodeHello(value: RecordLike): RoomHelloMessage | null {
     return null;
   if (avatar !== undefined && (role !== 'guest' || !displayName || participantId || resumeToken || !isQrAvatar(avatar)))
     return null;
+  if (winnerAvatar !== undefined && (!avatar || !isWinnerAvatar(winnerAvatar))) return null;
   if (supportsPhysicsTickCatchUp !== undefined && supportsPhysicsTickCatchUp !== true) return null;
   return {
     type: 'hello',
@@ -42,6 +44,7 @@ function decodeHello(value: RecordLike): RoomHelloMessage | null {
     ...(participantId !== undefined && { participantId }),
     ...(displayName !== undefined && { displayName }),
     ...(avatar !== undefined && { avatar }),
+    ...(winnerAvatar !== undefined && { winnerAvatar }),
     ...(supportsPhysicsTickCatchUp === true && { supportsPhysicsTickCatchUp }),
   };
 }
