@@ -994,6 +994,42 @@ test('switching broadcast mode off and on resumes the same login while releasing
   await setBroadcast(page, false);
 });
 
+async function joinWithPhoto(guest) {
+  const png = await guest.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 200;
+    canvas.height = 150;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fc1818';
+    ctx.fillRect(0, 0, 200, 150);
+    return canvas.toDataURL().split(',')[1];
+  });
+  await guest
+    .locator('#participant-photo')
+    .setInputFiles({ name: 'red.png', mimeType: 'image/png', buffer: Buffer.from(png, 'base64') });
+  await expect(guest.locator('.participant-photo-preview img')).toBeVisible();
+  await guest.locator('button[type=submit]').click();
+  await expect(guest.locator('.shared-room-guest')).toBeVisible();
+}
+
+test('single QR winner receives a separate 512px portrait on both screens', async ({ page, context }) => {
+  const code = await createHost(page);
+  const guest = await context.newPage();
+  await guest.goto(`/join?room=${code}`);
+  await guest.locator('#participant-display-name').fill('QR');
+  await joinWithPhoto(guest);
+  await expectRoster(page, 'QR');
+  await page.locator('#btnStart').click();
+  await page.waitForFunction(() => roulette.roundState === 'running');
+  await page.evaluate(() => roulette.setSpeed(8));
+  for (const client of [page, guest]) {
+    await expect
+      .poll(() => client.evaluate(() => roulette.roomPhotos.forWinner('QR')?.width), { timeout: 45000 })
+      .toBe(512);
+    expect(await client.evaluate(() => roulette.roomPhotos.find('QR').naturalWidth)).toBe(256);
+  }
+});
+
 test('the broadcast tab edits individual counts, removes viewers and resets either roster without ending the stream', async ({
   page,
   context,
@@ -1011,31 +1047,22 @@ test('the broadcast tab edits individual counts, removes viewers and resets eith
       return draw(image, ...args);
     };
   });
-  const png = await guest.evaluate(() => {
-    const canvas = document.createElement('canvas');
-    canvas.width = 200;
-    canvas.height = 150;
-    const ctx = canvas.getContext('2d');
-    ctx.fillStyle = '#fc1818';
-    ctx.fillRect(0, 0, 200, 150);
-    return canvas.toDataURL().split(',')[1];
-  });
-  await guest
-    .locator('#participant-photo')
-    .setInputFiles({ name: 'red.png', mimeType: 'image/png', buffer: Buffer.from(png, 'base64') });
-  await expect(guest.locator('.participant-photo-preview img')).toBeVisible();
-  await guest.locator('button[type=submit]').click();
-  await expect(guest.locator('.shared-room-guest')).toBeVisible();
+  await joinWithPhoto(guest);
   await expectRoster(page, 'QR');
   for (const client of [page, guest]) {
     await expect
       .poll(() =>
         client.evaluate(() => {
-          const canvas = window.roulette?.roomPhotos.find('QR');
-          if (!canvas) return false;
+          const image = window.roulette?.roomPhotos.find('QR');
+          if (!image || image.naturalWidth !== 256) return false;
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 256;
           const ctx = canvas.getContext('2d');
-          const center = ctx.getImageData(48, 48, 1, 1).data;
-          return canvas.width === 96 && center[0] > 220 && center[1] < 55 && ctx.getImageData(1, 1, 1, 1).data[3] === 0;
+          ctx.drawImage(image, 0, 0);
+          const center = ctx.getImageData(128, 128, 1, 1).data;
+          return (
+            canvas.width === 256 && center[0] > 220 && center[1] < 55 && ctx.getImageData(1, 1, 1, 1).data[3] === 0
+          );
         })
       )
       .toBe(true);
@@ -1618,5 +1645,31 @@ for (const source of ['chzzk', 'toonation']) {
     await expectRoster(page, 'Guest*5');
     await dialog.locator('.broadcast-stop').click();
     await expect(video).toBeDisabled();
+  });
+}
+
+for (const platform of ['twitch', 'chzzk']) {
+  test(`${platform} uses the approved original for the single winner`, async ({ page, context, baseURL }) => {
+    await fakeLogins(context, baseURL);
+    await openSettings(page);
+    await setBroadcast(page, true);
+    await link(page, platform);
+    await page.locator('.broadcast-x').click();
+    const original = page.waitForResponse((r) => r.url().endsWith(`/broadcast/${platform}/photo`));
+    await provider(
+      page,
+      platform,
+      events[platform].map((frame) => frame.replaceAll('private-acct', '72567195'))
+    );
+    expect((await original).status()).toBe(200);
+    const name = await page.locator('.roster-name').first().textContent();
+    expect(name).toBeTruthy();
+    await expect.poll(() => page.evaluate((n) => roulette.roomPhotos.find(n)?.naturalWidth, name)).toBe(256);
+    await page.locator('#btnStart').click();
+    await page.waitForFunction(() => roulette.roundState === 'running');
+    await page.evaluate(() => roulette.setSpeed(8));
+    await expect
+      .poll(() => page.evaluate((n) => roulette.roomPhotos.forWinner(n)?.width, name), { timeout: 45000 })
+      .toBe(512);
   });
 }
