@@ -1,4 +1,4 @@
-/** Shared, data-only registry. Provider adapters run only on the server. */
+/** Shared, data-only registry. Both transports use the same provider capabilities. */
 export const platforms = {
   twitch: {
     label: 'Twitch',

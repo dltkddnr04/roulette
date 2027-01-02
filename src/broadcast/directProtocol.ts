@@ -25,13 +25,7 @@ function parseEvent(raw: unknown): BroadcastEvent | null {
   if (!fields(raw)) return null;
   const { userId, eventId, displayName, type, amount, text } = raw;
   if (!bounded(userId, 256) || !bounded(eventId, 1024) || !bounded(displayName, 256)) return null;
-  const { occurredAt } = raw;
-  const base = {
-    userId,
-    eventId,
-    displayName,
-    ...(typeof occurredAt === 'number' && Number.isSafeInteger(occurredAt) && occurredAt > 0 && { occurredAt }),
-  };
+  const base = { userId, eventId, displayName };
   if (type === 'chat' && bounded(text, 256)) return { ...base, type, text };
   if (
     type === 'donation' &&

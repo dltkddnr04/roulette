@@ -186,7 +186,6 @@ export function connectChzzk(
       userId: data.senderChannelId,
       displayName: profile.nickname,
       text: data.content,
-      ...(timestamp !== undefined && timestamp >= 1_000_000_000_000 ? { occurredAt: timestamp } : {}),
     };
   }
 
@@ -223,8 +222,8 @@ export function connectChzzk(
     const result =
       name === 'CHAT' && chat ? chatEvent(data) : name === 'DONATION' && donation ? donationEvent(data) : null;
     if (result) {
-      options.onHealthy?.();
       options.onEvent(result);
+      options.onHealthy?.();
     }
   }
 

@@ -5,8 +5,6 @@ export type BroadcastEvent = {
   eventId: string;
   userId: string;
   displayName: string;
-  /** Provider event creation time in Unix milliseconds, when available. */
-  occurredAt?: number;
 } & ({ type: 'chat'; text: string } | { type: 'donation'; amount: number });
 
 export type BroadcastConnection = {

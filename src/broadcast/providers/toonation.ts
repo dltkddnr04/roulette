@@ -176,10 +176,10 @@ export async function connectToonation(
           } else {
             const alert = parseAlert(event.data, options.includeVideo?.());
             if (!alert) return;
-            options.onHealthy?.();
             // Only provider-issued receipts are stable across redelivery.
             if (alert.eventId.startsWith('receipt:') && !receipts.accept(alert.eventId)) return;
             options.onEvent(alert);
+            options.onHealthy?.();
           }
         },
         () => stop('network')

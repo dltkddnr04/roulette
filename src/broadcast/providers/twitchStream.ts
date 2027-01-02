@@ -210,9 +210,9 @@ export function connectTwitch(connection: DirectConnection, request: TwitchReque
   function notify(metadata: Json, payload: Json, live: boolean): void {
     const result = decodeNotification(metadata, payload, broadcaster, chat, donation);
     if (!result) return;
-    if (live) connection.onHealthy?.();
     const key = `${result.type}:${result.eventId}`;
     if (seen.accept(key)) connection.onEvent(result);
+    if (live) connection.onHealthy?.();
   }
 
   async function open(url: string, handoff: boolean) {
