@@ -960,7 +960,7 @@ test('QR closure allows stream entries, existing guest resumes and scheduling', 
   assert.equal(resumed.messages.at(-1).type, 'joined');
   assert.equal((await entries(fixture, [entry(1, 1)])).added, 1);
   await sendRoom(fixture, host, { type: 'host.schedule', requestId: 'schedule', replay, playback });
-  assert.equal(fixture.state().scheduledRound.status, 'scheduled');
+  assert.equal(fixture.state().scheduledRound.status, 'running');
 });
 
 test('at 1,000 marbles one QR update stays small and the incremental host roster matches a fresh join', async (t) => {
@@ -1131,6 +1131,10 @@ test('next and pause policies apply to QR and stream admissions through schedule
     const credentials = guest.messages.find((m) => m.type === 'joined');
     await roster(fixture, host, policy);
     await sendRoom(fixture, host, { type: 'host.schedule', requestId: 'schedule', replay, playback });
+    // Exercise the legacy persisted scheduled phase as well as the running phase.
+    const legacy = fixture.state();
+    legacy.scheduledRound.status = 'scheduled';
+    fixture.persist(legacy);
     for (const phase of ['scheduled', 'running']) {
       if (phase === 'running') {
         const state = fixture.state();
@@ -1782,7 +1786,7 @@ test('leaving revokes guest delivery before a delayed expiry alarm can race a ne
   assert.equal(host.messages.at(-1).members[0].displayName, 'Bob');
 });
 
-test('a delayed scheduling alarm never publishes a scheduled round after cancellation', async () => {
+test('an immediate start publishes before a delayed alarm and never resurrects after cancellation', async () => {
   const gate = Promise.withResolvers();
   let slow = false;
   const fixture = makeRoom(
@@ -1800,10 +1804,16 @@ test('a delayed scheduling alarm never publishes a scheduled round after cancell
   slow = true;
   const scheduling = sendRoom(fixture, host, { type: 'host.schedule', requestId: 'scheduled', replay, playback });
   const { roundId } = fixture.state().scheduledRound;
+  const scheduledIndex = host.messages.findIndex((m) => m.type === 'round.scheduled');
+  const startedIndex = host.messages.findIndex((m) => m.type === 'round.started');
+  assert.ok(scheduledIndex >= 0 && startedIndex > scheduledIndex);
+  assert.equal(host.messages[scheduledIndex].round.status, 'scheduled');
+  assert.equal(host.messages[startedIndex].round.status, 'running');
+  assert.equal(fixture.state().scheduledRound.status, 'running');
   slow = false;
-  await sendRoom(fixture, host, { type: 'host.cancel', roundId });
+  const cancelling = sendRoom(fixture, host, { type: 'host.cancel', roundId });
   gate.resolve();
-  await scheduling;
+  await Promise.all([scheduling, cancelling]);
   const index = host.messages.findIndex((m) => m.type === 'round.cancelled');
   assert.ok(index >= 0);
   assert.equal(

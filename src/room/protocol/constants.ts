@@ -3,7 +3,7 @@ export const SHARED_ROOM_PROTOCOL_VERSION = 6 as const;
 export const ROOM_VERSION_ERROR = 'The room version changed. Refresh the page to reconnect.';
 export const SHARED_ROOM_REPLAY_VERSION = 1 as const;
 export const SHARED_ROOM_TTL_MS = 24 * 60 * 60 * 1000;
-export const SHARED_ROOM_START_LEAD_MS = 1500;
+export const SHARED_ROOM_START_LEAD_MS = 0;
 export const SHARED_ROOM_CONTROL_LEAD_MS = 150;
 export const SHARED_ROOM_MAX_PLAYBACK_SPEED = 8;
 

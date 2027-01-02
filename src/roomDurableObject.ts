@@ -786,6 +786,13 @@ export class RoomDurableObject {
     if (effect.type !== 'started') refreshRoomExpiry(state, now);
     this.writeState(state);
     for (const request of failed) this.failSyncRequest(request, 'round_not_running');
+    if (effect.type === 'scheduled' && state.scheduledRound?.status === 'running') {
+      // The new round is durable and running already. Publish both protocol
+      // messages before yielding to an unrelated alarm write.
+      this.publishRound(state, effect);
+      await this.alarms.schedule(state);
+      return;
+    }
     // Keep schedule acknowledgement behind the durable alarm. A cancellation
     // or replacement can commit while the alarm is pending. Do not announce
     // the older world (or overwrite a newer playback sequence) in that case.
@@ -854,8 +861,10 @@ export class RoomDurableObject {
         this.peers.broadcast({
           type: 'round.scheduled',
           requestId: effect.requestId,
-          round: cloneRound(state.scheduledRound ?? effect.round),
+          round: cloneRound(effect.round),
         });
+        if (state.scheduledRound?.status === 'running')
+          this.peers.broadcast({ type: 'round.started', round: cloneRound(state.scheduledRound) });
         break;
       case 'started':
         this.peers.broadcast({ type: 'round.started', round: cloneRound(state.scheduledRound ?? effect.round) });

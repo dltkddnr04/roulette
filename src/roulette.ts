@@ -708,7 +708,7 @@ export class Roulette extends EventTarget {
   /**
    * Prepare a room round without activating its physics world. Shared Room
    * uses the same Fairness/reservation path as local Start, then lets the
-   * Durable Object choose the common future activation time.
+   * Durable Object choose the common activation time.
    */
   public async prepareRoundForSharedStart(): Promise<SharedPreparedRound | null> {
     if (this._fairnessStartPromise || !this._canPrepareRound()) return null;

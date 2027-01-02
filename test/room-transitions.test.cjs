@@ -57,6 +57,11 @@ function schedule(participants = ['A', 'B*2']) {
   };
 }
 const suffix = () => 'test';
+function legacySchedule(draft) {
+  const decision = applyRoundCommand(draft, schedule(), 100, suffix);
+  draft.scheduledRound.status = 'scheduled';
+  return { ...decision, round: draft.scheduledRound };
+}
 
 test('host preparations freeze the replay roster and refuse late or mismatched authorizations without changing state', () => {
   const draft = room();
@@ -85,6 +90,9 @@ test('host preparations freeze the replay roster and refuse late or mismatched a
   assert.equal(draft.preparation, undefined);
   assert.equal(changed.round.startAt, 160 + SHARED_ROOM_START_LEAD_MS);
   assert.equal(changed.round.playbackEffectiveAt, changed.round.startAt);
+  assert.equal(changed.round.status, 'scheduled');
+  assert.equal(draft.scheduledRound.status, 'running');
+  assert.equal(advanceScheduledRound(draft, changed.round.startAt, true), null);
 });
 
 test('deadline and host availability select exactly one start or cancellation', () => {
@@ -92,7 +100,7 @@ test('deadline and host availability select exactly one start or cancellation', 
     for (const grace of [false, true])
       for (const offset of [-1, 0, 1]) {
         const draft = room();
-        const { round } = applyRoundCommand(draft, schedule(), 100, suffix);
+        const { round } = legacySchedule(draft);
         const now = round.startAt + offset;
         if (grace) draft.hostDisconnectCheckAt = now;
         const outcome = advanceScheduledRound(draft, now, connected);
@@ -108,7 +116,7 @@ test('deadline and host availability select exactly one start or cancellation', 
 test('result, playback and cancellation retries preserve the first terminal outcome', () => {
   for (const terminal of ['host.cancel', 'host.result']) {
     const draft = room();
-    const { round } = applyRoundCommand(draft, schedule(), 100, suffix);
+    const { round } = legacySchedule(draft);
     const send = (command, now = round.startAt + 100) =>
       applyRoundCommand(draft, { roundId: round.roundId, ...command }, now, suffix);
     assert.equal(send({ type: 'host.result', winners: ['B'] }).code, 'round_not_running');

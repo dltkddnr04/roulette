@@ -1752,3 +1752,94 @@ test('Fair preview and multi-winner results never download originals', async ({ 
     .poll(async () => (await provider(page)).originals.slice(before))
     .toEqual([winner === 'June' ? 'twitch' : 'chzzk']);
 });
+
+for (const mode of ['broadcast', 'sharing', 'both']) {
+  test(`first physics step in ${mode}`, async ({ page, context }) => {
+    await openSettings(page);
+    let guest;
+    if (mode !== 'broadcast') {
+      await setSharing(page, true);
+      const code = await page.locator('.shared-room-code').innerText();
+      guest = await context.newPage();
+      await guest.goto(`/join?room=${code}`);
+      await guest.locator('#participant-display-name').fill('Runner');
+      await guest.locator('button[type=submit]').click();
+      await expectRoster(page, 'Runner');
+    }
+    if (mode !== 'sharing') {
+      await setBroadcast(page, true);
+      await link(page, 'toonation');
+      await page.locator('.broadcast-x').click();
+      if (!guest) {
+        await gift(page, 'latency', 'Runner', 1000);
+        await expectRoster(page, 'Runner');
+      }
+    }
+    await page.bringToFront();
+    await page.evaluate(() => {
+      const effects = roulette._presentationEffects;
+      const update = effects.update.bind(effects);
+      let start;
+      document.querySelector('#btnStart').addEventListener(
+        'click',
+        () => {
+          start = performance.now();
+        },
+        { capture: true, once: true }
+      );
+      effects.update = (...args) => {
+        if (start !== undefined && roulette.roundState === 'running') {
+          window.firstStep = performance.now() - start;
+          effects.update = update;
+        }
+        return update(...args);
+      };
+    });
+    await page.locator('#btnStart').click();
+    await page.waitForFunction(() => window.firstStep > 0);
+    const elapsed = await page.evaluate(() => window.firstStep);
+    console.log('first-step-ms', mode, elapsed.toFixed(1));
+    expect(elapsed).toBeLessThan(1400);
+    if (guest) await guest.waitForFunction(() => roulette.roundState === 'running');
+  });
+}
+
+test('a guest receiving scheduled and started together late requests exactly one physics sync', async ({
+  page,
+  context,
+}) => {
+  await openSettings(page);
+  await setSharing(page, true);
+  const code = await page.locator('.shared-room-code').innerText();
+  const guest = await context.newPage();
+  let syncs = 0;
+  let delayed = false;
+  await guest.routeWebSocket(/\/ws$/, (socket) => {
+    const server = socket.connectToServer();
+    const held = [];
+    socket.onMessage((data) => {
+      if (JSON.parse(data.toString()).type === 'guest.sync-request') syncs++;
+      server.send(data);
+    });
+    server.onMessage((data) => {
+      const type = JSON.parse(data.toString()).type;
+      if (type === 'round.scheduled') {
+        delayed = true;
+        setTimeout(() => {
+          for (const frame of held.splice(0)) socket.send(frame);
+        }, 450);
+      }
+      if (held.length || type === 'round.scheduled') held.push(data);
+      else socket.send(data);
+    });
+  });
+  await guest.goto(`/join?room=${code}`);
+  await guest.locator('#participant-display-name').fill('Runner');
+  await guest.locator('button[type=submit]').click();
+  await expectRoster(page, 'Runner');
+  await page.locator('#btnStart').click();
+  await guest.waitForFunction(() => roulette.roundState === 'running', undefined, { timeout: 15000 });
+  expect(delayed).toBe(true);
+  expect(syncs).toBe(1);
+  expect(await guest.evaluate(() => roulette.getSeed())).toBe(await page.evaluate(() => roulette.getSeed()));
+});

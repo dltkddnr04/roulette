@@ -69,7 +69,11 @@ function schedule(
   state.preparation = undefined;
   state.scheduledRound = round;
   state.hostDisconnectCheckAt = undefined;
-  return { type: 'scheduled', requestId: command.requestId, round };
+  // Preserve the scheduled acknowledgement while committing an immediate
+  // start in the same draft. Older persisted schedules still use the alarm.
+  const acknowledgement = { ...round };
+  if (startAt <= now) round.status = 'running';
+  return { type: 'scheduled', requestId: command.requestId, round: acknowledgement };
 }
 
 function control(round: PersistedScheduledRound, command: RoomHostPlaybackControlMessage, now: number): RoundDecision {

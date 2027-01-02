@@ -163,11 +163,14 @@ test('workerd room sessions enforce admission, ordering and recovery', { timeout
     host.send({ type: 'host.schedule', requestId: 'schedule', preparationId: 'prep', replay, playback });
     const scheduled = await host.type('round.scheduled', scheduleAt);
     const roundId = scheduled.round.roundId;
+    assert.equal(scheduled.round.status, 'scheduled');
+    assert.equal(scheduled.round.startAt, scheduled.round.playbackEffectiveAt);
     await guest.type('round.scheduled');
+    assert.equal((await host.type('round.started', scheduleAt)).round.status, 'running');
     host.send({ type: 'host.schedule', requestId: 'duplicate', preparationId: 'prep', replay, playback });
     await host.error('round_active', scheduleAt);
-    host.send({ type: 'host.result', requestId: 'early', roundId, winners: ['Bob'] });
-    await host.error('round_not_running', scheduleAt);
+    host.send({ type: 'host.result', requestId: 'stale-result', roundId: 'stale', winners: ['Bob'] });
+    await host.error('round_not_found', scheduleAt);
     host.send({ type: 'host.cancel', roundId: 'stale' });
     await host.error('round_not_found', scheduleAt);
 

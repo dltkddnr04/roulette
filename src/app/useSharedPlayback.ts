@@ -47,30 +47,45 @@ export function useSharedPlayback({
     }
   });
 
+  // Prepare in the socket callback. React can batch scheduled, started and
+  // the running snapshot into one render, skipping the scheduled effect.
+  const prepareGuest = useStableEvent((round: ScheduledRound, client: SharedRoomClient) => {
+    if (!ready || client.role !== 'guest' || guestStartedRoundRef.current === round.roundId) return false;
+    if (guestPreparedRoundRef.current === round.roundId) return true;
+    // A delayed guest needs the host's actual physics tick, not a fresh race.
+    if (client.getEstimatedServerTime() - round.startAt > 250) return false;
+    try {
+      roulette.loadReplay(round.replay);
+      guestPreparedRoundRef.current = round.roundId;
+      return true;
+    } catch {
+      setSharedError('Shared replay could not be loaded');
+      return false;
+    }
+  });
+
   const handlePlaybackEvent = useStableEvent(
     (detail: PlaybackEvent, sharedClient: SharedRoomClient, catchUpRunningRoundId: string | null) => {
       switch (detail.type) {
         case 'started':
           setSharedRound(detail.round);
-          if (sharedClient.getLocalStartTime(detail.round.startAt) <= Date.now()) {
-            // A background tab can throttle the final rAF used by scheduleAt.
-            // The DO's started message is the authoritative due-time signal;
-            // apply the same state here without cancelling the original timer.
-            if (detail.round.playbackEffectiveAt <= sharedClient.getEstimatedServerTime()) {
-              sharedPlaybackRoundRef.current = detail.round.roundId;
-              sharedPlaybackSequenceRef.current = detail.round.playbackSequence;
-              roulette.applySharedPlaybackState(detail.round.playback);
-            }
-            if (sharedClient.role === 'host') {
-              hostRound.activate(sharedClient, detail.round);
-            } else if (
-              sharedClient.role === 'guest' &&
-              guestPreparedRoundRef.current === detail.round.roundId &&
-              guestStartedRoundRef.current !== detail.round.roundId
-            ) {
-              void startGuestRound(detail.round.roundId);
-            }
+          // The authoritative start overrides clock estimation error. Future
+          // playback controls retain their independent effective timestamps.
+          if (
+            sharedClient.role === 'guest' &&
+            (catchUpRunningRoundId === detail.round.roundId || !prepareGuest(detail.round, sharedClient))
+          )
+            break;
+          if (
+            detail.round.playbackSequence === 0 ||
+            detail.round.playbackEffectiveAt <= sharedClient.getEstimatedServerTime()
+          ) {
+            sharedPlaybackRoundRef.current = detail.round.roundId;
+            sharedPlaybackSequenceRef.current = detail.round.playbackSequence;
+            roulette.applySharedPlaybackState(detail.round.playback);
           }
+          if (sharedClient.role === 'host') hostRound.activate(sharedClient, detail.round);
+          else void startGuestRound(detail.round.roundId);
           break;
         case 'playback-control':
           setSharedRound((current) => {
@@ -159,21 +174,7 @@ export function useSharedPlayback({
   useEffect(() => {
     const round = sharedRound;
     if (!ready || !sharedClient || !round || round.status !== 'scheduled') return;
-    if (sharedClient.role === 'guest' && sharedClient.getLocalStartTime(round.startAt) < Date.now() - 1000) {
-      setSharedError('Round in progress — the next round will sync.');
-      return;
-    }
-    if (sharedClient.role === 'guest') {
-      if (guestPreparedRoundRef.current !== round.roundId) {
-        try {
-          roulette.loadReplay(round.replay);
-          guestPreparedRoundRef.current = round.roundId;
-        } catch (error) {
-          setSharedError(error instanceof Error ? error.message : 'Shared replay could not be loaded');
-          return;
-        }
-      }
-    }
+    if (sharedClient.role === 'guest' && !prepareGuest(round, sharedClient)) return;
     const cancel = sharedClient.scheduleAt(round.startAt, () => {
       if (sharedClient.role === 'host') {
         hostRound.activate(sharedClient, round);
@@ -191,6 +192,7 @@ export function useSharedPlayback({
     sharedPlaybackSequenceRef,
     guestPlaybackRoundId,
     setGuestPlaybackRoundId,
+    prepareGuest,
     handlePlaybackEvent,
   };
 }

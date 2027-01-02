@@ -340,7 +340,7 @@ export class SharedRoomClient extends EventTarget {
     playback: SharedPlaybackState,
     preparationId?: string
   ): Promise<ScheduledRound> {
-    await this.connect();
+    if (this.status !== 'connected') await this.connect();
     const requestId = randomId('schedule');
     const timeout = window.setTimeout(() => {
       const request = this.state.pendingSchedules.get(requestId);

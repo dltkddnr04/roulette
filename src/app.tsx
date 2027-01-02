@@ -118,6 +118,7 @@ export function App({ roulette }: { roulette: Roulette }) {
     sharedPlaybackSequenceRef,
     guestPlaybackRoundId,
     setGuestPlaybackRoundId,
+    prepareGuest,
     handlePlaybackEvent,
   } = useSharedPlayback({
     roulette,
@@ -239,6 +240,7 @@ export function App({ roulette }: { roulette: Roulette }) {
       if (detail.type === 'scheduled') {
         if (sharedClient.role === 'guest' && guestCatchUpRef.current?.roundId !== detail.round.roundId) {
           clearGuestCatchUp();
+          prepareGuest(detail.round, sharedClient);
           setGuestSessionState('joined');
         }
         setSharedRound(detail.round);
@@ -337,11 +339,8 @@ export function App({ roulette }: { roulette: Roulette }) {
       case 'started':
       case 'playback-control':
       case 'sync-request':
-        handlePlaybackEvent(
-          detail,
-          sharedClient,
-          guestCatchUpRef.current?.state === 'running' ? guestCatchUpRef.current.roundId : null
-        );
+        handlePlaybackEvent(detail, sharedClient, guestCatchUpRef.current?.roundId ?? null);
+        if (detail.type === 'started' && sharedClient.role === 'guest') requestLateJoinCatchUp(detail.round);
         break;
       case 'catchup':
         handleCatchUp(detail);
